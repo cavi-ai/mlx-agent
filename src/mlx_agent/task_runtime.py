@@ -382,6 +382,8 @@ def execute(identifier, state_dir):
         elif kind.input_media:
             input_path = str(store.verify_input_artifact(identifier, record["input_artifact"], media_kind=kind.input_media))
         plan = kind.plan(request, directory, input_path)
+        if kind.name == "image_generation" and plan["backend"] == "mflux":
+            plan["argv"] = [*plan["argv"], "--task-progress"]
         result = kind.run(plan)
         if record["schema"] == "task-run/3":
             result["input_artifacts"] = record["input_artifacts"]

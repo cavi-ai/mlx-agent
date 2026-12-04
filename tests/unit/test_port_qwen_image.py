@@ -9,10 +9,12 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from mlx_agent.backends import PORTS_DIR
 from mlx_agent.generate_runner import main as generate_main
+from mlx_agent.task_progress import PROGRESS_NAME, read_progress
 
 HAS_MFLUX = importlib.util.find_spec("mflux") is not None
 
@@ -128,6 +130,46 @@ class QwenImagePortTests(unittest.TestCase):
                 metadata = json.loads(image.getexif().get_ifd(0x8769)[0x9286][8:])
             self.assertNotIn(reference.name, json.dumps(metadata))
             self.assertEqual(result["images"], [str(reference)])
+
+    def test_progress_uses_the_completed_steps_from_each_mflux_variant(self):
+        from mflux.callbacks.callback_registry import CallbackRegistry
+        from mflux.models.qwen21.variants.edit.qwen_image_21_edit import QwenImage21Edit
+        from mflux.models.qwen21.variants.txt2img.qwen_image_21 import QwenImage21
+
+        for model_type, during_loop in ((QwenImage21Edit, [1, 2]), (QwenImage21, [0, 1])):
+            with self.subTest(model_type=model_type), TemporaryDirectory() as directory:
+                root = Path(directory) / "task"
+                root.mkdir()
+                output = root / "render.png"
+                progress = root / PROGRESS_NAME
+                model = model_type.__new__(model_type)
+                model.callbacks = CallbackRegistry()
+
+                def generate_image(**options):
+                    config = SimpleNamespace(time_steps=range(2))
+                    ctx = model.callbacks.start(seed=42, prompt="test", config=config)
+                    ctx.before_loop(None)
+                    self.assertEqual(read_progress(progress)["completed_steps"], 0)
+                    for timestep, completed in zip(config.time_steps, during_loop):
+                        ctx.in_loop(timestep, None)
+                        current = read_progress(progress)
+                        self.assertEqual((current["phase"], current["completed_steps"], current["total_steps"]),
+                                         ("generating", completed, 2))
+                    ctx.after_loop(None)
+                    self.assertFalse(output.exists())
+                    final = read_progress(progress)
+                    self.assertEqual((final["phase"], final["completed_steps"], final["total_steps"]),
+                                     ("finalizing", 2, 2))
+                    return self.edit_result(**options)
+
+                module = "mflux.mlx_agent_ports.qwen_image_21"
+                argv = ["--module", module, "--model", str(root / "model"), "--prompt", "test", "--out", str(output),
+                        "--width", "256", "--height", "256", "--steps", "2", "--seed", "42", "--task-progress"]
+                with patch.object(model_type, "generate_image", side_effect=generate_image), patch.dict(
+                        sys.modules, {module: self.port}), patch("mlx_agent.generate_runner.load_model", return_value=model), patch(
+                        "mlx_agent.task_progress.UPDATE_INTERVAL", 0), redirect_stdout(io.StringIO()):
+                    self.assertEqual(generate_main(argv), 0)
+                self.assertTrue(output.is_file())
 
     def test_runner_refuses_invalid_reference_before_model_load(self):
         with TemporaryDirectory() as directory:

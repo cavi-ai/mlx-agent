@@ -8,6 +8,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import uuid4
 
 from mlx_agent.cli import main
 from mlx_agent.backends import BackendError, load_manifests
@@ -15,6 +16,7 @@ from mlx_agent.mcp_server import TOOL_NAME, handle_request
 from mlx_agent.task_identity import capture_identity
 from mlx_agent.task_store import TaskStore, default_root
 from tests.task_fixtures import identity_evidence
+from tests.unit.test_coding_capture_contracts import context as capture_context, reference as capture_reference
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -132,12 +134,88 @@ class TaskCliTests(unittest.TestCase):
     def test_history_response_is_bounded_without_slicing_json(self):
         for _ in range(30):
             self.create()
-        code, value = self.run_cli("list", "--limit", "100")
+        for flags in ((), ("--active",)):
+            with self.subTest(flags=flags):
+                code, value = self.run_cli("list", "--limit", "100", *flags)
+                self.assertEqual(code, 0)
+                self.assertTrue(value["data"]["has_more"])
+                self.assertLess(len(value["data"]["tasks"]), 30)
+                self.assertLessEqual(len(json.dumps(value, separators=(",", ":")).encode()), 12288)
+                self.assertEqual(value["data"]["tasks"][0]["id"], self.store.list(1)[0]["id"])
+
+    def test_active_history_filters_before_applying_the_limit(self):
+        starting = self.create()
+        self.create({"answers": {}})
+        running = self.create()
+        self.store.transition(running["id"], ("starting",), {"state": "running",
+            "supervisor": {"pid": 42, "identity": "owner"}, "execution": {"pid": 43, "identity": "worker"}})
+        finished = self.create({"answers": {}})
+
+        code, page = self.run_cli("list", "--active", "--limit", "1")
         self.assertEqual(code, 0)
-        self.assertTrue(value["data"]["has_more"])
-        self.assertLess(len(value["data"]["tasks"]), 30)
-        self.assertLessEqual(len(json.dumps(value, separators=(",", ":")).encode()), 12288)
-        self.assertEqual(value["data"]["tasks"][0]["id"], self.store.list(1)[0]["id"])
+        self.assertEqual([task["id"] for task in page["data"]["tasks"]], [running["id"]])
+        self.assertTrue(page["data"]["has_more"])
+        code, page = self.run_cli("list", "--active", "--limit", "2")
+        self.assertEqual(code, 0)
+        self.assertEqual([task["id"] for task in page["data"]["tasks"]], [running["id"], starting["id"]])
+        self.assertFalse(page["data"]["has_more"])
+        code, page = self.run_cli("list", "--limit", "1")
+        self.assertEqual(code, 0)
+        self.assertEqual([task["id"] for task in page["data"]["tasks"]], [finished["id"]])
+
+    def test_inference_lists_leave_coding_capture_to_its_own_history(self):
+        inference = self.create()
+        capture = self.store.create_capture(str(uuid4()), capture_reference(), capture_context(), "a" * 64)
+        self.assertEqual(capture["state"], "starting")
+        for flags in ((), ("--active",)):
+            with self.subTest(flags=flags):
+                code, page = self.run_cli("list", "--limit", "1", *flags)
+                self.assertEqual(code, 0)
+                self.assertEqual([task["id"] for task in page["data"]["tasks"]], [inference["id"]])
+                self.assertFalse(page["data"]["has_more"])
+
+    def test_active_list_classifies_unreadable_records(self):
+        record = self.create()
+        with closing(sqlite3.connect(self.store.database)) as connection, connection:
+            connection.execute("UPDATE tasks SET record = ? WHERE id = ?", ("{", record["id"]))
+        code, result = self.run_cli("list", "--active")
+        self.assertEqual((code, result["error"]["code"]), (2, "invalid_task_record"))
+
+    def test_status_exposes_only_valid_progress_for_running_image_tasks(self):
+        request = {"schema": "task-request/2", "kind": "image_generation", "model_path": "/image-model",
+                   "parameters": {"prompt": "Clouds at sunset."}}
+        record = self.store.create(request, identity_evidence(request["model_path"], "mflux"))
+        identifier = record["id"]
+        self.store.transition(identifier, ("starting",), {"state": "running",
+            "supervisor": {"pid": 42, "identity": "owner"}, "execution": {"pid": 43, "identity": "worker"}})
+        progress = {"schema": "task-progress/1", "phase": "generating", "completed_steps": 2, "total_steps": 4,
+                    "elapsed_seconds": 1.25}
+        path = self.store.artifact_path(identifier, "progress.json")
+        path.touch(mode=0o600)
+        with patch("mlx_agent.task_runtime.process_identity", return_value="owner"), patch(
+                "mlx_agent.task_runtime.process_alive", return_value=True):
+            path.write_text(json.dumps(progress))
+            code, status = self.run_cli("status", "--id", identifier)
+            self.assertEqual(code, 0)
+            self.assertEqual(status["data"].get("progress"), progress)
+            for invalid in (b"{}", b" " * 1024, json.dumps(dict(progress, completed_steps=True)).encode(),
+                            json.dumps(dict(progress, phase="finalizing")).encode(),
+                            json.dumps(dict(progress, elapsed_seconds=float("inf"))).encode()):
+                with self.subTest(invalid=invalid[:40]):
+                    path.write_bytes(invalid)
+                    code, status = self.run_cli("status", "--id", identifier)
+                    self.assertEqual(code, 0)
+                    self.assertNotIn("progress", status["data"])
+                    self.assertEqual(status["data"]["task"]["state"], "running")
+            path.write_text(json.dumps(dict(progress, phase="finalizing", completed_steps=4)))
+            code, status = self.run_cli("status", "--id", identifier)
+            self.assertEqual(code, 0)
+            self.assertEqual(status["data"]["progress"]["phase"], "finalizing")
+            self.store.request_cancel(identifier)
+            self.store.transition(identifier, ("running",), {"state": "cancelled"})
+            code, status = self.run_cli("status", "--id", identifier)
+            self.assertEqual(code, 0)
+            self.assertNotIn("progress", status["data"])
 
     def test_corrupt_nested_record_returns_bounded_cli_errors_without_writing_store(self):
         record = self.create()

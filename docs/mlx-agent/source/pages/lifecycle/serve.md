@@ -761,6 +761,10 @@ raw model listener before claiming backend isolation. `--describe` reports the
 ## Typed model endpoints
 
 For a supported local non-chat model, preview with `--runtime auto` or `tasks`.
+For backends that use `/v1/models` for readiness, the server must return a model
+list with an identifier before startup succeeds. An empty HTTP response leaves
+the endpoint unready. Check the server log if startup times out.
+
 The selected backend must already be installed. The endpoint binds one local
 model and advertises its supported `task_kinds` at `GET /v1/models`. It never
 executes code from a model repository or downloads weights.

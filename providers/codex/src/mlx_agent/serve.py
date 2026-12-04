@@ -10,6 +10,7 @@ only processes that it started itself, verified against their receipts.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import secrets
 import time
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -550,9 +552,14 @@ def _default_spawn(argv, log_path):
 
 
 def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.sleep, child_pid=None, headers=None):
+    from .inference_auth import loopback_opener
+
     validate_health_endpoint(url)
+    reports_models = urllib.parse.urlsplit(url).path.rstrip("/") == "/v1/models"
+    request = urllib.request.Request(url, method="GET", headers=headers or {})
+    opener = loopback_opener()
     deadline = clock() + deadline_seconds
-    while clock() < deadline:
+    while (remaining := deadline - clock()) > 0:
         if child_pid is not None:
             try:
                 if os.waitpid(child_pid, os.WNOHANG)[0] == child_pid:
@@ -561,15 +568,25 @@ def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.s
                 if not _pid_alive(child_pid):
                     return False
         try:
-            from .inference_auth import loopback_opener
-            request = urllib.request.Request(url, method="GET", headers=headers or {})
-            opener = loopback_opener()
-            with opener.open(request, timeout=2.0) as response:
+            with opener.open(request, timeout=min(2.0, remaining)) as response:
                 if 200 <= response.status < 400:
-                    return True
-        except (OSError, ValueError, urllib.error.URLError):
+                    if not reports_models:
+                        return True
+                    # A runtime can send HTTP 200 before serializing the model list.
+                    limit = 1_048_576
+                    body = response.read(limit + 1)
+                    if len(body) <= limit:
+                        payload = json.loads(body)
+                        models = payload.get("data") if isinstance(payload, dict) else None
+                        if isinstance(models, list) and any(
+                            isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"].strip()
+                            for model in models
+                        ):
+                            return True
+        except (OSError, ValueError, http.client.HTTPException):
             pass
-        sleep(0.5)
+        if (remaining := deadline - clock()) > 0:
+            sleep(min(0.5, remaining))
     return False
 
 

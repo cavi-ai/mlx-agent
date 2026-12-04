@@ -352,6 +352,7 @@
     "src/mlx_agent/task_kinds.py",
     "src/mlx_agent/task_mp4_validator.py",
     "src/mlx_agent/task_png_validator.py",
+    "src/mlx_agent/task_progress.py",
     "src/mlx_agent/task_runtime.py",
     "src/mlx_agent/task_serve.py",
     "src/mlx_agent/task_serving.py",

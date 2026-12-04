@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mlx_agent.backends import INSTALL_MARKER, load_manifests
-from mlx_agent.compute import ComputeBusy, ComputeLease, group_members, process_identity
+from mlx_agent.compute import ComputeBusy, ComputeLease, group_members, process_birth_identity, process_identity
 from mlx_agent.task_contracts import TaskError
 from mlx_agent.task_runtime import cancel_task, start_task, supervise, task_result, task_status, _stop
 from mlx_agent.task_store import TaskStore
@@ -51,6 +51,22 @@ if "--audio" in args:
 elif "--out" in args:
     target = args[args.index("--out") + 1]
     if target.endswith(".png"):
+        if behavior == "hold-progress":
+            assert "--task-progress" in args
+            sys.path.insert(0, str(Path(args[0]).parent))
+            from task_progress import PROGRESS_NAME, TaskProgress
+            report = TaskProgress(Path(target).with_name(PROGRESS_NAME))
+            report(1, 2)
+            def wait_for_gate(gate):
+                deadline = time.monotonic() + 10
+                while not (model.parent / gate).exists():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(gate)
+                    time.sleep(.02)
+
+            wait_for_gate("finalize-progress")
+            report(2, 2, finalizing=True)
+            wait_for_gate("save-progress-image")
         Path(target).write_bytes(b"not png" if behavior == "invalid-image" else png)
         print(json.dumps({"path": target, "width": 1, "height": 1, "steps": 40, "seed": 42, "seconds": .1}))
     elif target.endswith(".mp4"):
@@ -283,6 +299,38 @@ class TaskProcessTests(unittest.TestCase):
         self.assertEqual(result["state"], "failed", result)
         self.assertEqual(result["error"]["code"], "invalid_image_output")
 
+    def test_image_job_exposes_progress_through_status_until_validated_output_is_saved(self):
+        from mlx_agent.task_progress import PROGRESS_NAME, read_progress
+
+        task = self.start("image_generation", behavior="hold-progress")
+        path = TaskStore(self.state).artifact_path(task["id"], PROGRESS_NAME)
+        script = Path(__file__).resolve().parents[2] / "scripts" / "mlx-agent"
+        command = [sys.executable, str(script), "task", "status", "--id", task["id"],
+                   "--state-dir", str(self.state), "--json"]
+
+        def status():
+            result = subprocess.run(command, text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["data"]
+
+        self.wait_for(lambda: path.is_file())
+        generating = status()
+        self.assertEqual(generating["task"]["state"], "running")
+        self.assertEqual((generating["progress"]["phase"], generating["progress"]["completed_steps"]),
+                         ("generating", 1))
+        (self.root / "finalize-progress").touch()
+        self.wait_for(lambda: (read_progress(path) or {}).get("phase") == "finalizing")
+        finalizing = status()
+        self.assertEqual(finalizing["task"]["state"], "running")
+        self.assertEqual((finalizing["progress"]["completed_steps"], finalizing["progress"]["total_steps"]), (2, 2))
+        self.assertGreaterEqual(finalizing["progress"]["elapsed_seconds"], generating["progress"]["elapsed_seconds"])
+        self.assertFalse(path.with_name("output.png").exists())
+        (self.root / "save-progress-image").touch()
+        self.assertEqual(self.wait_for(lambda: self.terminal(task["id"]))["state"], "succeeded")
+        self.assertNotIn("progress", status())
+        artifact = task_result(task["id"], self.state)["result"]["output_artifact"]
+        self.assertEqual(Path(artifact["path"]).name, "output.png")
+
     def test_video_description_uses_its_fsynced_snapshot_and_preserves_full_text(self):
         task = self.start("video_understanding", behavior="hold-video-description")
         self.wait_for(lambda: (self.root / "started").exists())
@@ -339,16 +387,25 @@ class TaskProcessTests(unittest.TestCase):
         self.assertEqual(TaskStore(self.state).list(), [])
 
     def test_cancel_waits_for_descendants(self):
-        task = self.start(behavior="descendant")
+        task = self.start("image_generation", behavior="descendant")
         self.wait_for(lambda: (self.root / "started").exists())
+        backend = int((self.root / "started").read_text())
         descendant = int((self.root / "descendant.pid").read_text())
+        backend_birth = process_birth_identity(backend)
+        self.assertIsNotNone(backend_birth)
+
+        def stop_fixture_backend():
+            if process_birth_identity(backend) == backend_birth and os.getpgid(backend) == backend:
+                os.killpg(backend, signal.SIGKILL)
+
+        self.addCleanup(stop_fixture_backend)
+        self.assertEqual(os.getpgid(descendant), backend)
         requested = cancel_task(task["id"], self.state)
         self.assertTrue(requested["cancel_requested"])
         result = self.wait_for(lambda: self.terminal(task["id"]))
         self.assertEqual(result["state"], "cancelled", result)
         self.assertFalse(result["execution_unresolved"])
-        from mlx_agent.compute import group_members
-        self.assertNotIn(descendant, group_members(result["execution"]["pid"]))
+        self.assertEqual(group_members(backend), [])
 
     def test_supervisor_loss_keeps_compute_busy(self):
         task = self.start(behavior="sleep")

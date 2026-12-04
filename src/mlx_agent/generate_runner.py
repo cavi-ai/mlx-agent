@@ -5,11 +5,14 @@ import importlib
 import json
 import sys
 import time
+from pathlib import Path
 
 if __package__:
     from .runner_model_cache import load_model
+    from .task_progress import PROGRESS_NAME, TaskProgress
 else:
     from runner_model_cache import load_model
+    from task_progress import PROGRESS_NAME, TaskProgress
 
 
 def main(argv=None):
@@ -23,6 +26,7 @@ def main(argv=None):
     parser.add_argument("--steps", type=int, required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--image", action="append", default=[])
+    parser.add_argument("--task-progress", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args(argv)
 
     port = importlib.import_module(arguments.module)
@@ -36,6 +40,8 @@ def main(argv=None):
     started = time.time()
     model = load_model(port.load, arguments.model)
     load_seconds = time.time() - started
+    if arguments.task_progress and arguments.module == "mflux.mlx_agent_ports.qwen_image_21":
+        options["progress"] = TaskProgress(Path(arguments.out).with_name(PROGRESS_NAME))
     result = port.generate(
         model, arguments.prompt, arguments.out, width=arguments.width, height=arguments.height,
         steps=arguments.steps, seed=arguments.seed, **options,

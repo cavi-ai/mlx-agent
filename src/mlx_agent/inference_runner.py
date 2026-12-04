@@ -6,6 +6,8 @@ import json
 import os
 import signal
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Tuple
 
@@ -14,6 +16,7 @@ from .wiring import redact_secrets
 
 MAX_FAILURE_LINES = 6
 MAX_FAILURE_CHARS = 800
+_task_termination = ContextVar("task_inference_termination", default=None)
 
 
 class InferenceError(RuntimeError):
@@ -23,6 +26,47 @@ class InferenceError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.remediation = remediation
+
+
+class TaskExecutionInterrupted(BaseException):
+    """The task supervisor requested termination of the execution worker."""
+
+
+class _TaskTermination:
+    def __init__(self):
+        self.requested = False
+        self.waiting = False
+
+    def receive(self, _signal, _frame):
+        if not self.requested:
+            self.requested = True
+            if self.waiting:
+                raise TaskExecutionInterrupted
+
+    def check(self):
+        if self.requested:
+            raise TaskExecutionInterrupted
+
+    def communicate(self, process, timeout):
+        # Only interrupt where invoke already owns the child and can reap it.
+        try:
+            self.waiting = True
+            self.check()
+            return process.communicate(timeout=timeout)
+        finally:
+            self.waiting = False
+
+
+@contextmanager
+def task_execution_termination():
+    termination = _TaskTermination()
+    token = _task_termination.set(termination)
+    previous = signal.signal(signal.SIGTERM, termination.receive)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        _task_termination.reset(token)
 
 
 @dataclass(frozen=True)
@@ -54,6 +98,9 @@ def invoke(plan, contract, manifests=None, root=None, timeout=None, runner=subpr
 
     A printed refusal wins over the exit status; an accepted object counts only when the runner exits 0.
     """
+    termination = _task_termination.get()
+    if termination is not None:
+        termination.check()
     manifests = load_manifests() if manifests is None else manifests
     from .model_serving import acquire, ModelServingError, _OwnedClaim
     try:
@@ -75,6 +122,8 @@ def invoke(plan, contract, manifests=None, root=None, timeout=None, runner=subpr
         sync_ports(manifests[plan["backend"]], root)
         environment = backend_environment()
         environment.update(contract.environment)
+        if termination is not None:
+            termination.check()
     except BaseException as error:
         claim.cancel_reserved()
         if isinstance(error, BackendError):
@@ -97,7 +146,10 @@ def invoke(plan, contract, manifests=None, root=None, timeout=None, runner=subpr
                     raise ModelServingError('model_serving_state_unknown', 'The model process identity is unavailable.',
                                             'Inspect its owned processes before retrying.')
                 claim.update(state='active', pid=process.pid, birth=birth, pgid=process.pid, jit=False)
-                stdout, stderr = process.communicate(timeout=timeout)
+                if termination is None:
+                    stdout, stderr = process.communicate(timeout=timeout)
+                else:
+                    stdout, stderr = termination.communicate(process, timeout)
             except BaseException as failure:
                 # Until Popen reaps its child, its process-group ID cannot be reused.
                 if process.returncode is None:

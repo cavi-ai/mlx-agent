@@ -10,6 +10,7 @@ only processes that it started itself, verified against their receipts.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import secrets
 import time
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -550,9 +552,14 @@ def _default_spawn(argv, log_path):
 
 
 def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.sleep, child_pid=None, headers=None):
+    from .inference_auth import loopback_opener
+
     validate_health_endpoint(url)
+    reports_models = urllib.parse.urlsplit(url).path.rstrip("/") == "/v1/models"
+    request = urllib.request.Request(url, method="GET", headers=headers or {})
+    opener = loopback_opener()
     deadline = clock() + deadline_seconds
-    while clock() < deadline:
+    while (remaining := deadline - clock()) > 0:
         if child_pid is not None:
             try:
                 if os.waitpid(child_pid, os.WNOHANG)[0] == child_pid:
@@ -561,15 +568,25 @@ def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.s
                 if not _pid_alive(child_pid):
                     return False
         try:
-            from .inference_auth import loopback_opener
-            request = urllib.request.Request(url, method="GET", headers=headers or {})
-            opener = loopback_opener()
-            with opener.open(request, timeout=2.0) as response:
+            with opener.open(request, timeout=min(2.0, remaining)) as response:
                 if 200 <= response.status < 400:
-                    return True
-        except (OSError, ValueError, urllib.error.URLError):
+                    if not reports_models:
+                        return True
+                    # A runtime can send HTTP 200 before serializing the model list.
+                    limit = 1_048_576
+                    body = response.read(limit + 1)
+                    if len(body) <= limit:
+                        payload = json.loads(body)
+                        models = payload.get("data") if isinstance(payload, dict) else None
+                        if isinstance(models, list) and any(
+                            isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"].strip()
+                            for model in models
+                        ):
+                            return True
+        except (OSError, ValueError, http.client.HTTPException):
             pass
-        sleep(0.5)
+        if (remaining := deadline - clock()) > 0:
+            sleep(min(0.5, remaining))
     return False
 
 
@@ -913,6 +930,8 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
             entries[-1]["vision_profile"] = receipt["vision_profile"]
         if "protection" in receipt:
             entries[-1]["protection"] = receipt["protection"]
+        if receipt["runtime"] == "splash" and not receipt.get("jit") and entries[-1]["argv_match"]:
+            entries[-1].update(_splash_launch_settings(receipt["argv"]))
         if receipt.get("jit"):
             entries[-1]["jit"] = True
             if alive and entries[-1]["argv_match"]:
@@ -926,6 +945,27 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
             else:
                 entries[-1]["model_state"] = "unknown"
     return entries
+
+
+def _splash_launch_settings(argv):
+    """Report the reviewed launch settings without returning the command or its other arguments."""
+    def value(flag):
+        if argv.count(flag) != 1:
+            return None
+        index = argv.index(flag) + 1
+        return argv[index] if index < len(argv) else None
+
+    settings = {}
+    context = value("--max-context")
+    if context and re.fullmatch(r"[0-9]{1,7}", context) and 512 <= int(context) <= 1_010_000:
+        settings["splash_configured_context_tokens"] = int(context)
+    memory = value("--max-memory")
+    if memory and re.fullmatch(r"[0-9]{1,13}", memory) and 1_000_000_000 <= int(memory) <= 1_024_000_000_000:
+        settings["splash_launch_memory_gb"] = int(memory) / 1e9
+    draft = value("--draft-model")
+    if draft and Path(draft).is_absolute():
+        settings["splash_launch_draft_path"] = draft
+    return settings
 
 
 def _adapter_metadata(receipt, root):

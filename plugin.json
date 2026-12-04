@@ -1,7 +1,7 @@
 {
   "$schema": "schemas/plugin.schema.json",
   "schema_version": "1.1",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "identity": "mlx-agent",
   "publisher": {
     "name": "Sasan Sotoodehfar",
@@ -1059,7 +1059,8 @@
           "arguments": [
             {"name": "state_dir", "flag": "--state-dir", "kind": "option", "type": "string", "required": false},
             {"name": "json", "flag": "--json", "kind": "option", "type": "boolean", "required": false},
-            {"name": "limit", "flag": "--limit", "kind": "option", "type": "integer", "required": false}
+            {"name": "limit", "flag": "--limit", "kind": "option", "type": "integer", "required": false},
+            {"name": "active", "flag": "--active", "kind": "option", "type": "boolean", "required": false}
           ]
         },
         "result": {

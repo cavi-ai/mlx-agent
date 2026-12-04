@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.18.0 - 2026-12-04
+
+- Report completed steps and elapsed time for supported one-off image generation in `task status --json`.
+- Include reported Splash launch settings in serving status so clients can show configured context, memory limits, and draft settings.
+- Wait for a usable model list before marking an MLX-LM server ready. An empty HTTP success response can no longer mark startup complete.
 - TRELLIS.2 shape and texture decoders run their blocks in float16 when the decoder config sets `use_fp16` (every published decoder) instead of float32; norms and the input and output layers stay float32.
 - TRELLIS.2 closed-surface reconstruction reuses sparse distances across tile seams and recomputes tiles that exceed the cache budget. The converted model's `mesh.field_cache_bytes` and `mesh.projection_budget_bytes` control the reconstruction memory budgets.
 - `convert music --task cover|repaint|complete --source <audio>` on ACE-Step checkpoints: a cover keeps the source's melody, rhythm, chords and structure under a new caption or lyrics (`--cover-strength`), a repaint regenerates `--repaint-start` to `--repaint-end` seconds and keeps the rest, and a complete adds an accompaniment (`--track`) to a single track such as a vocal stem on base checkpoints.

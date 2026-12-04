@@ -87,8 +87,31 @@ def prepare_references(images):
     return references
 
 
+class _GenerationProgress:
+    def __init__(self, report, total, *, after_evaluation):
+        self.report = report
+        self.total = total
+        self.after_evaluation = after_evaluation
+        self.observed = 0
+
+    def call_before_loop(self, **_):
+        self.report(0, self.total)
+
+    def call_in_loop(self, **_):
+        self.observed += 1
+        # mflux evaluates edit latents before this callback and text latents after it.
+        # For text, the preceding step has finished without introducing a GPU synchronization.
+        completed = self.observed if self.after_evaluation else self.observed - 1
+        if 0 < completed <= self.total:
+            self.report(completed, self.total)
+
+    def call_after_loop(self, **_):
+        if self.observed == self.total:
+            self.report(self.total, self.total, finalizing=True)
+
+
 def generate(model, prompt: str, out: str, width: int = 1024, height: int = 1024, steps: int = 40, seed: int = 42,
-             guidance: float = 1.0, images=()) -> dict:
+             guidance: float = 1.0, images=(), progress=None) -> dict:
     """Render one image to ``out`` (PNG), conditioned on ``images`` when given; returns its dimensions, timing, and pixel spread."""
     from mflux.models.qwen21.variants.edit.qwen_image_21_edit import QwenImage21Edit
 
@@ -96,10 +119,16 @@ def generate(model, prompt: str, out: str, width: int = 1024, height: int = 1024
     references = prepare_references(images)
     paths = [str(path) for path in images if isinstance(path, (str, Path))]
     render_width, render_height = width, height
-    if isinstance(model, QwenImage21Edit):
+    is_edit = isinstance(model, QwenImage21Edit)
+    if is_edit:
         # The edit backend needs multiples of 32; the CLI accepts multiples of 16.
         render_width = ((width + 31) // 32) * 32
         render_height = ((height + 31) // 32) * 32
+    if progress is not None:
+        try:
+            model.callbacks.register(_GenerationProgress(progress, steps, after_evaluation=is_edit))
+        except (AttributeError, TypeError):
+            pass
     started = time.time()
     image = model.generate_image(
         seed=seed, prompt=prompt, num_inference_steps=steps, width=render_width, height=render_height, guidance=guidance,

@@ -913,6 +913,8 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
             entries[-1]["vision_profile"] = receipt["vision_profile"]
         if "protection" in receipt:
             entries[-1]["protection"] = receipt["protection"]
+        if receipt["runtime"] == "splash" and not receipt.get("jit") and entries[-1]["argv_match"]:
+            entries[-1].update(_splash_launch_settings(receipt["argv"]))
         if receipt.get("jit"):
             entries[-1]["jit"] = True
             if alive and entries[-1]["argv_match"]:
@@ -926,6 +928,27 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
             else:
                 entries[-1]["model_state"] = "unknown"
     return entries
+
+
+def _splash_launch_settings(argv):
+    """Report the reviewed launch settings without returning the command or its other arguments."""
+    def value(flag):
+        if argv.count(flag) != 1:
+            return None
+        index = argv.index(flag) + 1
+        return argv[index] if index < len(argv) else None
+
+    settings = {}
+    context = value("--max-context")
+    if context and re.fullmatch(r"[0-9]{1,7}", context) and 512 <= int(context) <= 1_010_000:
+        settings["splash_configured_context_tokens"] = int(context)
+    memory = value("--max-memory")
+    if memory and re.fullmatch(r"[0-9]{1,13}", memory) and 1_000_000_000 <= int(memory) <= 1_024_000_000_000:
+        settings["splash_launch_memory_gb"] = int(memory) / 1e9
+    draft = value("--draft-model")
+    if draft and Path(draft).is_absolute():
+        settings["splash_launch_draft_path"] = draft
+    return settings
 
 
 def _adapter_metadata(receipt, root):

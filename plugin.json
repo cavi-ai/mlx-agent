@@ -1059,7 +1059,8 @@
           "arguments": [
             {"name": "state_dir", "flag": "--state-dir", "kind": "option", "type": "string", "required": false},
             {"name": "json", "flag": "--json", "kind": "option", "type": "boolean", "required": false},
-            {"name": "limit", "flag": "--limit", "kind": "option", "type": "integer", "required": false}
+            {"name": "limit", "flag": "--limit", "kind": "option", "type": "integer", "required": false},
+            {"name": "active", "flag": "--active", "kind": "option", "type": "boolean", "required": false}
           ]
         },
         "result": {

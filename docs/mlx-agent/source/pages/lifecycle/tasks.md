@@ -175,6 +175,7 @@ video stream and report a positive duration before the task publishes
 python3 scripts/mlx-agent task start --request /absolute/request.json --json
 python3 scripts/mlx-agent task status --id TASK_UUID --json
 python3 scripts/mlx-agent task list --limit 20 --json
+python3 scripts/mlx-agent task list --active --limit 20 --json
 python3 scripts/mlx-agent task result --id TASK_UUID --json
 python3 scripts/mlx-agent task cancel --id TASK_UUID --json
 python3 scripts/mlx-agent task verify-model --id TASK_UUID --json
@@ -185,7 +186,16 @@ privately before returning. The task supervisor uses the existing host compute
 lease: busy compute becomes a retained, actionable failure; tasks do not queue.
 Status and history never launch inference. History is newest first, accepts a
 limit of 1–100, and reports `has_more` when additional records exceed the limit
-or response size bound.
+or response size bound. `list --active` applies both limits after filtering
+for saved `starting` and `running` states. Use `status` to reconcile a task's
+current state.
+
+For a running, one-off Qwen-Image 2.1 task, `status --json` can include a
+`data.progress` object with schema `task-progress/1`, `phase` (`generating`
+or `finalizing`), `completed_steps`, `total_steps`, and monotonic
+`elapsed_seconds` since generation began. Progress starts with the denoising
+loop. Finalizing begins when denoising finishes and can include image decoding,
+saving and artifact checks. The task state still determines the outcome.
 
 ## State, cancellation and results
 

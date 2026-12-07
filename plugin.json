@@ -1800,6 +1800,25 @@
       ],
       "config_paths": []
     },
+    "pi": {
+      "native": true,
+      "capabilities": [],
+      "commands": [],
+      "invocation": {"kind": "provider", "prefix": ""},
+      "minimum_version": "1.8.0",
+      "last_tested_version": "1.8.0",
+      "version_probe": {"args": ["--version"], "timeout_seconds": 5},
+      "install_mode": "direct",
+      "detect_commands": ["pi"],
+      "user_root": "{pi_agent_dir}/extensions/mlx-agent",
+      "project_root": "{project}/.pi/extensions/mlx-agent",
+      "artifacts": [
+        {"source": "providers/pi/index.ts", "destination": "index.ts"},
+        {"source": "providers/pi/src/mlx_agent/pi_provider.ts", "destination": "src/mlx_agent/pi_provider.ts"},
+        {"source": "src/mlx_agent", "destination": "src/mlx_agent"}
+      ],
+      "config_paths": []
+    },
     "agentskills": {
       "native": false,
       "capabilities": [

@@ -105,6 +105,19 @@ The user extension root is `~/.gemini/extensions/mlx-agent`; project installs
 go to `<project>/.gemini/extensions/mlx-agent`. Restart Gemini CLI, then use
 `mlx-scout` or another packaged skill.
 
+## Pi
+
+```bash
+python3 scripts/mlx-agent install pi --scope user --dry-run --json
+python3 scripts/mlx-agent install pi --scope user --confirm --preview-hash <preview-hash> --json
+```
+
+Pi loads the MLX Agent model provider from `~/.pi/agent/extensions/mlx-agent`, or
+from `extensions/mlx-agent` inside the directory set by `PI_CODING_AGENT_DIR`.
+For project scope, run Pi from the project and approve its resources to load
+the extension from `.pi/extensions/mlx-agent`. Start a chat endpoint with
+MLX Agent, then select an `mlx-agent` model in Pi's `/model` menu.
+
 ## AgentSkills-compatible hosts
 
 From a checkout:
@@ -123,7 +136,7 @@ Move unowned older `mlx-*` skill folders aside before the first managed install.
 ## Universal installer
 
 The preview-then-confirm installer covers `claude`, `codex`, `agy`, `opencode`,
-`openclaw`, `hermes`, `gemini`, and `agentskills` in user or project scope:
+`openclaw`, `hermes`, `gemini`, `pi`, and `agentskills` in user or project scope:
 
 ```bash
 python3 scripts/mlx-agent providers --json

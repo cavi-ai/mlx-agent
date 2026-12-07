@@ -17,18 +17,23 @@ CAPABILITIES = ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "
 class GeminiAdapterTests(unittest.TestCase):
     def test_generated_gemini_surface_is_zero_bloat_ten_files(self):
         gemini_dir = ROOT / "providers" / "gemini"
-        files = sorted(str(path.relative_to(gemini_dir)) for path in gemini_dir.rglob("*") if path.is_file())
-        self.assertEqual(10, len(files))
-        self.assertIn("gemini-extension.json", files)
-        self.assertIn(".mlx-agent-generated-files.json", files)
-        self.assertFalse((gemini_dir / "src").exists())
+        expected_skills = {Path("skills") / f"mlx-{capability}" / "SKILL.md" for capability in CAPABILITIES}
+        expected_artifacts = expected_skills | {Path("gemini-extension.json")}
+        inventory_path = Path(".mlx-agent-generated-files.json")
+        files = {
+            path.relative_to(gemini_dir)
+            for path in gemini_dir.rglob("*")
+            if path.is_file() and path.suffix != ".pyc"
+        }
+        self.assertEqual(expected_artifacts | {inventory_path}, files)
+        inventory = json.loads((gemini_dir / inventory_path).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(path.as_posix() for path in expected_artifacts), inventory["files"])
         manifest = json.loads((gemini_dir / "gemini-extension.json").read_text(encoding="utf-8"))
         self.assertEqual("mlx-agent", manifest["name"])
         self.assertEqual(json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], manifest["version"])
-        for capability in CAPABILITIES:
-            skill_md = gemini_dir / "skills" / "mlx-{0}".format(capability) / "SKILL.md"
-            self.assertTrue(skill_md.is_file())
-            self.assertIn("<plugin-root>/scripts/mlx-agent", skill_md.read_text(encoding="utf-8"))
+        for relative in sorted(expected_skills):
+            with self.subTest(skill=relative):
+                self.assertIn("<plugin-root>/scripts/mlx-agent", (gemini_dir / relative).read_text(encoding="utf-8"))
 
     def test_gemini_user_and_project_lifecycle_coexists_with_agy_and_runs_from_unrelated_cwd(self):
         with tempfile.TemporaryDirectory() as directory:

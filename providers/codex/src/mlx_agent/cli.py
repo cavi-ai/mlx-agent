@@ -2937,6 +2937,7 @@ def _installer_registry():
         xdg_config_home=xdg_config_home,
         openclaw_state_dir=_env_path("OPENCLAW_STATE_DIR"),
         hermes_home=_env_path("HERMES_HOME"),
+        pi_agent_dir=_env_path("PI_CODING_AGENT_DIR"),
     )
 
 

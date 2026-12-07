@@ -31,14 +31,14 @@ class ManifestTests(unittest.TestCase):
             },
         )
 
-    def test_manifest_has_eight_capabilities_seven_providers_and_canonical_roles(self):
+    def test_manifest_has_eight_capabilities_nine_providers_and_canonical_roles(self):
         manifest = json.loads((ROOT / "plugin.json").read_text())
         roles = manifest["roles"]
 
         self.assertEqual(set(manifest["capabilities"]), {"scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"})
         self.assertEqual(
             set(manifest["providers"]),
-            {"claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "agentskills"},
+            {"claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "pi", "agentskills"},
         )
         self.assertEqual(validate_manifest(ROOT / "plugin.json"), [])
         self.assertEqual(manifest["schema_version"], "1.1")
@@ -69,6 +69,8 @@ class ManifestTests(unittest.TestCase):
                 manifest["providers"][provider]["commands"],
                 ["mlx-scout", "mlx-adopt", "mlx-wire", "mlx-bench", "mlx-doctor", "mlx-watch", "mlx-fleet", "mlx-task"],
             )
+        self.assertEqual([], manifest["providers"]["pi"]["commands"])
+        self.assertEqual([], manifest["providers"]["pi"]["capabilities"])
         self.assertEqual(
             ["mlx-agent:mlx-scout", "mlx-agent:mlx-adopt", "mlx-agent:mlx-wire", "mlx-agent:mlx-bench", "mlx-agent:mlx-doctor", "mlx-agent:mlx-watch", "mlx-agent:mlx-fleet", "mlx-agent:mlx-task"],
             manifest["providers"]["codex"]["commands"],

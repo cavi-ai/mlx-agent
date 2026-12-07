@@ -17,6 +17,7 @@ from pathlib import Path
 _AGY_USER_PLUGIN_SUFFIX = Path(".gemini") / "config" / "plugins" / "mlx-agent"
 _AGY_PROJECT_PLUGIN_SUFFIX = Path(".agents") / "plugins" / "mlx-agent"
 _GEMINI_EXTENSION_SUFFIX = Path(".gemini") / "extensions" / "mlx-agent"
+_PI_PACKAGE_SUFFIX = Path("extensions") / "mlx-agent"
 
 
 def _clean_root(value):
@@ -180,13 +181,14 @@ class ProviderRegistry:
 
     def __init__(
         self, manifest_path, home=None, config_root=None, xdg_config_home=None,
-        openclaw_state_dir=None, hermes_home=None,
+        openclaw_state_dir=None, hermes_home=None, pi_agent_dir=None,
     ):
         home = _clean_root(home)
         config_root = _clean_root(config_root)
         xdg_config_home = _clean_root(xdg_config_home)
         openclaw_state_dir = _clean_root(openclaw_state_dir)
         hermes_home = _clean_root(hermes_home)
+        pi_agent_dir = _clean_root(pi_agent_dir)
         self.manifest_path = Path(manifest_path).resolve()
         self.home = Path(home).expanduser().resolve() if home else Path.home().resolve()
         # Receipts are state, not configuration, and belong in the XDG state
@@ -207,6 +209,10 @@ class ProviderRegistry:
             Path(hermes_home).expanduser().resolve()
             if hermes_home else (self.home / ".hermes").resolve()
         )
+        self.pi_agent_dir = (
+            Path(pi_agent_dir).expanduser().resolve()
+            if pi_agent_dir else (self.home / ".pi" / "agent").resolve()
+        )
 
     def _template_roots(self):
         return {
@@ -214,6 +220,7 @@ class ProviderRegistry:
             "xdg_config_home": str(self.xdg_config_home),
             "openclaw_state_dir": str(self.openclaw_state_dir),
             "hermes_home": str(self.hermes_home),
+            "pi_agent_dir": str(self.pi_agent_dir),
         }
 
     def definitions(self):
@@ -248,11 +255,8 @@ class ProviderRegistry:
         if not isinstance(invocation, dict) or set(invocation) != {"kind", "prefix"}:
             raise ValueError("provider {0}.invocation is invalid".format(provider_id))
         invocation_kind, invocation_prefix = invocation["kind"], invocation["prefix"]
-        if invocation_kind not in {"command", "skill"} or not isinstance(invocation_prefix, str):
-            raise ValueError("provider {0}.invocation is invalid".format(provider_id))
-        if invocation_kind == "command" and invocation_prefix != "/":
-            raise ValueError("provider {0}.invocation is invalid".format(provider_id))
-        if invocation_kind == "skill" and invocation_prefix not in {"", "$"}:
+        prefixes = {"command": ("/",), "skill": ("", "$"), "provider": ("",)}
+        if not isinstance(invocation_kind, str) or invocation_prefix not in prefixes.get(invocation_kind, ()):
             raise ValueError("provider {0}.invocation is invalid".format(provider_id))
         minimum_version = value["minimum_version"]
         last_tested_version = value["last_tested_version"]
@@ -336,6 +340,8 @@ class ProviderRegistry:
             self._validate_hermes_layout(user_root, project_root, artifacts)
         if provider_id == "gemini":
             self._validate_gemini_layout(user_root, project_root, artifacts)
+        if provider_id == "pi":
+            self._validate_pi_layout(user_root, project_root, artifacts)
         return ProviderDefinition(
             id=provider_id,
             detect_commands=tuple(commands),
@@ -423,6 +429,15 @@ class ProviderRegistry:
         if not any(item.destination == Path("src/mlx_agent/cli.py") for item in artifacts):
             raise ValueError("provider gemini must install its runtime package")
 
+    def _validate_pi_layout(self, user_root, project_root, artifacts):
+        if user_root != _physical(_logical(self.pi_agent_dir / _PI_PACKAGE_SUFFIX)):
+            raise ValueError("provider pi.user_root must target extensions/mlx-agent in the Pi agent directory")
+        if project_root != Path(".pi") / _PI_PACKAGE_SUFFIX:
+            raise ValueError("provider pi.project_root must target .pi/extensions/mlx-agent")
+        required = {Path("index.ts"), Path("src/mlx_agent/pi_provider.ts"), Path("src/mlx_agent/opencode_provider.py")}
+        if not required.issubset(item.destination for item in artifacts):
+            raise ValueError("provider pi must install its extension and model discovery runtime")
+
     def _user_root(self, template, provider_id):
         if not isinstance(template, str) or "{project}" in template:
             raise ValueError("provider {0}.user_root is invalid".format(provider_id))
@@ -434,6 +449,8 @@ class ProviderRegistry:
             self.home, self.config_root, self.xdg_config_home,
             self.openclaw_state_dir, self.hermes_home,
         )
+        if provider_id == "pi":
+            allowed_roots += (self.pi_agent_dir,)
         if not any(root == path or root in path.parents for root in allowed_roots):
             raise ValueError("provider {0}.user_root must be under an approved user configuration root".format(provider_id))
         return _physical(path)

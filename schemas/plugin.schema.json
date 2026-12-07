@@ -289,6 +289,7 @@
         "openclaw",
         "hermes",
         "gemini",
+        "pi",
         "agentskills"
       ],
       "properties": {
@@ -311,6 +312,9 @@
           "$ref": "#/$defs/provider"
         },
         "gemini": {
+          "$ref": "#/$defs/provider"
+        },
+        "pi": {
           "$ref": "#/$defs/provider"
         },
         "agentskills": {
@@ -437,7 +441,6 @@
             ]
           },
           "uniqueItems": true,
-          "minItems": 8,
           "maxItems": 8
         },
         "commands": {
@@ -452,7 +455,7 @@
           "additionalProperties": false,
           "required": ["kind", "prefix"],
           "properties": {
-            "kind": {"enum": ["command", "skill"]},
+            "kind": {"enum": ["command", "skill", "provider"]},
             "prefix": {"enum": ["/", "$", ""]}
           },
           "allOf": [
@@ -463,6 +466,10 @@
             {
               "if": {"properties": {"kind": {"const": "skill"}}},
               "then": {"properties": {"prefix": {"enum": ["$", ""]}}}
+            },
+            {
+              "if": {"properties": {"kind": {"const": "provider"}}},
+              "then": {"properties": {"prefix": {"const": ""}}}
             }
           ]
         },
@@ -529,10 +536,18 @@
       },
       "allOf": [
         {
+          "if": {"properties": {"invocation": {"properties": {"kind": {"const": "provider"}}}}},
+          "then": {"properties": {"capabilities": {"maxItems": 0}, "commands": {"maxItems": 0}}},
+          "else": {"properties": {"capabilities": {"minItems": 8}}}
+        },
+        {
+          "if": {"properties": {"native": {"const": true}, "invocation": {"properties": {"kind": {"enum": ["command", "skill"]}}}}},
+          "then": {"properties": {"commands": {"minItems": 1}}}
+        },
+        {
           "if": {"properties": {"native": {"const": true}}},
           "then": {
             "properties": {
-              "commands": {"minItems": 1},
               "detect_commands": {"minItems": 1},
               "minimum_version": {"type": "string"},
               "version_probe": {"type": "object"},

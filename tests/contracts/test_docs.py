@@ -28,8 +28,8 @@ TOOL_USE_DOC_PATHS = (
     ROOT / "docs" / "guides" / "adopt.md",
     ROOT / "docs" / "security.md",
 )
-PROVIDERS = ("claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "agentskills")
-NATIVE_PROVIDERS = ("claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini")
+NATIVE_PROVIDERS = ("claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "pi")
+PROVIDERS = NATIVE_PROVIDERS + ("agentskills",)
 COMMANDS = ("mlx-scout", "mlx-adopt", "mlx-wire", "mlx-bench", "mlx-doctor", "mlx-watch", "mlx-fleet", "mlx-task")
 EVIDENCE_FIELDS = ("schema", "install_round_trip", "native_discovery", "bundle_execution", "model_backed_invocation")
 # Three dotted numbers inside a longer run, such as a loopback address, are not a version.
@@ -56,8 +56,12 @@ class DocumentationContractTests(unittest.TestCase):
                 self.assertIsInstance(entry["last_tested_version"], str)
                 self.assertEqual(["user", "project"], entry["scopes"])
                 self.assertTrue(entry["config_paths"])
-                self.assertEqual(set(COMMANDS), {item["command"] for item in entry["capabilities"].values()})
-                self.assertEqual({"scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"}, set(entry["capabilities"]))
+                if provider_id == "pi":
+                    self.assertEqual("mlx-agent", entry["model_provider"])
+                    self.assertEqual({}, entry["capabilities"])
+                else:
+                    self.assertEqual(set(COMMANDS), {item["command"] for item in entry["capabilities"].values()})
+                    self.assertEqual({"scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"}, set(entry["capabilities"]))
                 self.assertEqual({"status", "date", "summary"}, set(entry["last_smoke_test"]))
                 self.assertEqual(
                     {"id", "status", "date", "environment", "cli_version", "scopes_tested", "native_discovery", "fixture_bundle", "uninstall"},
@@ -104,6 +108,9 @@ class DocumentationContractTests(unittest.TestCase):
                     self.assertIn("mlx-agent {0}".format(command), text)
                 for capability in entry["capabilities"].values():
                     self.assertIn(capability["invocation"], text)
+                if provider_id == "pi":
+                    self.assertIn("/model", text)
+                    self.assertIn(entry["model_provider"], text)
                 self.assertIn("--dry-run", text)
                 self.assertIn("--preview-hash", text)
 

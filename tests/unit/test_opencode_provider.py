@@ -14,6 +14,18 @@ def service(port, path, runtime="splash", alive=True, argv_match=True):
 
 
 class ProviderModelsTests(unittest.TestCase):
+    def test_unkeyed_serving_receipt_does_not_need_a_key_file(self):
+        unkeyed = dict(service(8094, "/models/Unkeyed"), api_key_sha256=None, endpoint={"auth_required": False})
+        keyed = dict(service(8095, "/models/Keyed"), api_key_sha256="a" * 64, endpoint={"auth_required": True})
+
+        def missing_key_file(entry):
+            raise InferenceError("endpoint_key_unavailable", "unreadable", "run as owner")
+
+        self.assertEqual(
+            [{"id": "Unkeyed", "runtime": "splash", "settings": {"baseURL": "http://127.0.0.1:8094/v1"}}],
+            provider_models(discover=lambda: {"services": [unkeyed, keyed]}, key=missing_key_file),
+        )
+
     def test_lists_each_uniquely_named_live_chat_endpoint_with_its_key(self):
         services = [
             service(8095, "/models/Qwen3.8-Flash-Next-Strata-Q2_0"),
@@ -83,6 +95,21 @@ class FrontDoorProviderTests(unittest.TestCase):
         self.assertEqual([(row["id"], row["runtime"]) for row in rows],
                          [("chat", "front_door"), ("vision", "mlx-vlm")])
         self.assertTrue(all(row["settings"]["baseURL"] == self.url for row in rows))
+
+    def test_pathless_live_chat_uses_the_endpoint_catalog(self):
+        self.rows = [
+            {"id": "router-model", "object": "model", "context_length": 32768, "vision": True},
+            {"id": "task-only", "object": "model", "task_kinds": ["mesh_generation"]},
+        ]
+        port = self.server.server_port
+        endpoint = {"api_base": self.url, "auth_required": True}
+        live = dict(service(port, None), endpoint=endpoint, api_key_sha256="a" * 64)
+        with patch.dict("os.environ", {}, clear=True):
+            rows = provider_models(discover=lambda: {"services": [live]}, key=lambda _: "local-test-key")
+        self.assertEqual([{
+            "id": "router-model", "runtime": "splash", "contextWindow": 32768, "vision": True,
+            "settings": {"baseURL": self.url, "apiKey": "local-test-key"},
+        }], rows)
 
     def test_invalid_or_unauthenticated_opt_in_never_falls_back(self):
         cases = [(self.url, "wrong"), ("http://localhost:42/v1", "local-test-key"),

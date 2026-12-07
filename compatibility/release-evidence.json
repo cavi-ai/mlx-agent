@@ -10,6 +10,7 @@
     "openclaw": {"id": "rc-2026-11-22-openclaw", "status": "fixture", "date": "2026-11-22", "environment": "macOS arm64", "cli_version": "2026.11.5", "scopes_tested": ["user", "project"], "native_discovery": "openclaw skills list reported all eight skills in both scopes", "fixture_bundle": "passed", "uninstall": "passed"},
     "hermes": {"id": "rc-2026-10-15-hermes", "status": "fixture", "date": "2026-10-15", "environment": "macOS arm64", "cli_version": "0.19.1", "scopes_tested": ["user", "project"], "native_discovery": "hermes skills list reported all seven user-scope skills; 0.19.1 has no project skill discovery", "fixture_bundle": "passed", "uninstall": "passed"},
     "gemini": {"id": "rc-2026-11-22-gemini", "status": "fixture", "date": "2026-11-22", "environment": "macOS arm64", "cli_version": "0.34.0", "scopes_tested": ["user", "project"], "native_discovery": "not run (gemini CLI not installed on test host)", "fixture_bundle": "passed", "uninstall": "passed"},
+    "pi": {"id": "2026-12-04-pi", "status": "fixture", "date": "2026-12-04", "environment": "macOS arm64", "cli_version": "1.8.0", "scopes_tested": ["user", "project"], "native_discovery": "Pi selected mlx-agent in both installed scopes", "fixture_bundle": "passed", "uninstall": "passed"},
     "agentskills": {"id": "rc-2026-07-17-agentskills", "status": "fixture", "date": "2026-07-17", "environment": "macOS arm64", "cli_version": "portable format", "scopes_tested": ["user", "project"], "native_discovery": "not applicable", "fixture_bundle": "passed", "uninstall": "passed"}
   }
 }

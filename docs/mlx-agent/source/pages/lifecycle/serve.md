@@ -382,6 +382,18 @@ draft in the Hugging Face cache. Splash refuses to start without one.
 `convert scan` reports each quantized MLX output's Splash family, as Splash's
 engine checks its configuration.
 
+Qwen4-35B-A3B requires [Splash 1.7.6](https://github.com/incoai/splash/releases/tag/1.7.6)
+or later. Cache the MLX checkpoint and its RadixArk DFlash2 draft before serving:
+
+```bash
+hf download mlx-community/Qwen4-35B-A3B-4bit
+hf download RadixArk/Qwen4-35B-A3B-Dflash2
+python3 scripts/mlx-agent serve start --repo mlx-community/Qwen4-35B-A3B-4bit --runtime splash --json
+```
+
+Review the preview and repeat the serve command with
+`--confirm --preview-hash <hash>`.
+
 - `--splash-draft-model` selects a local DFlash2 draft directory
   (`config.json` with `dflash_config`, and safetensors weights).
 - `--splash-max-memory-gb` caps Splash memory in decimal GB (1–1024).

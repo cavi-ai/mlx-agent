@@ -20,9 +20,9 @@ Each host gets eight capabilities:
 | `mlx-task` | Run, track and collect durable local inference tasks. |
 
 Claude Code, OpenCode, OpenClaw and Hermes Agent invoke them as `/mlx-*`
-commands. Codex uses `$mlx-agent:mlx-*` skills. Agy, Gemini CLI and portable AgentSkills
-hosts load the named `mlx-*` skills. [Installation](installation.md) covers each
-host.
+commands. Codex uses `$mlx-agent:mlx-*`. Agy, Gemini CLI and portable AgentSkills
+hosts load the named `mlx-*` skills. Pi connects to served models through its
+`/model` menu. [Installation](installation.md) covers each host.
 
 Command arguments are treated as opaque data. Claude Code passes them to the
 bundled MCP tool, OpenCode passes them on stdin to a narrow custom tool, and

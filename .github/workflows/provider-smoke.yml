@@ -4,13 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       provider:
-        description: Optional authenticated provider smoke to run
+        description: Optional native provider smoke to run
         required: true
         default: none
         type: choice
-        options: [none, codex, agy, openclaw, all]
+        options: [none, codex, agy, openclaw, pi, all]
       run_live:
-        description: Run an authenticated provider CLI smoke; credentials and license consent must already be configured on the runner.
+        description: Run a native CLI smoke; set up credentials and license consent on the runner if the selected provider requires them.
         required: true
         default: false
         type: boolean
@@ -31,10 +31,15 @@ jobs:
       - name: Run deterministic provider contracts
         run: |
           mkdir -p smoke-results
-          PYTHONPATH=src python -m unittest tests.contracts.test_agy_adapter tests.contracts.test_codex_adapter tests.contracts.test_opencode_adapter -v >/dev/null
+          PYTHONPATH=src python -m unittest -v \
+            tests.contracts.test_agy_adapter tests.contracts.test_codex_adapter \
+            tests.contracts.test_gemini_adapter tests.contracts.test_opencode_adapter \
+            tests.contracts.test_pi_adapter.PiAdapterTests >/dev/null
           printf 'deterministic provider contracts: passed\n' > smoke-results/contracts.txt
           bash tests/smoke/opencode.sh >/dev/null
           printf 'OpenCode equivalent no-shell argv/stdin fixture: passed\n' > smoke-results/opencode-equivalent-transport.txt
+      - name: Check the Gemini extension lifecycle with fixtures
+        run: bash tests/smoke/gemini.sh > smoke-results/gemini-fixture.txt
       - name: Upload non-secret smoke evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -52,7 +57,7 @@ jobs:
         run: |
           mkdir -p smoke-results
           printf 'provider=%s\n' '${{ inputs.provider }}' > smoke-results/selection.txt
-          printf 'Native CLIs are never installed by this workflow. The runner must already satisfy the provider license and authentication requirements.\n' >> smoke-results/selection.txt
+          printf 'Install the selected native CLI on the runner ahead of time and satisfy any license and authentication requirements.\n' >> smoke-results/selection.txt
       - name: Codex isolated lifecycle smoke
         if: inputs.provider == 'codex' || inputs.provider == 'all'
         run: |
@@ -68,6 +73,11 @@ jobs:
         run: |
           bash tests/smoke/openclaw.sh >/dev/null
           printf 'OpenClaw isolated provider discovery: passed\n' > smoke-results/openclaw.txt
+      - name: Pi isolated model provider
+        if: inputs.provider == 'pi' || inputs.provider == 'all'
+        run: |
+          MLX_AGENT_PI_SMOKE=1 PYTHONPATH=src python3 -m unittest -v tests.contracts.test_pi_adapter.PiNativeSmokeTests >/dev/null
+          printf 'Pi model selection, authenticated fixture chat, and uninstall: passed\n' > smoke-results/pi.txt
       - name: Upload non-secret smoke evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

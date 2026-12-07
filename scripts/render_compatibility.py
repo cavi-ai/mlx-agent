@@ -25,6 +25,7 @@ PACKAGE_TYPES = {
     "openclaw": "Native skills",
     "hermes": "Native skills",
     "gemini": "Native extension",
+    "pi": "Model provider",
     "agentskills": "Portable skills",
 }
 
@@ -55,7 +56,10 @@ def _load_matrix(path):
         if not isinstance(entry.get("documentation"), str) or not entry["documentation"]:
             raise ValueError("provider {0} has invalid documentation".format(provider_id))
         capabilities = entry.get("capabilities")
-        if not isinstance(capabilities, dict) or set(capabilities) != {"scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"}:
+        model_provider = entry.get("model_provider")
+        expected = set() if model_provider else {"scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"}
+        if ("model_provider" in entry and (not isinstance(model_provider, str) or not model_provider)
+                or not isinstance(capabilities, dict) or set(capabilities) != expected):
             raise ValueError("provider {0} has invalid capabilities".format(provider_id))
         smoke = entry.get("last_smoke_test")
         if not isinstance(smoke, dict) or set(smoke) != {"status", "date", "summary"} or smoke["status"] not in statuses:
@@ -120,15 +124,18 @@ def render(matrix):
         "| --- | --- | --- |",
     ]
     for provider_id, entry in matrix["providers"].items():
-        capabilities = "<br>".join(
-            "`{0}`".format(entry["capabilities"][name]["invocation"])
-            for name in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task")
-        )
+        if "model_provider" in entry:
+            usage = "Select `{0}` in `/model`".format(entry["model_provider"])
+        else:
+            usage = "<br>".join(
+                "`{0}`".format(entry["capabilities"][name]["invocation"])
+                for name in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task")
+            )
         provider = "[{0}]({1})".format(entry["display_name"], entry["documentation"])
         lines.append("| {0} | {1} | {2} |".format(
             _cell(provider),
             _cell(PACKAGE_TYPES[provider_id]),
-            _cell(capabilities),
+            _cell(usage),
         ))
     lines.extend([END, ""])
     return "\n".join(lines)

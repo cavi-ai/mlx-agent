@@ -22,7 +22,7 @@ class ProviderRegistryTests(unittest.TestCase):
             definitions = registry.definitions()
 
             self.assertEqual(
-                {"claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "agentskills"},
+                {"claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "pi", "agentskills"},
                 set(definitions),
             )
             for provider_id, definition in definitions.items():
@@ -37,7 +37,7 @@ class ProviderRegistryTests(unittest.TestCase):
                         expected_root = root / "home/.openclaw"
                     elif provider_id == "hermes":
                         expected_root = root / "home/.hermes"
-                    elif provider_id in {"agy", "opencode", "gemini"}:
+                    elif provider_id in {"agy", "opencode", "gemini", "pi"}:
                         expected_root = root / "home"
                     else:
                         expected_root = root / "config"
@@ -167,7 +167,7 @@ class ProviderRegistryTests(unittest.TestCase):
             definitions = registry.definitions()
 
             self.assertEqual(
-                {"claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "agentskills"},
+                {"claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "pi", "agentskills"},
                 set(definitions),
             )
             self.assertEqual(elsewhere.resolve(), definitions["opencode"].user_root)

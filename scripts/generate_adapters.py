@@ -15,7 +15,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPPORTED_PROVIDERS = ("claude", "codex", "agy", "opencode", "gemini", "agentskills")
+SUPPORTED_PROVIDERS = ("claude", "codex", "agy", "opencode", "gemini", "pi", "agentskills")
 CAPABILITIES = ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task")
 INVENTORY_NAME = ".mlx-agent-generated-files.json"
 INVENTORY_SCHEMA_VERSION = 3
@@ -845,6 +845,106 @@ def _runtime_bundle(destination: Path, source_root: Optional[Path] = None) -> Di
     return bundle
 
 
+def _pi_provider_extension() -> str:
+    return r'''import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import type { Model } from "@earendil-works/pi-ai"
+import type { Provider } from "@earendil-works/pi-ai/models"
+import { openAICompletionsApi } from "@earendil-works/pi-ai/compat"
+import { execFile } from "node:child_process"
+import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
+
+const providerId = "mlx-agent"
+const localApiKey = "mlx-agent-local"
+const runtimeRoot = fileURLToPath(new URL("../", import.meta.url))
+
+type Served = {
+  id: string
+  runtime: string
+  contextWindow?: number
+  vision?: boolean
+  settings: { baseURL: string; apiKey?: string }
+}
+type ChatModel = Model<"openai-completions">
+
+function isServed(value: unknown): value is Served {
+  const row = value as Served | null
+  const endpoint = typeof row?.settings?.baseURL === "string"
+    ? /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/v1$/.exec(row.settings.baseURL)
+    : null
+  return typeof row?.id === "string" && row.id.length > 0 && typeof row.runtime === "string"
+    && endpoint !== null && Number(endpoint[1]) <= 65535
+    && (row.settings.apiKey === undefined ||
+        (typeof row.settings.apiKey === "string" && /^[\x21-\x7e]{1,512}$/.test(row.settings.apiKey)))
+}
+
+async function discover(): Promise<Served[]> {
+  try {
+    const { stdout } = await promisify(execFile)("python3", ["-m", "mlx_agent.opencode_provider"], {
+      cwd: runtimeRoot,
+      env: { ...process.env, PYTHONPATH: runtimeRoot },
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+      encoding: "utf8",
+    })
+    const models = JSON.parse(stdout)?.models
+    return Array.isArray(models) ? models.filter(isServed) : []
+  } catch {
+    return []
+  }
+}
+
+export default async function (pi: ExtensionAPI) {
+  const routes = new Map((await discover()).map((row) => [row.id, row]))
+  const models: ChatModel[] = [...routes.values()].map((row): ChatModel => {
+    const reportedContext = row.contextWindow
+    const contextWindow = typeof reportedContext === "number" && Number.isSafeInteger(reportedContext)
+      && reportedContext > 0 ? reportedContext : 8192
+    return {
+      id: row.id,
+      name: row.id,
+      provider: providerId,
+      api: "openai-completions",
+      baseUrl: row.settings.baseURL,
+      reasoning: false,
+      input: row.runtime === "mlx-vlm" || row.vision === true ? ["text", "image"] : ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow,
+      maxTokens: Math.min(2048, contextWindow),
+      compat: { supportsStore: false, supportsStrictMode: false, maxTokensField: "max_tokens" },
+    }
+  })
+  const transport = openAICompletionsApi()
+  const route = (model: ChatModel) => {
+    const entry = routes.get(model.id)
+    if (!entry) throw new Error("MLX Agent model is no longer available. Reload Pi's provider catalog.")
+    return { model: { ...model, baseUrl: entry.settings.baseURL }, apiKey: entry.settings.apiKey ?? localApiKey }
+  }
+  const provider: Provider<"openai-completions"> = {
+    id: providerId,
+    name: "MLX Agent",
+    auth: {
+      apiKey: {
+        name: "MLX Agent local discovery",
+        check: async () => models.length ? { type: "api_key", source: "MLX Agent" } : undefined,
+        resolve: async () => models.length ? { auth: { apiKey: localApiKey }, source: "MLX Agent" } : undefined,
+      },
+    },
+    getModels: () => models,
+    stream(model, context, options) {
+      const target = route(model)
+      return transport.stream(target.model, context, { ...options, apiKey: target.apiKey })
+    },
+    streamSimple(model, context, options) {
+      const target = route(model)
+      return transport.streamSimple(target.model, context, { ...options, apiKey: target.apiKey })
+    },
+  }
+  pi.registerProvider(provider)
+}
+'''
+
+
 def _surface(path: Path) -> Optional[Path]:
     if path.parts[:2] == ("providers", "codex"):
         return Path("providers/codex")
@@ -854,6 +954,8 @@ def _surface(path: Path) -> Optional[Path]:
         return Path("providers/opencode")
     if path.parts[:2] == ("providers", "gemini"):
         return Path("providers/gemini")
+    if path.parts[:2] == ("providers", "pi"):
+        return Path("providers/pi")
     if path.parts[:2] == ("providers", "agentskills"):
         return Path("providers/agentskills")
     return None
@@ -874,6 +976,8 @@ def _surface_id(surface: Optional[Path]) -> str:
         return "opencode-package"
     if surface == Path("providers/gemini"):
         return "gemini-extension"
+    if surface == Path("providers/pi"):
+        return "pi-provider"
     if surface == Path("providers/agentskills"):
         return "agentskills-package"
     raise ValueError("unknown generated surface: {0}".format(surface))
@@ -930,6 +1034,8 @@ def _allowed_surface_paths(surface: Optional[Path]) -> set:
         for capability in CAPABILITIES:
             allowed.add(Path("skills/mlx-{0}/SKILL.md".format(capability)))
         return allowed
+    if surface == Path("providers/pi"):
+        return {Path("index.ts"), Path("src/mlx_agent/pi_provider.ts")}
     if surface == Path("providers/agentskills"):
         allowed = set()
         for capability in CAPABILITIES:
@@ -1019,6 +1125,9 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
         for capability in CAPABILITIES:
             skill_root = gemini_root / "skills" / "mlx-{0}".format(capability)
             rendered[skill_root / "SKILL.md"] = _generic_skill_markdown(manifest, capability, plugin_package=True)
+    if "pi" in selected:
+        rendered[Path("providers/pi/index.ts")] = 'export { default } from "./src/mlx_agent/pi_provider.ts"\n'
+        rendered[Path("providers/pi/src/mlx_agent/pi_provider.ts")] = _pi_provider_extension()
     if "agentskills" in selected:
         for capability in CAPABILITIES:
             skill_root = Path("providers/agentskills/mlx-{0}".format(capability))

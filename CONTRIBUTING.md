@@ -39,7 +39,7 @@ pages instead. Build into a separate staging directory when checking a change.
 ## Pull requests
 
 `main` requires signed commits and the Python 3.12 check. Pull requests run the
-full suite on Linux. A push to `main` updates the downstream pin. Run the full
+full suite on Apple Silicon. A push to `main` updates the downstream pin. Run the full
 native suite through the manual **Experiment regressions** workflow when changing
 the optional engine.
 

@@ -88,7 +88,8 @@ def provider_models(discover=None, key=None):
     table = {}
     for service in services:
         port = service.get("port")
-        if not (service.get("alive") and service.get("argv_match") and service.get("runtime") in CHAT_RUNTIMES
+        runtime = service.get("runtime")
+        if not (service.get("alive") and service.get("argv_match") and runtime in CHAT_RUNTIMES
                 and type(port) is int and 1 <= port <= 65535):
             continue
         path = service.get("path")
@@ -97,18 +98,20 @@ def provider_models(discover=None, key=None):
         endpoint = service.get("endpoint")
         if not has_path and not (isinstance(endpoint, dict) and endpoint.get("api_base") == base):
             continue
+        # Direct Splash advertises its own ID and limits. JIT aliases belong to the gateway.
+        use_path_id = has_path and (runtime != "splash" or service.get("jit"))
         unkeyed = (isinstance(endpoint, dict) and endpoint.get("auth_required") is False
                    and service.get("api_key_sha256") is None)
         try:
             secret = None if unkeyed else key(service)
         except InferenceError:
-            if has_path:
+            if use_path_id:
                 table[public_model_name(path)] = None
             continue
         settings = {"baseURL": base}
         if secret is not None:
             settings["apiKey"] = secret
-        if has_path:
+        if use_path_id:
             rows = [{"id": public_model_name(path), "object": "model"}]
         else:
             remaining = catalog_deadline - time.monotonic()
@@ -119,7 +122,7 @@ def provider_models(discover=None, key=None):
             name = row.get("id")
             if not isinstance(name, str) or not name or row.get("object") != "model" or "task_kinds" in row:
                 continue
-            model = {"id": name, "runtime": service["runtime"], "settings": settings}
+            model = {"id": name, "runtime": runtime, "settings": settings}
             context_window = row.get("max_model_len") or row.get("context_length")
             if type(context_window) is int and context_window > 0:
                 model["contextWindow"] = context_window

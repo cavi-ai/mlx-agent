@@ -4,13 +4,15 @@ An optional first-frame image conditions the video (image-to-video) and an optio
 it (audio-to-video: the audio latents stay fixed, so mouths and motion follow the sound, and the MP4
 carries that audio). The port passes the Gemma attention mask as booleans: the package's additive
 bfloat16 mask turns fully padded rows into NaN at 1024 tokens on MLX 0.32, which decodes every frame
-black.
+black. The port joins the audio itself, within MUX_SECONDS: the package's ffmpeg call has no time
+limit.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import subprocess
 import sys
 import tempfile
 import time
@@ -19,6 +21,7 @@ from unittest import mock
 
 REQUIRED = ("transformer", "text_projections", "vae/encoder", "vae/decoder", "audio_vae", "vocoder", "text_encoder",
             "tokenizer")
+MUX_SECONDS = 60
 
 
 class Model:
@@ -128,6 +131,22 @@ def _pixel_std(frames) -> float:
     return max(squares / count - mean * mean, 0.0) ** 0.5
 
 
+def add_audio(video_path, audio_path, output_path) -> bool:
+    """Write ``output_path`` as the video with the audio as AAC; False when ffmpeg fails or runs past MUX_SECONDS.
+
+    The fast AAC coder is one pass. ffmpeg's default coder can search without end on near-silent audio.
+    """
+    command = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(video_path), "-i", str(audio_path),
+               "-c:v", "copy", "-c:a", "aac", "-aac_coder", "fast", "-shortest", str(output_path)]
+    try:
+        subprocess.run(command, check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=MUX_SECONDS)
+    except (OSError, subprocess.SubprocessError) as error:
+        detail = (getattr(error, "stderr", None) or b"").decode(errors="replace").strip()[-400:]
+        print("ffmpeg did not add the audio: {0} {1}".format(error, detail).strip(), file=sys.stderr)
+        return False
+    return True
+
+
 def generate(model: Model, prompt: str, out: str, width: int = 768, height: int = 512, frames: int = 97,
              fps: int = 24, steps: int = 8, seed: int = 42, image: str | None = None, audio: str | None = None,
              audio_start: float = 0.0) -> dict:
@@ -138,10 +157,9 @@ def generate(model: Model, prompt: str, out: str, width: int = 768, height: int 
     from mlx_video.models.ltx_2.text_encoder import LanguageModel, LTX2TextEncoder
 
     muxed = {}
-    mux = ltx.mux_video_audio
 
     def checked_mux(video_path, audio_path, output_path):
-        muxed["ok"] = bool(mux(video_path, audio_path, output_path))
+        muxed["ok"] = add_audio(video_path, audio_path, output_path)
         return muxed["ok"]
 
     Path(out).parent.mkdir(parents=True, exist_ok=True)

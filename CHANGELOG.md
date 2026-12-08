@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- LTX video renders join their audio with ffmpeg's one-pass AAC coder inside a 60-second limit. ffmpeg's default AAC coder could search without end on a near-silent track and hold the render until the job timeout.
+
 ## 0.18.0 - 2026-12-04
 
 - Report completed steps and elapsed time for supported one-off image generation in `task status --json`.

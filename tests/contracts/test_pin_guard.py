@@ -83,10 +83,17 @@ class PinGuardTests(unittest.TestCase):
 
     def test_consumer_dispatch_is_never_changed(self):
         result = self.change(lambda: self.edit(
-            ".github/workflows/test.yml", "repos/cavi-ai/mlx-workbench/dispatches",
-            "repos/cavi-ai/other/dispatches"))
+            ".github/workflows/test.yml", "repos/cavi-ai/mlx-workbench/actions",
+            "repos/cavi-ai/other/actions"))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("changes the pin-consumers job", result.stdout)
+
+    def test_runner_and_time_limit_may_move(self):
+        result = self.change(lambda: self.edit(
+            ".github/workflows/test.yml",
+            "    runs-on: linux-x64\n    timeout-minutes: 5\n    steps:\n      - name: Start pin-engine",
+            "    runs-on: linux-arm64\n    timeout-minutes: 7\n    steps:\n      - name: Start pin-engine"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_main_guard_judges_a_rewritten_guard(self):
         def disable_guard():

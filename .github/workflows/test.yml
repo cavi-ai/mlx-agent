@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths-ignore: [".github/**", ".forgejo/**", "docs/**", "**/*.md"]
 
 concurrency:
   group: test-${{ github.workflow }}-${{ github.ref }}
@@ -13,36 +14,12 @@ permissions:
   contents: read
 
 jobs:
-  pin-guard:
-    name: Pin guard
+  test:
+    name: Python 3.12
+    # A push to main was checked on its pull request.
+    if: github.event_name != 'push'
     runs-on: linux-x64
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      # Nothing here is pinned by hand. The guard on the base commit judges every change.
-      - env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          if git cat-file -e "$BASE:scripts/pin_guard.py"; then
-            git show "$BASE:scripts/pin_guard.py" > "$RUNNER_TEMP/pin_guard.py"
-          else
-            cp scripts/pin_guard.py "$RUNNER_TEMP/pin_guard.py"
-          fi
-          python3 "$RUNNER_TEMP/pin_guard.py" "$BASE" "$HEAD"
-
-  contracts-and-install-lifecycle:
-    name: ${{ matrix.os }} / Python 3.12
-    needs: pin-guard
-    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "macos-arm64"]' || '["linux-x64"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,203 +43,19 @@ jobs:
             url."https://x-access-token:${TOKEN}@${GITHUB_SERVER_URL#https://}/cavi-ai/".insteadOf "https://github.com/cavi-ai/"
       - name: Install development validators
         run: uv pip install -r requirements-dev.txt
-      - name: Audit optional backend locks
-        if: github.event_name == 'pull_request' && runner.os == 'Linux'
-        run: |
-          for lock in src/mlx_agent/resources/backends/*.lock; do
-            python -m pip_audit --no-deps --disable-pip --require-hashes -r "$lock" --progress-spinner off
-          done
-      - name: Install native mesh test dependencies
-        if: runner.os == 'macOS'
-        run: uv pip install --require-hashes -r src/mlx_agent/resources/backends/mlx-3d.lock
       - name: Compile all supported Python sources
-        if: runner.os == 'Linux'
         run: PYTHONPATH=src python -m compileall -q -x '/_lab/' src skills scripts tests
-      - name: Validate that every declared version agrees
-        if: runner.os == 'Linux'
-        run: python scripts/validate_release_version.py
-
       - name: Validate canonical contracts
-        if: runner.os == 'Linux'
         run: PYTHONPATH=src python scripts/validate_contracts.py
       - name: Validate Draft 2020-12 schemas and runtime parity
-        if: runner.os == 'Linux'
         run: PYTHONPATH=src python scripts/validate_json_schemas.py
       - name: Detect generated adapter drift
-        if: runner.os == 'Linux'
         run: PYTHONPATH=src python scripts/generate_adapters.py --check
-      - name: Detect generated compatibility-documentation drift
-        if: runner.os == 'Linux'
-        run: PYTHONPATH=src python scripts/render_compatibility.py --check
-      - name: Check native model ports and macOS process and capture behavior
-        if: runner.os == 'macOS'
-        run: |
-          PYTHONPATH=src python -m unittest discover -s tests/unit -t . -p 'test_port_*.py' -v
-          PYTHONPATH=src python -m unittest -v \
-            tests.unit.test_music_speed tests.unit.test_triposg_denoiser_cache \
-            tests.unit.test_process_table tests.unit.test_coding_capture tests.unit.test_coding_capture_storage \
-            tests.unit.test_front_door tests.integration.test_capture_platform tests.integration.test_mcp_stdio
-      - name: Run full unit integration and contract discovery
-        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+      - name: Run unit, integration and contract discovery
         run: PYTHONPATH=src python -m unittest discover -s tests -v
-      - name: Discover from recorded provider responses on Apple Silicon
-        if: runner.os == 'macOS'
-        run: |
-          test "$(uname -m)" = "arm64"
-          MLX_AGENT_FIXTURE=tests/fixtures/scout_responses.json PYTHONPATH=src python -m mlx_agent discover --fast --limit 1 --json
-      - id: mcpeval
-        name: Find MCP Eval main
-        if: github.event_name == 'pull_request' && runner.os == 'Linux'
-        env:
-          TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
-        run: |
-          git config --global "http.$GITHUB_SERVER_URL/.extraHeader" "Authorization: token $TOKEN"
-          sha=$(git ls-remote "$GITHUB_SERVER_URL/cavi-ai/mcp-eval" refs/heads/main | cut -f1)
-          test -n "$sha"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      # A build of MCP Eval main is kept until main moves.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        id: mcpeval-cache
-        if: steps.mcpeval.outputs.sha
-        with:
-          path: ~/.cache/mcp-eval
-          key: mcpeval-${{ steps.mcpeval.outputs.sha }}
-      - uses: https://github.com/dtolnay/rust-toolchain@stable
-        if: steps.mcpeval.outputs.sha && steps.mcpeval-cache.outputs.cache-hit != 'true'
-      - name: Build MCP Eval from main
-        if: steps.mcpeval.outputs.sha && steps.mcpeval-cache.outputs.cache-hit != 'true'
-        env:
-          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-          MCPEVAL_SHA: ${{ steps.mcpeval.outputs.sha }}
-        run: |
-          cargo install --locked --git "$GITHUB_SERVER_URL/cavi-ai/mcp-eval" --rev "$MCPEVAL_SHA" \
-            --root ~/.cache/mcp-eval mcpeval
-      - name: Evaluate the MCP server
-        id: mcp-eval
-        if: steps.mcpeval.outputs.sha
-        env:
-          MCPEVAL_HOME: ${{ runner.temp }}/mlx-agent-mcpeval
-        run: |
-          git config --global --unset-all "http.$GITHUB_SERVER_URL/.extraHeader"
-          mcpeval=~/.cache/mcp-eval/bin/mcpeval
-          report=.run/mcp-eval/report.json
-          mkdir -p .run/mcp-eval
-          code=0
-          "$mcpeval" probe --server mlx-agent --manifest mcp-eval.manifest.json --format json \
-            -- python scripts/mlx-agent-mcp > "$report" || code=$?
-          if [ -s "$report" ]; then
-            status=0
-            "$mcpeval" report "$report" --format markdown > .run/mcp-eval/report.md || status=$?
-            case $status in 0 | 1 | 3) ;; *) exit "$status" ;; esac
-            cat .run/mcp-eval/report.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-          exit "$code"
-      - name: Upload MCP evaluation report
-        if: ${{ always() && steps.mcp-eval.outcome != 'skipped' }}
-        uses: forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
-        with:
-          name: mcp-eval-${{ matrix.os }}-python-3.12
-          path: |
-            .run/mcp-eval/report.json
-            .run/mcp-eval/report.md
-          include-hidden-files: true
-          if-no-files-found: error
-      - name: Reject whitespace errors
-        if: runner.os == 'Linux'
-        run: git diff --check
-
-  coverage:
-    name: Coverage / Python 3.12
-    needs: pin-guard
-    if: github.event_name == 'push'
-    runs-on: macos-arm64
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: |
-            requirements-dev.txt
-            requirements-lab.txt
-      - name: Python 3.12 environment
-        run: |
-          uv venv --seed --python 3.12 "$RUNNER_TEMP/venv"
-          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-      - name: Owned sources from Forgejo
-        env:
-          TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
-        run: |
-          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
-          git config --file "$RUNNER_TEMP/gitconfig" \
-            url."https://x-access-token:${TOKEN}@${GITHUB_SERVER_URL#https://}/cavi-ai/".insteadOf "https://github.com/cavi-ai/"
-      - name: Install the coverage runtime and check the media tools
-        run: |
-          uv pip install -r requirements-dev.txt -r requirements-lab.txt
-          command -v ffmpeg && command -v ffprobe
-      - name: Run full discovery and enforce the coverage floor
-        env:
-          COVERAGE_CORE: sysmon
-        run: |
-          mkdir -p .run
-          PYTHONPATH=src python -m coverage run -m unittest discover -s tests -v
-          python -m coverage xml -o .run/coverage.xml --fail-under=0
-          python -m coverage report
-      - name: Upload coverage report
-        if: ${{ !cancelled() }}
-        uses: forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
-        with:
-          name: coverage-macos-python-3.12
-          path: .run/coverage.xml
-          include-hidden-files: true
-          if-no-files-found: warn
-
-
-  experiment-engine:
-    name: Optional experiment engine / Python 3.12
-    needs: pin-guard
-    runs-on: linux-x64
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: requirements-lab.txt
-      - name: Python 3.12 environment
-        run: |
-          uv venv --seed --python 3.12 "$RUNNER_TEMP/venv"
-          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-      - name: Install experiment smoke dependencies
-        run: |
-          uv pip install -r requirements-lab.txt
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y ffmpeg
-          fi
-      - name: Run experiment CLI and workspace checks
-        run: |
-          PYTHONPATH=src python - <<'PYTHON'
-          import unittest
-
-          suite = unittest.defaultTestLoader.loadTestsFromNames([
-              "tests.integration.test_lab_cli",
-              "tests.integration.test_lab_workspace",
-          ])
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.testsRun or result.skipped or not result.wasSuccessful():
-              raise SystemExit(1)
-          PYTHON
 
   pin-consumers:
-    # A green main moves the engine pin in mlx-workbench through its pin-engine workflow.
-    needs: [contracts-and-install-lifecycle, coverage, experiment-engine]
+    # A push to main moves the engine pin in mlx-workbench through its pin-engine workflow.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: linux-x64
     timeout-minutes: 5

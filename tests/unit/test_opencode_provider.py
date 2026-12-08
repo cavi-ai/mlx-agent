@@ -15,8 +15,10 @@ def service(port, path, runtime="splash", alive=True, argv_match=True):
 
 class ProviderModelsTests(unittest.TestCase):
     def test_unkeyed_serving_receipt_does_not_need_a_key_file(self):
-        unkeyed = dict(service(8094, "/models/Unkeyed"), api_key_sha256=None, endpoint={"auth_required": False})
-        keyed = dict(service(8095, "/models/Keyed"), api_key_sha256="a" * 64, endpoint={"auth_required": True})
+        unkeyed = dict(service(8094, "/models/Unkeyed"), jit=True,
+                       api_key_sha256=None, endpoint={"auth_required": False})
+        keyed = dict(service(8095, "/models/Keyed"), jit=True,
+                     api_key_sha256="a" * 64, endpoint={"auth_required": True})
 
         def missing_key_file(entry):
             raise InferenceError("endpoint_key_unavailable", "unreadable", "run as owner")
@@ -28,11 +30,11 @@ class ProviderModelsTests(unittest.TestCase):
 
     def test_lists_each_uniquely_named_live_chat_endpoint_with_its_key(self):
         services = [
-            service(8095, "/models/Qwen3.8-Flash-Next-Strata-Q2_0"),
+            dict(service(8095, "/models/Qwen3.8-Flash-Next-Strata-Q2_0"), jit=True),
             service(8092, "/models/MiMo-V2.6-Distill-Qwen-9B", runtime="mlx-vlm"),
             service(8091, "/models/Qwen3-Embedding-4B", runtime="tasks"),
             service(8097, "/models/Stopped-Model", alive=False),
-            service(8098, "/models/Twice"),
+            dict(service(8098, "/models/Twice"), jit=True),
             service(8099, "/models/Twice", runtime="mlx_lm"),
             service(8100, "/models/Locked"),
             service(8101, "/models/Open", runtime="mlx_lm"),
@@ -66,6 +68,9 @@ class FrontDoorProviderTests(unittest.TestCase):
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path != "/v1/models":
+                    self.send_error(404)
+                    return
                 status = 200 if self.headers.get("Authorization") == "Bearer local-test-key" else 401
                 raw = json.dumps({"object": "list", "data": owner.rows}).encode()
                 self.send_response(status)
@@ -110,6 +115,32 @@ class FrontDoorProviderTests(unittest.TestCase):
             "id": "router-model", "runtime": "splash", "contextWindow": 32768, "vision": True,
             "settings": {"baseURL": self.url, "apiKey": "local-test-key"},
         }], rows)
+
+    def test_path_backed_direct_splash_uses_the_authenticated_catalog(self):
+        self.rows = [
+            {"id": "local/quantized-chat", "object": "model", "context_length": 4096, "vision": True},
+            {"id": "task-only", "object": "model", "task_kinds": ["mesh_generation"]},
+        ]
+        live = service(self.server.server_port, "/models/quantized-chat.gguf")
+        with patch.dict("os.environ", {}, clear=True):
+            rows = provider_models(discover=lambda: {"services": [live]}, key=lambda _: "local-test-key")
+        self.assertEqual([{
+            "id": "local/quantized-chat", "runtime": "splash", "contextWindow": 4096, "vision": True,
+            "settings": {"baseURL": self.url, "apiKey": "local-test-key"},
+        }], rows)
+
+    def test_path_backed_direct_splash_omits_unusable_catalogs(self):
+        row = {"id": "local/quantized-chat", "object": "model"}
+        live = service(self.server.server_port, "/models/quantized-chat.gguf")
+        cases = (
+            ("unauthenticated", "wrong-key", [row]),
+            ("duplicate model ID", "local-test-key", [row, row]),
+            ("malformed catalog", "local-test-key", {"data": row}),
+        )
+        for label, secret, catalog in cases:
+            self.rows = catalog
+            with self.subTest(label=label), patch.dict("os.environ", {}, clear=True):
+                self.assertEqual([], provider_models(discover=lambda: {"services": [live]}, key=lambda _: secret))
 
     def test_invalid_or_unauthenticated_opt_in_never_falls_back(self):
         cases = [(self.url, "wrong"), ("http://localhost:42/v1", "local-test-key"),

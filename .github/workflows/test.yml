@@ -15,10 +15,10 @@ permissions:
 jobs:
   pin-guard:
     name: Pin guard
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
+    runs-on: linux-x64
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -38,20 +38,34 @@ jobs:
     name: ${{ matrix.os }} / Python 3.12
     needs: pin-guard
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "macos-arm64"]' || '["linux-x64"]') }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements-dev.txt
+      - name: Python 3.12 environment
+        run: |
+          uv venv --seed --python 3.12 "$RUNNER_TEMP/venv"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      # A host runner keeps its home between jobs, so this job's git settings stay in its own file.
+      - name: Owned sources from Forgejo
+        env:
+          TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+        run: |
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
+          git config --file "$RUNNER_TEMP/gitconfig" \
+            url."https://x-access-token:${TOKEN}@${GITHUB_SERVER_URL#https://}/cavi-ai/".insteadOf "https://github.com/cavi-ai/"
       - name: Install development validators
-        run: python -m pip install -r requirements-dev.txt
+        run: uv pip install -r requirements-dev.txt
       - name: Audit optional backend locks
         if: github.event_name == 'pull_request' && runner.os == 'Linux'
         run: |
@@ -60,7 +74,7 @@ jobs:
           done
       - name: Install native mesh test dependencies
         if: runner.os == 'macOS'
-        run: python -m pip install --require-hashes -r src/mlx_agent/resources/backends/mlx-3d.lock
+        run: uv pip install --require-hashes -r src/mlx_agent/resources/backends/mlx-3d.lock
       - name: Compile all supported Python sources
         if: runner.os == 'Linux'
         run: PYTHONPATH=src python -m compileall -q -x '/_lab/' src skills scripts tests
@@ -96,20 +110,56 @@ jobs:
         run: |
           test "$(uname -m)" = "arm64"
           MLX_AGENT_FIXTURE=tests/fixtures/scout_responses.json PYTHONPATH=src python -m mlx_agent discover --fast --limit 1 --json
+      - id: mcpeval
+        name: Find MCP Eval main
+        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        env:
+          TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+        run: |
+          git config --global "http.$GITHUB_SERVER_URL/.extraHeader" "Authorization: token $TOKEN"
+          sha=$(git ls-remote "$GITHUB_SERVER_URL/cavi-ai/mcp-eval" refs/heads/main | cut -f1)
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # A build of MCP Eval main is kept until main moves.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: mcpeval-cache
+        if: steps.mcpeval.outputs.sha
+        with:
+          path: ~/.cache/mcp-eval
+          key: mcpeval-${{ steps.mcpeval.outputs.sha }}
+      - uses: https://github.com/dtolnay/rust-toolchain@stable
+        if: steps.mcpeval.outputs.sha && steps.mcpeval-cache.outputs.cache-hit != 'true'
+      - name: Build MCP Eval from main
+        if: steps.mcpeval.outputs.sha && steps.mcpeval-cache.outputs.cache-hit != 'true'
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+          MCPEVAL_SHA: ${{ steps.mcpeval.outputs.sha }}
+        run: |
+          cargo install --locked --git "$GITHUB_SERVER_URL/cavi-ai/mcp-eval" --rev "$MCPEVAL_SHA" \
+            --root ~/.cache/mcp-eval mcpeval
       - name: Evaluate the MCP server
         id: mcp-eval
-        if: github.event_name == 'pull_request' && runner.os == 'Linux'
-        uses: cavi-ai/mcp-eval@main
+        if: steps.mcpeval.outputs.sha
         env:
           MCPEVAL_HOME: ${{ runner.temp }}/mlx-agent-mcpeval
-        with:
-          server: mlx-agent
-          manifest: mcp-eval.manifest.json
-          command: python scripts/mlx-agent-mcp
-          report-path: .run/mcp-eval/report.json
+        run: |
+          git config --global --unset-all "http.$GITHUB_SERVER_URL/.extraHeader"
+          mcpeval=~/.cache/mcp-eval/bin/mcpeval
+          report=.run/mcp-eval/report.json
+          mkdir -p .run/mcp-eval
+          code=0
+          "$mcpeval" probe --server mlx-agent --manifest mcp-eval.manifest.json --format json \
+            -- python scripts/mlx-agent-mcp > "$report" || code=$?
+          if [ -s "$report" ]; then
+            status=0
+            "$mcpeval" report "$report" --format markdown > .run/mcp-eval/report.md || status=$?
+            case $status in 0 | 1 | 3) ;; *) exit "$status" ;; esac
+            cat .run/mcp-eval/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$code"
       - name: Upload MCP evaluation report
         if: ${{ always() && steps.mcp-eval.outcome != 'skipped' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
           name: mcp-eval-${{ matrix.os }}-python-3.12
           path: |
@@ -125,23 +175,34 @@ jobs:
     name: Coverage / Python 3.12
     needs: pin-guard
     if: github.event_name == 'push'
-    runs-on: macos-latest
+    runs-on: macos-arm64
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: |
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: |
             requirements-dev.txt
             requirements-lab.txt
-      - name: Install the coverage runtime and media tools
+      - name: Python 3.12 environment
         run: |
-          python -m pip install -r requirements-dev.txt -r requirements-lab.txt
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            brew install ffmpeg
-          fi
+          uv venv --seed --python 3.12 "$RUNNER_TEMP/venv"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Owned sources from Forgejo
+        env:
+          TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+        run: |
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
+          git config --file "$RUNNER_TEMP/gitconfig" \
+            url."https://x-access-token:${TOKEN}@${GITHUB_SERVER_URL#https://}/cavi-ai/".insteadOf "https://github.com/cavi-ai/"
+      - name: Install the coverage runtime and check the media tools
+        run: |
+          uv pip install -r requirements-dev.txt -r requirements-lab.txt
+          command -v ffmpeg && command -v ffprobe
       - name: Run full discovery and enforce the coverage floor
         env:
           COVERAGE_CORE: sysmon
@@ -152,7 +213,7 @@ jobs:
           python -m coverage report
       - name: Upload coverage report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
           name: coverage-macos-python-3.12
           path: .run/coverage.xml
@@ -163,18 +224,24 @@ jobs:
   experiment-engine:
     name: Optional experiment engine / Python 3.12
     needs: pin-guard
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: linux-x64
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-lab.txt
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: requirements-lab.txt
+      - name: Python 3.12 environment
+        run: |
+          uv venv --seed --python 3.12 "$RUNNER_TEMP/venv"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Install experiment smoke dependencies
         run: |
-          python -m pip install -r requirements-lab.txt
+          uv pip install -r requirements-lab.txt
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             sudo apt-get update
             sudo apt-get install -y ffmpeg
@@ -197,10 +264,12 @@ jobs:
     # A green main moves the engine pin in mlx-workbench through its pin-engine workflow.
     needs: [contracts-and-install-lifecycle, coverage, experiment-engine]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: linux-x64
     timeout-minutes: 5
     steps:
-      - name: Dispatch server-merged to mlx-workbench
+      - name: Start pin-engine in mlx-workbench
         env:
-          GH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
-        run: gh api repos/cavi-ai/mlx-workbench/dispatches --method POST -f event_type=server-merged
+          TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+        run: >-
+          curl -fsS -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' -X POST -d '{"ref": "main"}'
+          "$GITHUB_SERVER_URL/api/v1/repos/cavi-ai/mlx-workbench/actions/workflows/pin-engine.yml/dispatches"

@@ -33,23 +33,6 @@ class Contribution:
         return True
 
 
-class _PrecomputedWeightKind(str):
-    """Plan memory-basis kind backed by precomputed basis.weights."""
-
-    def __eq__(self, other):
-        if super().__eq__(other):
-            return True
-        # memory_policy.reservation reads basis.weights when basis.kind == "splash"
-        # and ignores the cap override when basis.cap_gb is None.
-        return other == "splash"
-
-    def __ne__(self, other):
-        return not self.__eq__(other)
-
-    def __hash__(self):
-        return super().__hash__()
-
-
 class MemoryBasis:
     """Sizes on a reviewed plan that reservation consumes without naming a runtime's fields."""
 
@@ -84,11 +67,11 @@ def memory_basis(plan):
             growth_bytes=plan.get("strata_memory_growth_bytes"),
         )
     ssd_moe = plan.get("ssd_moe_profile")
-    if isinstance(ssd_moe, dict):
+    if isinstance(ssd_moe, dict) and ssd_moe.get("adapter_enabled") is True:
         estimated = ssd_moe.get("estimated_resident_bytes")
         if type(estimated) is int and estimated > 0:
             return MemoryBasis(
-                _PrecomputedWeightKind("ssd_moe"),
+                "ssd_moe",
                 weights=estimated,
                 allocation_bytes=estimated,
                 estimate_bytes=estimated,

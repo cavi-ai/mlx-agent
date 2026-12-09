@@ -148,6 +148,28 @@ def _require_vision_identity(plan):
                   "Review a fresh serving preview.")
 
 
+def _require_ssd_moe_identity(plan):
+    if "ssd_moe_profile" not in plan:
+        return
+    configured = plan["ssd_moe_profile"]
+    if not isinstance(configured, dict):
+        _rejected("ssd_moe_profile_changed", "SSD-MoE runtime source or dependencies changed.",
+                  "Review a fresh serving preview.")
+    from .ssd_moe_runtime import can_wrap_runtime, identity
+
+    try:
+        current = identity()
+        if (not isinstance(current, dict) or not current
+                or any(key not in configured or configured[key] != value for key, value in current.items())
+                or (configured.get("adapter_enabled")
+                    and (not configured.get("runtime_executable")
+                         or not can_wrap_runtime(configured["runtime_executable"])))):
+            raise ValueError("SSD-MoE runtime source or dependencies changed.")
+    except (OSError, ValueError, TypeError):
+        _rejected("ssd_moe_profile_changed", "SSD-MoE runtime source or dependencies changed.",
+                  "Review a fresh serving preview.")
+
+
 def _require_splash_identity(plan):
     if plan.get("runtime") != "splash":
         return
@@ -237,6 +259,7 @@ def recheck_bound_identity(plan):
             _require_prefill_identity,
             _require_decode_identity,
             _require_vision_identity,
+            _require_ssd_moe_identity,
             _require_splash_identity,
             _require_access_identity,
             _require_shared_prefix_identity,

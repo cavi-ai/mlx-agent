@@ -17,9 +17,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 from mlx_agent.prefill_runtime import can_wrap_runtime as prefill_can_wrap_runtime
-from mlx_agent.ssd_moe_index import SafeTensorsExpertIndex
+from mlx_agent.ssd_moe_index import SafeTensorsExpertIndex, SsdMoeIndexError
 from mlx_agent.ssd_moe_runtime import (
     SOURCE_FILES,
+    SsdMoeRuntimeError,
+    _load_pinned_weights,
     can_wrap_runtime,
     identity,
     is_routed_expert_tensor_name,
@@ -147,6 +149,190 @@ class TestStdlibPurityAndIdentity(unittest.TestCase):
         self.assertEqual(tuple(first["sources"].keys()), SOURCE_FILES)
         self.assertEqual(len(first["fingerprint"]), 64)
         self.assertIs(can_wrap_runtime, prefill_can_wrap_runtime)
+
+    def test_standalone_script_launch_without_pythonpath(self) -> None:
+        script_path = Path(__file__).resolve().parents[2] / "src" / "mlx_agent" / "ssd_moe_runtime.py"
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        with tempfile.TemporaryDirectory() as cwd:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "--expected-ssd-moe-fingerprint",
+                    "0" * 64,
+                    "--ssd-moe-expert-memory-bytes",
+                    "1024",
+                ],
+                env=env,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        self.assertEqual(proc.returncode, 2, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+        self.assertNotIn("ImportError", proc.stderr)
+        self.assertNotIn("ModuleNotFoundError", proc.stderr)
+        self.assertIn("SSD-MoE runtime source or dependencies changed", proc.stderr)
+
+    def test_standalone_script_launch_isolated_mode_dash_I(self) -> None:
+        script_path = Path(__file__).resolve().parents[2] / "src" / "mlx_agent" / "ssd_moe_runtime.py"
+        with tempfile.TemporaryDirectory() as cwd:
+            proc_fp = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(script_path),
+                    "--expected-ssd-moe-fingerprint",
+                    "0" * 64,
+                    "--ssd-moe-expert-memory-bytes",
+                    "1024",
+                ],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            proc_args = subprocess.run(
+                [sys.executable, "-I", str(script_path)],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        self.assertEqual(proc_fp.returncode, 2, f"stdout={proc_fp.stdout!r} stderr={proc_fp.stderr!r}")
+        self.assertNotIn("ImportError", proc_fp.stderr)
+        self.assertNotIn("ModuleNotFoundError", proc_fp.stderr)
+        self.assertIn("SSD-MoE runtime source or dependencies changed", proc_fp.stderr)
+
+        self.assertEqual(proc_args.returncode, 2, f"stdout={proc_args.stdout!r} stderr={proc_args.stderr!r}")
+        self.assertNotIn("ImportError", proc_args.stderr)
+        self.assertNotIn("ModuleNotFoundError", proc_args.stderr)
+        self.assertIn("--expected-ssd-moe-fingerprint", proc_args.stderr)
+
+
+class TestPinnedWeightsSecurityAndInvariants(unittest.TestCase):
+    """Verify _load_pinned_weights enforces pinned-only pread, O_NOFOLLOW, and TOCTOU checks."""
+
+    def _make_mixed_shard(self, tmpdir: str, *, pinned_dtype: str = "F32", pinned_nbytes: int = 8) -> tuple[str, SafeTensorsExpertIndex]:
+        tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+            "model.layers.0.mlp.switch_mlp.gate_proj.weight": ("U32", (4, 2, 2), bytes(4 * 16)),
+            "model.layers.0.mlp.switch_mlp.up_proj.weight": ("U32", (4, 2, 2), bytes(4 * 16)),
+            "model.layers.0.mlp.switch_mlp.down_proj.weight": ("U32", (4, 2, 2), bytes(4 * 16)),
+            "model.norm.weight": (pinned_dtype, (2,), bytes(range(pinned_nbytes))),
+        }
+        shard = os.path.join(tmpdir, "model-00001-of-00001.safetensors")
+        _write_safetensors(shard, tensors)
+        index = SafeTensorsExpertIndex.from_directory(tmpdir, allow_symlinks=False)
+        return shard, index
+
+    def test_unsupported_dtype_fails_closed_without_calling_mx_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, index = self._make_mixed_shard(tmpdir, pinned_dtype="F64", pinned_nbytes=16)
+            mx_load_spy = mock.MagicMock(side_effect=AssertionError("mx.load must never be called"))
+            if _HAS_MLX:
+                ctx = mock.patch.object(mx, "load", mx_load_spy)
+            else:
+                fake_mx = SimpleNamespace(load=mx_load_spy)
+                ctx = mock.patch.dict(sys.modules, {"mlx": SimpleNamespace(core=fake_mx), "mlx.core": fake_mx})
+            with ctx:
+                with self.assertRaisesRegex(SsdMoeRuntimeError, "Unsupported safetensors dtype"):
+                    _load_pinned_weights(index)
+            mx_load_spy.assert_not_called()
+
+    def test_bytes_to_mlx_value_error_fails_closed_without_calling_mx_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, index = self._make_mixed_shard(tmpdir, pinned_dtype="F32", pinned_nbytes=8)
+            mx_load_spy = mock.MagicMock(side_effect=AssertionError("mx.load must never be called"))
+            if _HAS_MLX:
+                mx_ctx = mock.patch.object(mx, "load", mx_load_spy)
+            else:
+                fake_mx = SimpleNamespace(load=mx_load_spy)
+                mx_ctx = mock.patch.dict(sys.modules, {"mlx": SimpleNamespace(core=fake_mx), "mlx.core": fake_mx})
+            with (
+                mx_ctx,
+                mock.patch(
+                    "mlx_agent.ssd_moe_runtime._bytes_to_mlx_tensor",
+                    side_effect=ValueError("bad tensor conversion"),
+                ),
+            ):
+                with self.assertRaisesRegex(SsdMoeRuntimeError, "Unsupported dtype or corrupt pinned tensor"):
+                    _load_pinned_weights(index)
+            mx_load_spy.assert_not_called()
+
+    def test_shard_swap_toctou_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shard, index = self._make_mixed_shard(tmpdir)
+            replacement = os.path.join(tmpdir, "replacement.tmp")
+            _write_safetensors(
+                replacement,
+                {"model.norm.weight": ("F32", (2,), b"\xff" * 8)},
+            )
+            os.replace(replacement, shard)
+            with self.assertRaisesRegex(SsdMoeRuntimeError, "Shard changed since indexing"):
+                _load_pinned_weights(index)
+
+    def test_shard_symlink_replacement_rejected_with_o_nofollow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shard, index = self._make_mixed_shard(tmpdir)
+            target = os.path.join(tmpdir, "moved.bin")
+            os.replace(shard, target)
+            os.symlink(target, shard)
+            with self.assertRaises(SsdMoeIndexError):
+                _load_pinned_weights(index)
+
+    def test_shard_replaced_with_directory_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shard, index = self._make_mixed_shard(tmpdir)
+            os.unlink(shard)
+            os.mkdir(shard)
+            with self.assertRaises(SsdMoeIndexError):
+                _load_pinned_weights(index)
+
+    def test_corrupt_shard_header_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shard, index = self._make_mixed_shard(tmpdir)
+            with open(shard, "wb") as fh:
+                fh.write(struct.pack("<Q", 12) + b"{not-json!!!")
+            # Bypass fingerprint check to specifically test corrupt header rejection
+            index._shard_fingerprints.clear()
+            with self.assertRaises(SsdMoeIndexError):
+                _load_pinned_weights(index)
+
+    def test_uses_safe_open_flags_closes_fds_and_skips_routed_experts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, index = self._make_mixed_shard(tmpdir)
+            observed_flags: list[int] = []
+            opened_fds: list[int] = []
+            real_open = os.open
+
+            def tracking_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+                fd = real_open(path, flags, *args, **kwargs)
+                if str(path).endswith(".safetensors"):
+                    observed_flags.append(flags)
+                    opened_fds.append(fd)
+                return fd
+
+            with (
+                mock.patch("os.open", side_effect=tracking_open),
+                mock.patch(
+                    "mlx_agent.ssd_moe_runtime._bytes_to_mlx_tensor",
+                    side_effect=lambda raw, ts: (ts.tensor_name, ts.dtype, ts.shape, raw),
+                ),
+            ):
+                weights = _load_pinned_weights(index)
+
+            self.assertEqual(set(weights.keys()), {"model.norm.weight"})
+            self.assertEqual(weights["model.norm.weight"], ("model.norm.weight", "F32", (2,), bytes(range(8))))
+            expected_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+            self.assertEqual(len(observed_flags), 1)
+            self.assertEqual(observed_flags[0] & expected_flags, expected_flags)
+            for fd in opened_fds:
+                with self.assertRaises(OSError) as fd_ctx:
+                    os.fstat(fd)
+                self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
 
 
 class TestRoutedExpertTensorFiltering(unittest.TestCase):
@@ -623,12 +809,17 @@ class TestMlxBitExactParityAndPinnedLoader(unittest.TestCase):
             )
             fake_mlx_lm = SimpleNamespace(utils=fake_utils)
 
-            with mock.patch.dict(sys.modules, {"mlx_lm": fake_mlx_lm, "mlx_lm.utils": fake_utils}):
+            mx_load_spy = mock.MagicMock(side_effect=AssertionError("mx.load must never be called"))
+            with (
+                mock.patch.dict(sys.modules, {"mlx_lm": fake_mlx_lm, "mlx_lm.utils": fake_utils}),
+                mock.patch.object(mx, "load", mx_load_spy),
+            ):
                 model, tokenizer, streamer = load_ssd_moe_model(
                     tmpdir,
                     expert_memory_bytes=4 * 1024 * 1024,
                     io_workers=2,
                 )
+            mx_load_spy.assert_not_called()
             try:
                 self.assertEqual(tokenizer, {"tokenizer_dir": tmpdir})
                 self.assertTrue(seen_loaded_keys)
@@ -683,6 +874,101 @@ class TestMlxBitExactParityAndPinnedLoader(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "simulated tokenizer failure"):
                     load_ssd_moe_model(tmpdir, expert_memory_bytes=4 * 1024 * 1024)
 
+            self.assertGreaterEqual(len(opened_fds), 1)
+            for fd in opened_fds:
+                with self.assertRaises(OSError) as fd_ctx:
+                    os.fstat(fd)
+                self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+
+    def test_load_ssd_moe_model_unsupported_pinned_dtype_never_calls_mx_load_and_closes_fds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, config = _build_hybrid_checkpoint(tmpdir, seed=901)
+            extra_shard = os.path.join(tmpdir, "model-00002-of-00002.safetensors")
+            _write_safetensors(
+                extra_shard,
+                {"extra.unsupported.weight": ("F64", (2,), bytes(16))},
+            )
+            opened_fds: list[int] = []
+            real_open = os.open
+
+            def tracking_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+                fd = real_open(path, flags, *args, **kwargs)
+                if str(path).endswith(".safetensors"):
+                    opened_fds.append(fd)
+                return fd
+
+            class _ArgsFactory:
+                @staticmethod
+                def from_dict(cfg):
+                    return SimpleNamespace(**cfg)
+
+            fake_utils = SimpleNamespace(
+                load_config=lambda _p: dict(config),
+                _get_classes=lambda config: (_HybridMoEModel, _ArgsFactory),
+                load_tokenizer=lambda p, tc, eos_token_ids=None: {"tokenizer_dir": str(p)},
+                _download=lambda repo_id, revision=None: Path(repo_id),
+            )
+            fake_mlx_lm = SimpleNamespace(utils=fake_utils)
+            mx_load_spy = mock.MagicMock(side_effect=AssertionError("mx.load must never be called"))
+
+            with (
+                mock.patch.dict(sys.modules, {"mlx_lm": fake_mlx_lm, "mlx_lm.utils": fake_utils}),
+                mock.patch.object(mx, "load", mx_load_spy),
+                mock.patch("os.open", side_effect=tracking_open),
+            ):
+                with self.assertRaisesRegex(SsdMoeRuntimeError, "Unsupported safetensors dtype"):
+                    load_ssd_moe_model(tmpdir, expert_memory_bytes=4 * 1024 * 1024)
+
+            mx_load_spy.assert_not_called()
+            self.assertGreaterEqual(len(opened_fds), 1)
+            for fd in opened_fds:
+                with self.assertRaises(OSError) as fd_ctx:
+                    os.fstat(fd)
+                self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+
+    def test_load_ssd_moe_model_shard_swap_before_pinned_load_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, config = _build_hybrid_checkpoint(tmpdir, seed=902)
+            shard_path = os.path.join(tmpdir, "model-00001-of-00001.safetensors")
+            opened_fds: list[int] = []
+            real_open = os.open
+
+            def tracking_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+                fd = real_open(path, flags, *args, **kwargs)
+                if str(path).endswith(".safetensors"):
+                    opened_fds.append(fd)
+                return fd
+
+            def swapping_load_config(_p: object) -> dict[str, object]:
+                # Simulate a TOCTOU shard swap after ExpertStreamer init and before _load_pinned_weights
+                replacement = os.path.join(tmpdir, "swapped.tmp")
+                _write_safetensors(replacement, {"model.norm.weight": ("F32", (2,), bytes(8))})
+                os.replace(replacement, shard_path)
+                return dict(config)
+
+            class _ArgsFactory:
+                @staticmethod
+                def from_dict(cfg):
+                    return SimpleNamespace(**cfg)
+
+            fake_utils = SimpleNamespace(
+                load_config=swapping_load_config,
+                _get_classes=lambda config: (_HybridMoEModel, _ArgsFactory),
+                load_tokenizer=lambda p, tc, eos_token_ids=None: {"tokenizer_dir": str(p)},
+                _download=lambda repo_id, revision=None: Path(repo_id),
+            )
+            fake_mlx_lm = SimpleNamespace(utils=fake_utils)
+            mx_load_spy = mock.MagicMock(side_effect=AssertionError("mx.load must never be called"))
+
+            with (
+                mock.patch.dict(sys.modules, {"mlx_lm": fake_mlx_lm, "mlx_lm.utils": fake_utils}),
+                mock.patch.object(mx, "load", mx_load_spy),
+                mock.patch("os.open", side_effect=tracking_open),
+            ):
+                with self.assertRaisesRegex(SsdMoeRuntimeError, "Shard changed since indexing"):
+                    load_ssd_moe_model(tmpdir, expert_memory_bytes=4 * 1024 * 1024)
+
+            mx_load_spy.assert_not_called()
             self.assertGreaterEqual(len(opened_fds), 1)
             for fd in opened_fds:
                 with self.assertRaises(OSError) as fd_ctx:

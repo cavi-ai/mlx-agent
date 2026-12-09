@@ -1,0 +1,92 @@
+# SSD-tiered MoE expert streaming
+
+Mixture-of-Experts (MoE) checkpoints store a small set of always-active dense
+weights alongside a much larger pool of routed expert weights. When a local
+checkpoint exceeds available Unified RAM, `mlx-agent` inspects its exact
+byte layout directly from `.safetensors` headers and classifies whether it
+fits fully in RAM, qualifies for interactive SSD tiering, or belongs on the
+async tasks tier.
+
+## Zero-copy SafeTensors expert indexing
+
+`mlx_agent.ssd_moe_index` parses only the JSON headers of sharded
+`.safetensors` files in place without rewriting checkpoints, splitting shards,
+or allocating extra disk space (`extra_disk_bytes: 0`).
+
+- **Packed 3D `switch_mlp` tensors** (`[num_experts, out, in]`): indexed via
+  axis-0 byte-offset slicing (`base_offset + expert_id * expert_stride_bytes`)
+  across `weight`, `scales`, and `biases`.
+- **Unpacked per-expert tensors** (`...layers.{L}.mlp.experts.{e}.{proj}.*`):
+  indexed directly by tensor file offset and byte length.
+- **Path and header validation**: enforces a 100 MiB header ceiling, strict
+  file-size bounds, and regular-file checks. Symlinks are rejected by default;
+  passing `--allow-hf-cache-symlinks` allows Hugging Face Hub snapshot
+  symlinks whose resolved targets stay strictly inside the sibling `blobs/`
+  directory.
+
+## Scan-resistant 2Q Unified-RAM caching
+
+Under multi-expert routing (`top-K` bursts), a single-queue LRU cache can
+evict hot experts during transient tail-expert scans. The tiered streamer uses
+a fixed-budget two-queue (2Q) cache in Unified RAM:
+
+- **Probation FIFO queue**: receives newly loaded experts on first access.
+- **Protected LRU queue**: promotes an expert on a second hit so one-off tail
+  experts do not displace frequently routed experts.
+- **Direct SSD reads**: persistent read-only shard file descriptors (using
+  `F_NOCACHE` on macOS when available) with bounded asynchronous `os.pread`
+  layer-ahead prefetching avoid polluting the OS page cache.
+
+## Unified-RAM budget and tier policy
+
+Given a usable Unified RAM budget, `mlx-agent` reserves memory for pinned
+dense weights, KV cache, and OS/Metal safety headroom:
+
+```text
+lru_budget = max(0, usable_ram - pinned_dense - kv_reserve - safety_headroom)
+coverage_ratio = lru_budget / expert_pool
+```
+
+When `--ram-budget-gb` is omitted, `usable_ram` defaults to 75% of detected
+host physical RAM (`sysctl -n hw.memsize`). Default reserves are `4.0` GB for
+KV cache and `2.0` GB for safety headroom.
+
+| Tier | Condition | Serving guidance |
+| --- | --- | --- |
+| `resident` | Entire checkpoint (`pinned_dense + expert_pool + reserves`) fits in `usable_ram` (`coverage_ratio == 1.0`). | Serve directly in Unified RAM without SSD expert streaming. |
+| `interactive_tiered` | Expert pool exceeds `lru_budget`, `coverage_ratio >= 0.20`, and `lru_budget` holds at least one active token's routed experts. | Suitable for interactive serving with 2Q Unified-RAM caching and SSD prefetch. |
+| `async_task_tiered` | Pinned dense weights and at least one active token's experts fit, but `coverage_ratio < 0.20`. | Route to asynchronous or batched task workloads rather than interactive chat. |
+| `insufficient_ram` | Pinned dense weights plus reserves exceed `usable_ram`, or `lru_budget` cannot hold one active token's routed experts. | Use a smaller quantization, reduce reserves, or select a host with more RAM. |
+
+## Inspecting a checkpoint
+
+`serve inspect-ssd-moe` is read-only: it never downloads weights, mutates
+files, or starts a server.
+
+```bash
+python3 scripts/mlx-agent serve inspect-ssd-moe --path /path/to/model
+python3 scripts/mlx-agent serve inspect-ssd-moe --path /path/to/model --ram-budget-gb 24 --kv-reserve-gb 4 --json
+python3 scripts/mlx-agent serve inspect-ssd-moe --path /path/to/hf/snapshot --allow-hf-cache-symlinks --json
+```
+
+### Options
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--path` | Required | Local directory containing `.safetensors` shards. |
+| `--ram-budget-gb` | 75% of host RAM | Usable Unified RAM budget in GB (`> 0` and `<= 16384`). |
+| `--kv-reserve-gb` | `4.0` | Memory reserved for KV cache in GB (`0` to `16384`). |
+| `--safety-headroom-gb` | `2.0` | Memory reserved for OS and Metal headroom in GB (`0` to `16384`). |
+| `--allow-hf-cache-symlinks` | Off | Permit snapshot symlinks confined to a Hugging Face Hub sibling `blobs/` directory. |
+| `--json` | Off | Emit machine-readable JSON instead of the human summary. |
+
+### Output and exit codes
+
+- Exit code `0`: prints either the human summary or structured JSON containing
+  `layout`, `num_layers`, `num_experts_per_layer`, `pinned_dense_gb`,
+  `expert_pool_gb`, `lru_budget_gb`, `coverage_ratio`, `tier`, and nested
+  `index` and `plan` objects.
+- Exit code `1`: returned on invalid arguments or checkpoint indexing errors.
+  With `--json`, prints `{"ok": false, "operation": "serve-inspect-ssd-moe", "error": {"code": ..., "message": ...}}`.
+
+See [Command line](./cli.md) and [Runtimes](./runtimes.md) for related serving commands.

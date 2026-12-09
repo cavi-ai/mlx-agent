@@ -76,7 +76,9 @@ seconds, steps are 1–30, and seed is an unsigned 32-bit integer. Caption and
 lyrics limits are 2,000 and 10,000 characters. Requests are limited to 1 MiB.
 
 Speech tasks use `task-request/2`. Transcription accepts an absolute WAV, FLAC
-or MP3 path and an optional lowercase language code. The engine copies the
+or MP3 path, an optional lowercase language code and optional `words`; with
+`"words": true` the `transcribe/1` result adds each word's start and end time
+(Whisper models). The engine copies the
 audio into private task storage before accepting the task; later execution
 uses and verifies that snapshot even if the original file changes or disappears.
 
@@ -208,7 +210,7 @@ unrelated process. A lost supervisor is reported as interrupted; unresolved
 execution continues to block host compute. Inspect that error before retrying.
 
 Results preserve the underlying `decide/1`, `music/1`, `transcribe/1`,
-`speak/1`, `generate/1`, `video/1` or `describe/1` metadata. Classification
+`separate/1`, `speak/1`, `generate/1`, `video/1` or `describe/1` metadata. Classification
 answers and media descriptions are model judgments. Successful music and
 speech synthesis confirm an output WAV; image generation confirms a fully
 decodable PNG; video generation confirms a decodable MP4 video stream with
@@ -326,6 +328,27 @@ The task needs the installed `sam2` backend. The engine publishes an owned
 image size, 255 inside the selection and 0 outside. The result also reports the
 input image digest, the image dimensions, the threshold and the model's IoU
 score.
+
+## Separate audio
+
+Use `task-request/2` with kind `source_separation`, a local source-separation
+model (Mel-Band-RoFormer for vocals, SAM-Audio for a prompted sound) and an
+absolute `audio_path`. Optional `part` is `stem` (default: the vocals or the
+prompted sound) or `rest` (everything else); SAM-Audio needs a `prompt` such as
+`drums`, and Mel-Band-RoFormer takes none.
+
+```json
+{
+  "schema": "task-request/2",
+  "kind": "source_separation",
+  "model_path": "/absolute/local/separation-model",
+  "parameters": {"audio_path": "/absolute/mix.wav", "part": "rest"}
+}
+```
+
+The task needs the installed `mlx-audio` backend. The engine publishes the
+requested part as an owned `output.wav` artifact with the `separate/1` result;
+`part` in the result names it. Run one task per part.
 
 ## Task storage
 

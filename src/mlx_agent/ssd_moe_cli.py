@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from .host import HostInventory
 from .ssd_moe_index import (
+    BYTES_PER_GIB,
     SafeTensorsExpertIndex,
     SsdMoeIndexError,
     plan_ssd_moe_budget,
@@ -37,7 +38,6 @@ __all__ = [
     "run_inspect_ssd_moe",
 ]
 
-BYTES_PER_GIB: int = 1024 * 1024 * 1024
 DEFAULT_KV_RESERVE_GB: float = 4.0
 DEFAULT_SAFETY_HEADROOM_GB: float = 2.0
 DEFAULT_USABLE_RAM_FRACTION: float = 0.75

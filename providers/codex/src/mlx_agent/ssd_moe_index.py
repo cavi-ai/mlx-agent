@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
+    "BYTES_PER_GIB",
     "DEFAULT_KV_RESERVE_BYTES",
     "DEFAULT_SAFETY_HEADROOM_BYTES",
     "INTERACTIVE_MIN_COVERAGE_RATIO",
@@ -76,9 +77,12 @@ _MAX_CONFIG_BYTES: int = 10 * 1024 * 1024
 # Maximum signed 64-bit POSIX file offset (off_t ceiling for os.pread)
 _MAX_OFF_T: int = (1 << 63) - 1
 
+# Binary GiB divisor (1024**3) used for *_gb summary fields and byte reserves
+BYTES_PER_GIB: int = 1024 * 1024 * 1024
+
 # Default budget reserves for plan_ssd_moe_budget()
-DEFAULT_KV_RESERVE_BYTES: int = 4 * 1024 * 1024 * 1024
-DEFAULT_SAFETY_HEADROOM_BYTES: int = 2 * 1024 * 1024 * 1024
+DEFAULT_KV_RESERVE_BYTES: int = 4 * BYTES_PER_GIB
+DEFAULT_SAFETY_HEADROOM_BYTES: int = 2 * BYTES_PER_GIB
 INTERACTIVE_MIN_COVERAGE_RATIO: float = 0.20
 
 VALID_TIERS: Tuple[str, ...] = (
@@ -791,9 +795,9 @@ class SafeTensorsExpertIndex:
             "pinned_dense_bytes": self.pinned_dense_bytes,
             "expert_pool_bytes": self.expert_pool_bytes,
             "total_checkpoint_bytes": self.total_checkpoint_bytes,
-            "total_checkpoint_gb": round(self.total_checkpoint_bytes / 1e9, 3),
-            "expert_pool_gb": round(self.expert_pool_bytes / 1e9, 3),
-            "pinned_dense_gb": round(self.pinned_dense_bytes / 1e9, 3),
+            "total_checkpoint_gb": round(self.total_checkpoint_bytes / BYTES_PER_GIB, 3),
+            "expert_pool_gb": round(self.expert_pool_bytes / BYTES_PER_GIB, 3),
+            "pinned_dense_gb": round(self.pinned_dense_bytes / BYTES_PER_GIB, 3),
             "expert_fraction_pct": round(self.expert_fraction * 100.0, 2),
             "quantization": {
                 "bits": self.quant_bits,
@@ -994,13 +998,41 @@ class SafeTensorsExpertIndex:
 
                 pinned_dense_bytes += nbytes
 
+        mixed_same_layers = sorted(
+            set(packed_layers.keys()) & set(unpacked_layer_id_sets.keys())
+        )
+        if mixed_same_layers:
+            raise SsdMoeIndexError(
+                "Mixed packed and unpacked expert tensors on the same layer(s): "
+                f"{mixed_same_layers}"
+            )
+
+        for layer_idx, projs in sorted(packed_layers.items()):
+            for proj_name, parts in sorted(projs.items()):
+                if "weight" not in parts:
+                    present = ", ".join(sorted(parts.keys()))
+                    raise SsdMoeIndexError(
+                        f"Missing weight tensor for packed expert projection "
+                        f"layer={layer_idx} proj={proj_name} (found: {present})"
+                    )
+
+        for (layer_idx, expert_id), projs in sorted(unpacked_experts.items()):
+            for proj_name, parts in sorted(projs.items()):
+                if "weight" not in parts:
+                    present = ", ".join(sorted(parts.keys()))
+                    raise SsdMoeIndexError(
+                        f"Missing weight tensor for unpacked expert projection "
+                        f"layer={layer_idx} expert={expert_id} proj={proj_name} "
+                        f"(found: {present})"
+                    )
+
         unpacked_layer_ids: Dict[int, Tuple[int, ...]] = {
             lidx: tuple(sorted(eids))
             for lidx, eids in unpacked_layer_id_sets.items()
         }
         layer_expert_counts: Dict[int, int] = dict(packed_layer_counts)
         for lidx, eids in unpacked_layer_ids.items():
-            layer_expert_counts[lidx] = max(layer_expert_counts.get(lidx, 0), len(eids))
+            layer_expert_counts[lidx] = len(eids)
 
         if saw_packed and saw_unpacked:
             layout = "mixed"

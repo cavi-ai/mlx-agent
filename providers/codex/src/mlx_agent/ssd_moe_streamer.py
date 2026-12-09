@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import stat
 import sys
 import threading
 import time
@@ -553,27 +554,40 @@ class TwoQueueExpertCache:
             if key in self._protected:
                 _, old_sz = self._protected.pop(key)
                 self._protected_bytes -= old_sz
-                while self._protected and (
-                    self._protected_bytes + size > self.protected_budget_bytes
-                ):
-                    _, (_, vic_sz) = self._protected.popitem(last=False)
-                    self._protected_bytes -= vic_sz
-                    self._evictions += 1
-                    evicted += 1
-                while self._probation and (
-                    self._probation_bytes + self._protected_bytes + size > self.budget_bytes
-                ):
-                    old_k, (_, vic_sz) = self._probation.popitem(last=False)
-                    self._probation_bytes -= vic_sz
-                    self._evictions += 1
-                    evicted += 1
-                    self._record_ghost_locked(old_k)
                 if size <= self.protected_budget_bytes:
+                    while self._protected and (
+                        self._protected_bytes + size > self.protected_budget_bytes
+                    ):
+                        _, (_, vic_sz) = self._protected.popitem(last=False)
+                        self._protected_bytes -= vic_sz
+                        self._evictions += 1
+                        evicted += 1
+                    while self._probation and (
+                        self._probation_bytes + self._protected_bytes + size > self.budget_bytes
+                    ):
+                        old_k, (_, vic_sz) = self._probation.popitem(last=False)
+                        self._probation_bytes -= vic_sz
+                        self._evictions += 1
+                        evicted += 1
+                        self._record_ghost_locked(old_k)
                     self._protected[key] = (value, size)
                     self._protected_bytes += size
-                elif self._probation_bytes + self._protected_bytes + size <= self.budget_bytes:
-                    self._probation[key] = (value, size)
-                    self._probation_bytes += size
+                else:
+                    # Updated entry exceeds protected_budget_bytes (but <= budget_bytes):
+                    # demote to _probation without evicting unrelated hot _protected entries.
+                    if self._protected_bytes + size <= self.budget_bytes:
+                        while self._probation and (
+                            self._probation_bytes + self._protected_bytes + size > self.budget_bytes
+                        ):
+                            old_k, (_, vic_sz) = self._probation.popitem(last=False)
+                            self._probation_bytes -= vic_sz
+                            self._evictions += 1
+                            evicted += 1
+                            self._record_ghost_locked(old_k)
+                        self._probation[key] = (value, size)
+                        self._probation_bytes += size
+                    else:
+                        self._record_ghost_locked(key)
                 self._update_peak_locked()
                 return evicted
 
@@ -798,10 +812,19 @@ class ExpertStreamer:
         self._executor: Optional[ThreadPoolExecutor] = None
         self._closed: bool = False
 
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
         try:
             for shard_path in dict.fromkeys(index.shard_paths):
-                fd = os.open(shard_path, os.O_RDONLY)
+                fd = os.open(shard_path, open_flags)
                 try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise ValueError(
+                            f"Shard path is not a regular file: {shard_path!r}"
+                        )
                     if self.direct_io and _fcntl is not None and F_NOCACHE is not None:
                         try:
                             _fcntl.fcntl(fd, F_NOCACHE, 1)
@@ -1140,7 +1163,7 @@ def forward_swiglu_layer(
                     * w
                 )
                 acc = y if acc is None else (acc + y)
-        out = acc
+        out = acc if acc is not None else mx.zeros(x.shape, dtype=x.dtype)
     else:
         tok_acc: List[Optional[Any]] = [None] * k_tokens
         for eid, pairs in expert_routes.items():
@@ -1157,7 +1180,12 @@ def forward_swiglu_layer(
                 contrib = y_sub[local_i] * w
                 prev = tok_acc[t_idx]
                 tok_acc[t_idx] = contrib if prev is None else (prev + contrib)
-        out = mx.stack([a for a in tok_acc if a is not None], axis=0)
+        sample = next((a for a in tok_acc if a is not None), None)
+        if sample is None:
+            out = mx.zeros(x.shape, dtype=x.dtype)
+        else:
+            zero_row = mx.zeros(sample.shape, dtype=sample.dtype)
+            out = mx.stack([a if a is not None else zero_row for a in tok_acc], axis=0)
 
     if sync_eval:
         mx.eval(out)

@@ -324,9 +324,6 @@ class TestPacked3DSlicingAndUnpackedLayouts(unittest.TestCase):
 class TestHeaderValidationAndBoundsHardening(unittest.TestCase):
     """Verify header size cap (100 MiB), overflow checks, and corrupt header rejection."""
 
-    def test_max_header_cap_is_100_mib(self) -> None:
-        self.assertEqual(MAX_HEADER_BYTES, 100 * 1024 * 1024)
-
     def test_truncated_and_empty_header_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             short_file = os.path.join(tmpdir, "short.safetensors")
@@ -342,6 +339,7 @@ class TestHeaderValidationAndBoundsHardening(unittest.TestCase):
                 read_safetensors_header(zero_hdr)
 
     def test_oversized_header_over_100_mib_rejected(self) -> None:
+        self.assertEqual(MAX_HEADER_BYTES, 100 * 1024 * 1024)
         with tempfile.TemporaryDirectory() as tmpdir:
             # Claim header_len = MAX_HEADER_BYTES + 1
             over_cap = os.path.join(tmpdir, "overcap.safetensors")
@@ -426,6 +424,80 @@ class TestHeaderValidationAndBoundsHardening(unittest.TestCase):
             )
             with self.assertRaises(SsdMoeIndexError):
                 SafeTensorsExpertIndex.from_directory(tmpdir)
+
+    def test_missing_weight_with_scales_or_biases_rejected_at_index_time(self) -> None:
+        cases = {
+            "packed_scales_only": {
+                "model.layers.0.mlp.switch_mlp.gate_proj.scales": ("BF16", (2, 2, 1), b"\x00" * 8),
+            },
+            "packed_partial_biases_without_weight": {
+                "model.layers.0.mlp.switch_mlp.gate_proj.weight": ("U32", (2, 2, 2), b"\x00" * 32),
+                "model.layers.0.mlp.switch_mlp.up_proj.biases": ("BF16", (2, 2, 1), b"\x00" * 8),
+            },
+            "unpacked_scales_only": {
+                "model.layers.0.mlp.experts.0.gate_proj.scales": ("BF16", (2, 1), b"\x00" * 4),
+            },
+            "unpacked_second_expert_biases_only": {
+                "model.layers.0.mlp.experts.0.gate_proj.weight": ("U32", (2, 2), b"\x00" * 16),
+                "model.layers.0.mlp.experts.1.gate_proj.biases": ("BF16", (2, 1), b"\x00" * 4),
+            },
+        }
+        for label, tensors in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmpdir:
+                shard = os.path.join(tmpdir, "missing_weight.safetensors")
+                _write_safetensors(shard, tensors)
+                with self.assertRaises(SsdMoeIndexError) as ctx:
+                    SafeTensorsExpertIndex.from_directory(tmpdir)
+                self.assertIn("Missing weight tensor", str(ctx.exception))
+
+    def test_mixed_packed_and_unpacked_on_same_layer_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shard = os.path.join(tmpdir, "mixed_same_layer.safetensors")
+            _write_safetensors(
+                shard,
+                {
+                    "model.layers.0.mlp.switch_mlp.gate_proj.weight": ("U32", (2, 2, 2), b"\x00" * 32),
+                    "model.layers.0.mlp.experts.0.up_proj.weight": ("U32", (2, 2), b"\x01" * 16),
+                    "model.layers.0.mlp.experts.1.up_proj.weight": ("U32", (2, 2), b"\x02" * 16),
+                    "model.layers.0.mlp.experts.2.up_proj.weight": ("U32", (2, 2), b"\x03" * 16),
+                },
+            )
+            with self.assertRaises(SsdMoeIndexError) as ctx:
+                SafeTensorsExpertIndex.from_directory(tmpdir)
+            self.assertIn("same layer", str(ctx.exception))
+
+    def test_mixed_packed_and_unpacked_on_distinct_layers_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shard = os.path.join(tmpdir, "mixed_distinct_layers.safetensors")
+            _write_safetensors(
+                shard,
+                {
+                    "model.layers.0.mlp.switch_mlp.gate_proj.weight": ("U32", (2, 2, 2), b"\x00" * 32),
+                    "model.layers.1.mlp.experts.0.gate_proj.weight": ("U32", (2, 2), b"\x01" * 16),
+                    "model.layers.1.mlp.experts.1.gate_proj.weight": ("U32", (2, 2), b"\x02" * 16),
+                    "model.layers.1.mlp.experts.2.gate_proj.weight": ("U32", (2, 2), b"\x03" * 16),
+                },
+            )
+            index = SafeTensorsExpertIndex.from_directory(tmpdir)
+            self.assertEqual(index.layout, "mixed")
+            self.assertEqual(index.expert_ids_for_layer(0), (0, 1))
+            self.assertEqual(index.expert_ids_for_layer(1), (0, 1, 2))
+            self.assertEqual(index.total_expert_slots, 5)
+            self.assertEqual(index.get_expert(0, 1).nbytes, 16)
+            self.assertEqual(index.get_expert(1, 2).nbytes, 16)
+
+    def test_to_dict_gb_fields_use_binary_gib(self) -> None:
+        gib = 1024 ** 3
+        idx = _make_synthetic_index(
+            pinned_dense_bytes=2 * gib,
+            expert_pool_bytes=20 * gib,
+            num_layers=2,
+            num_experts=4,
+        )
+        summary = idx.to_dict()
+        self.assertEqual(summary["pinned_dense_gb"], 2.0)
+        self.assertEqual(summary["expert_pool_gb"], 20.0)
+        self.assertEqual(summary["total_checkpoint_gb"], 22.0)
 
 
 class TestPathSecurityAndHfCacheConfinement(unittest.TestCase):

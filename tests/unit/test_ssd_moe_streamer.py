@@ -366,6 +366,47 @@ class TestTwoQueueExpertCache(unittest.TestCase):
         self.assertTrue(tiny.in_protected((0, 2)))
         self.assertLessEqual(tiny.bytes_resident, 100)
 
+    def test_protected_update_exceeding_protected_budget_demotes_without_evicting_hot_entries(
+        self,
+    ) -> None:
+        # Case 1: updated protected key exceeds protected_budget_bytes (750) but fits
+        # alongside remaining hot protected entry (150 + 800 <= 1000).
+        cache = TwoQueueExpertCache(1000, probation_ratio=0.25)
+        self.assertEqual(cache.protected_budget_bytes, 750)
+        for key, sz in (((0, 1), 150), ((0, 2), 100)):
+            cache.put(key, _DummyExpert(key, sz))
+            self.assertIsNotNone(cache.get(key))
+        # Also populate probation so we verify only probation yields room, never protected.
+        cache.put((0, 3), _DummyExpert((0, 3), 100))
+        self.assertTrue(cache.in_protected((0, 1)))
+        self.assertTrue(cache.in_protected((0, 2)))
+        self.assertTrue(cache.in_probation((0, 3)))
+
+        updated_val = _DummyExpert((0, 2), 800)
+        evicted = cache.put((0, 2), updated_val)
+        self.assertTrue(cache.in_protected((0, 1)))
+        self.assertFalse(cache.in_protected((0, 2)))
+        self.assertTrue(cache.in_probation((0, 2)))
+        self.assertFalse(cache.contains((0, 3)))
+        self.assertEqual(evicted, 1)
+        self.assertEqual(cache.protected_bytes, 150)
+        self.assertEqual(cache.probation_bytes, 800)
+        self.assertEqual(cache.bytes_resident, 950)
+
+        # Case 2: updated protected key exceeds remaining budget alongside hot protected
+        # entries (600 + 800 > 1000) -> old key removed, hot protected entries untouched.
+        cache2 = TwoQueueExpertCache(1000, probation_ratio=0.25)
+        for key, sz in (((0, 10), 300), ((0, 11), 300), ((0, 12), 100)):
+            cache2.put(key, _DummyExpert(key, sz))
+            self.assertIsNotNone(cache2.get(key))
+        evicted2 = cache2.put((0, 12), _DummyExpert((0, 12), 800))
+        self.assertEqual(evicted2, 0)
+        self.assertTrue(cache2.in_protected((0, 10)))
+        self.assertTrue(cache2.in_protected((0, 11)))
+        self.assertFalse(cache2.contains((0, 12)))
+        self.assertEqual(cache2.protected_bytes, 600)
+        self.assertEqual(cache2.bytes_resident, 600)
+
     def test_thread_safety_under_concurrent_access(self) -> None:
         cache = TwoQueueExpertCache(16 * 128, probation_ratio=0.25)
         errors: list[BaseException] = []
@@ -580,6 +621,64 @@ class TestExpertStreamerLifecycleAndIO(unittest.TestCase):
                     pass
                 self.assertEqual(m_fcntl.call_count, 0)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo") and hasattr(os, "symlink"), "POSIX mkfifo/symlink required")
+    def test_toctou_fifo_and_symlink_swap_rejected_and_cleans_up_fds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index, _ = _make_packed_synthetic_checkpoint(tmpdir, num_layers=2, num_experts=2)
+            shard1 = index.shard_paths[1]
+            real_target = os.path.join(tmpdir, "backup_shard.safetensors")
+            os.replace(shard1, real_target)
+
+            # 1) TOCTOU swap to FIFO: must not block, must reject non-regular FD, and close all FDs.
+            os.mkfifo(shard1)
+            opened_fds: list[int] = []
+            seen_flags: list[int] = []
+            real_open = os.open
+
+            def tracking_open(path: str, flags: int, *args: object, **kwargs: object) -> int:
+                seen_flags.append(flags)
+                fd = real_open(path, flags, *args, **kwargs)
+                opened_fds.append(fd)
+                return fd
+
+            with mock.patch("os.open", side_effect=tracking_open):
+                with self.assertRaises((OSError, ValueError)):
+                    ExpertStreamer(index, ram_budget_bytes=1024, direct_io=False)
+
+            expected_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            self.assertGreaterEqual(len(seen_flags), 2)
+            for fl in seen_flags:
+                self.assertEqual(fl & expected_flags, expected_flags)
+            self.assertEqual(len(opened_fds), 2)
+            for fd in opened_fds:
+                with self.assertRaises(OSError) as ctx:
+                    os.fstat(fd)
+                self.assertEqual(ctx.exception.errno, errno.EBADF)
+
+            # 2) TOCTOU swap to symlink: O_NOFOLLOW rejects with ELOOP and cleans up shard0 FD.
+            os.unlink(shard1)
+            os.symlink(real_target, shard1)
+            opened_fds_sym: list[int] = []
+
+            def tracking_open_sym(path: str, flags: int, *args: object, **kwargs: object) -> int:
+                fd = real_open(path, flags, *args, **kwargs)
+                opened_fds_sym.append(fd)
+                return fd
+
+            with mock.patch("os.open", side_effect=tracking_open_sym):
+                with self.assertRaises(OSError) as sym_ctx:
+                    ExpertStreamer(index, ram_budget_bytes=1024, direct_io=False)
+            if hasattr(os, "O_NOFOLLOW") and hasattr(errno, "ELOOP"):
+                self.assertEqual(sym_ctx.exception.errno, errno.ELOOP)
+            self.assertEqual(len(opened_fds_sym), 1)
+            with self.assertRaises(OSError) as fd_ctx:
+                os.fstat(opened_fds_sym[0])
+            self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+
 
 @unittest.skipUnless(_HAS_MLX, "mlx.core not installed in this Python environment")
 class TestMlxBitExactParityAndStreamedSwitchGLU(unittest.TestCase):
@@ -667,6 +766,69 @@ class TestMlxBitExactParityAndStreamedSwitchGLU(unittest.TestCase):
                 idx_3d = mx.array([[[0, 1], [1, 2]], [[2, 0], [0, 2]]], dtype=mx.int32)
                 y_3d = switch_glu(x_3d, idx_3d, sync_eval=True)
                 self.assertEqual(tuple(y_3d.shape), (2, 2, 2, 64))
+
+    def test_forward_swiglu_layer_empty_per_token_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mx.random.seed(5678)
+            tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+            for eid in (0, 1, 2):
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    w_fp = mx.random.normal((64, 64), dtype=mx.bfloat16) * 0.05
+                    wq, sq, bq = mx.quantize(w_fp, group_size=64, bits=4, mode="affine")
+                    mx.eval(wq, sq, bq)
+                    base_k = f"model.layers.0.mlp.experts.{eid}.{proj}"
+                    tensors[f"{base_k}.weight"] = ("U32", tuple(wq.shape), bytes(memoryview(wq.view(mx.uint8))))
+                    tensors[f"{base_k}.scales"] = ("BF16", tuple(sq.shape), bytes(memoryview(sq.view(mx.uint8))))
+                    tensors[f"{base_k}.biases"] = ("BF16", tuple(bq.shape), bytes(memoryview(bq.view(mx.uint8))))
+            shard_path = os.path.join(tmpdir, "model-00001-of-00001.safetensors")
+            _write_safetensors(shard_path, tensors)
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as cf:
+                json.dump({"quantization": {"bits": 4, "group_size": 64, "mode": "affine"}}, cf)
+
+            index = SafeTensorsExpertIndex.from_directory(tmpdir, allow_symlinks=False)
+            x_k1 = mx.random.normal((1, 64), dtype=mx.bfloat16)
+            x_k3 = mx.random.normal((3, 64), dtype=mx.bfloat16)
+            mx.eval(x_k1, x_k3)
+
+            with ExpertStreamer(index, ram_budget_bytes=4 * 1024 * 1024, direct_io=False) as streamer:
+                # 1) Single-token empty route returns zero tensor of shape (1, 64)
+                y_empty_k1 = forward_swiglu_layer(x_k1, streamer, 0, [[]], [[]], sync_eval=True)
+                self.assertEqual(tuple(y_empty_k1.shape), (1, 64))
+                self.assertEqual(y_empty_k1.dtype, x_k1.dtype)
+                self.assertTrue(bool(mx.all(y_empty_k1 == 0).item()))
+
+                # 2) Multi-token mixed empty/non-empty routes preserve batch length with zero row
+                y_mixed = forward_swiglu_layer(
+                    x_k3,
+                    streamer,
+                    0,
+                    [[0], [], [2]],
+                    [[0.5], [], [0.75]],
+                    sync_eval=True,
+                )
+                self.assertEqual(tuple(y_mixed.shape), (3, 64))
+                self.assertTrue(bool(mx.all(y_mixed[1] == 0).item()))
+                ref0 = (
+                    run_expert_swiglu(
+                        x_k3[0:1], streamer.load_expert_tensors(0, 0), bits=4, group_size=64, mode="affine"
+                    )[0]
+                    * 0.5
+                )
+                ref2 = (
+                    run_expert_swiglu(
+                        x_k3[2:3], streamer.load_expert_tensors(0, 2), bits=4, group_size=64, mode="affine"
+                    )[0]
+                    * 0.75
+                )
+                mx.eval(ref0, ref2)
+                self.assertTrue(bool(mx.array_equal(y_mixed[0], ref0).item()))
+                self.assertTrue(bool(mx.array_equal(y_mixed[2], ref2).item()))
+
+                # 3) Multi-token all-empty routes return zero tensor of shape (3, 64)
+                y_all_empty = forward_swiglu_layer(x_k3, streamer, 0, [[], [], []], sync_eval=True)
+                self.assertEqual(tuple(y_all_empty.shape), (3, 64))
+                self.assertEqual(y_all_empty.dtype, x_k3.dtype)
+                self.assertTrue(bool(mx.all(y_all_empty == 0).item()))
 
     @unittest.skipUnless(
         os.path.isdir(QWEN3_VL_SNAPSHOT),

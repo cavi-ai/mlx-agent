@@ -1111,7 +1111,7 @@ def reclaim_serve_cache(port, receipts_dir=None, expected_pid=None, expected_sta
 
 
 def configure_serve_memory(port, policy, receipts_dir=None, expected_pid=None, expected_start=None):
-    from .memory_policy import validate as validate_memory_policy
+    from .memory_policy import ADMISSION_FIELDS, validate as validate_memory_policy
     clear_budget = isinstance(policy, dict) and "model_memory_budget_gb" in policy and policy["model_memory_budget_gb"] is None
     try:
         policy = validate_memory_policy(policy)
@@ -1124,7 +1124,8 @@ def configure_serve_memory(port, policy, receipts_dir=None, expected_pid=None, e
         port, receipts_dir, expected_pid, "policy",
         dict(
             {"context_tokens": None, "unload_under_pressure": False,
-             "execution_wait_seconds": 0, "release_after_request": False},
+             "execution_wait_seconds": 0, "release_after_request": False,
+             **dict.fromkeys(ADMISSION_FIELDS)},
             **policy,
         ),
         expected_start=expected_start,

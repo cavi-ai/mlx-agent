@@ -43,11 +43,7 @@ except ImportError:
     mx = None
     _HAS_MLX = False
 
-QWEN3_VL_SNAPSHOT = (
-    "/Users/dev/.cache/huggingface/hub/"
-    "models--mlx-community--Qwen3-VL-30B-A3B-Instruct-4bit/"
-    "snapshots/0555d34cb1ed80c0e61a5635194c70027b4c2ff3"
-)
+QWEN3_VL_SNAPSHOT = os.environ.get("MLX_AGENT_SSD_MOE_TEST_SNAPSHOT", "")
 
 
 def _write_safetensors(
@@ -534,6 +530,23 @@ class TestExpertStreamerLifecycleAndIO(unittest.TestCase):
             with self.assertRaises(SsdMoeStreamerError):
                 streamer.get_experts(0, [0], raw=True)
 
+    def test_prefetch_does_not_buffer_more_experts_than_io_depth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index, _ = _make_packed_synthetic_checkpoint(tmpdir, num_layers=2, num_experts=4)
+            with ExpertStreamer(index, io_workers=2, direct_io=False) as streamer:
+                self.assertEqual(streamer.prefetch_layer(0, [0, 1, 2, 3]), 2)
+                self.assertEqual(streamer.prefetch_layer(1, [0, 1]), 0)
+                streamer.get_experts(0, [0], raw=True)
+                self.assertEqual(streamer.prefetch_layer(1, [0, 1]), 2)
+
+    def test_close_releases_cached_expert_buffers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index, _ = _make_packed_synthetic_checkpoint(tmpdir, num_layers=1)
+            with ExpertStreamer(index, ram_budget_bytes=1024, direct_io=False) as streamer:
+                streamer.get_experts(0, [0], raw=True)
+                self.assertGreater(streamer.cache.bytes_resident, 0)
+            self.assertEqual(streamer.cache.bytes_resident, 0)
+
     def test_init_failure_cleans_up_previously_opened_fds(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             index, _ = _make_packed_synthetic_checkpoint(tmpdir, num_layers=3, num_experts=2)
@@ -603,6 +616,24 @@ class TestExpertStreamerLifecycleAndIO(unittest.TestCase):
                 os.truncate(shard_path, os.path.getsize(shard_path) - 8)
                 with self.assertRaises(EOFError):
                     streamer.read_expert_raw(0, 3)
+
+    def test_replaced_regular_shard_requires_a_fresh_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index, _ = _make_packed_synthetic_checkpoint(tmpdir, num_layers=1)
+            original = Path(index.shard_paths[0])
+            replacement = original.with_suffix(".replacement")
+            data = original.read_bytes()
+            replacement.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            replacement.replace(original)
+
+            with self.assertRaisesRegex(SsdMoeStreamerError, "changed since indexing"):
+                with ExpertStreamer(index, direct_io=False):
+                    pass
+
+            index = SafeTensorsExpertIndex.from_directory(tmpdir)
+            with ExpertStreamer(index, direct_io=False) as streamer:
+                expert = streamer.read_expert_raw(0, 7)
+                self.assertEqual(expert.down_proj.weight[-1], data[-1] ^ 1)
 
     @unittest.skipUnless(sys.platform == "darwin" and F_NOCACHE is not None, "macOS F_NOCACHE only")
     def test_f_nocache_applied_on_macos_when_direct_io_enabled(self) -> None:
@@ -682,7 +713,40 @@ class TestExpertStreamerLifecycleAndIO(unittest.TestCase):
 
 @unittest.skipUnless(_HAS_MLX, "mlx.core not installed in this Python environment")
 class TestMlxBitExactParityAndStreamedSwitchGLU(unittest.TestCase):
-    """Verify lazy MLX materialization, bit-exact mx.quantized_matmul parity, and StreamedSwitchGLU."""
+    """Verify lazy MLX materialization, quantized matmul parity, and SwitchGLU."""
+
+    def test_cached_raw_and_mlx_reads_keep_their_requested_types(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index, expected = _make_packed_synthetic_checkpoint(tmpdir, num_layers=1)
+            with ExpertStreamer(index, ram_budget_bytes=1024, direct_io=False) as streamer:
+                self.assertEqual(streamer.prefetch_layer(0, [0, 1]), 2)
+                for eid, raw_first in ((0, True), (1, False)):
+                    for raw in (raw_first, not raw_first, raw_first):
+                        expert = streamer.get_experts(0, [eid], raw=raw)[eid]
+                        weight = expert.gate_proj.weight
+                        if raw:
+                            self.assertIsInstance(weight, bytes)
+                        else:
+                            self.assertIsInstance(weight, mx.array)
+                            weight = bytes(memoryview(weight.view(mx.uint8)))
+                        self.assertEqual(weight, expected[(0, eid, "gate_proj")])
+
+    def test_switch_glu_accepts_empty_python_route_rows(self) -> None:
+        script = """
+import tempfile
+from tests.unit.test_ssd_moe_streamer import _make_packed_synthetic_checkpoint, mx
+from mlx_agent.ssd_moe_streamer import ExpertStreamer, StreamedSwitchGLU
+
+with tempfile.TemporaryDirectory() as tmpdir:
+    index, _ = _make_packed_synthetic_checkpoint(tmpdir, num_layers=1)
+    with ExpertStreamer(index, direct_io=False) as streamer:
+        switch = StreamedSwitchGLU(streamer, layer_idx=0)
+        output = switch(mx.ones((2, 2)), [[], []])
+        assert output.shape == (2, 0, 2), output.shape
+        output = switch(mx.ones((2,)), [])
+        assert output.shape == (0, 2), output.shape
+"""
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=5)
 
     def test_synthetic_unpacked_4bit_bit_exact_and_streamed_switch_glu(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -832,7 +896,7 @@ class TestMlxBitExactParityAndStreamedSwitchGLU(unittest.TestCase):
 
     @unittest.skipUnless(
         os.path.isdir(QWEN3_VL_SNAPSHOT),
-        "Qwen3-VL-30B-A3B-Instruct-4bit snapshot not cached locally",
+        "Set MLX_AGENT_SSD_MOE_TEST_SNAPSHOT to a cached Qwen3-VL-30B-A3B-Instruct-4bit snapshot",
     )
     def test_qwen3_vl_30b_bit_exact_parity_and_streamed_switch_glu(self) -> None:
         index = SafeTensorsExpertIndex.from_directory(

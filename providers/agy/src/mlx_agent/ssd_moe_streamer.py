@@ -16,7 +16,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 try:
     import fcntl as _fcntl
@@ -60,7 +60,8 @@ F_NOCACHE: Optional[int] = (
     else None
 )
 
-CacheKey = Tuple[int, int]
+ExpertKey = Tuple[int, int]
+CacheKey = Union[ExpertKey, Tuple[int, int, bool]]
 
 
 class SsdMoeStreamerError(RuntimeError):
@@ -441,7 +442,7 @@ class TwoQueueExpertCache:
             return key in self._protected or key in self._probation
 
     def __contains__(self, key: object) -> bool:
-        if not isinstance(key, tuple) or len(key) != 2:
+        if not isinstance(key, tuple) or len(key) not in (2, 3):
             return False
         return self.contains(key)  # type: ignore[arg-type]
 
@@ -851,7 +852,7 @@ class ExpertStreamer:
         self.stats: StreamerStats = StreamerStats()
 
         self._fds: Dict[str, int] = {}
-        self._inflight: Dict[CacheKey, Future[Any]] = {}
+        self._inflight: Dict[ExpertKey, Future[RawLoadedExpert]] = {}
         self._inflight_lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._close_lock = threading.Lock()
@@ -867,9 +868,14 @@ class ExpertStreamer:
             for shard_path in dict.fromkeys(index.shard_paths):
                 fd = os.open(shard_path, open_flags)
                 try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    shard_stat = os.fstat(fd)
+                    if not stat.S_ISREG(shard_stat.st_mode):
                         raise ValueError(
                             f"Shard path is not a regular file: {shard_path!r}"
+                        )
+                    if not index._shard_matches(shard_path, shard_stat):
+                        raise SsdMoeStreamerError(
+                            f"Shard changed since indexing: {shard_path!r}"
                         )
                     if self.direct_io and _fcntl is not None and F_NOCACHE is not None:
                         try:
@@ -912,6 +918,7 @@ class ExpertStreamer:
             self._closed = True
             executor = self._executor
             self._executor = None
+            self.cache.clear()
 
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
@@ -987,26 +994,24 @@ class ExpertStreamer:
         *,
         raw: bool = False,
     ) -> int:
-        """Submit non-resident experts for async QD=N background os.pread prefetching."""
-        self._ensure_open()
-        executor = self._executor
-        if executor is None:
-            raise SsdMoeStreamerError("ExpertStreamer I/O executor is not initialized")
-
-        # Always perform pure os.pread on I/O worker threads; materialize MLX tensors
-        # strictly on the calling thread so MLX >= 0.32 thread-local GPU streams stay valid.
-        _ = raw
+        """Prefetch up to the configured I/O depth, including completed unread prefetches."""
+        lidx = int(layer_idx)
         submitted = 0
-        for eid in dict.fromkeys(int(e) for e in expert_ids):
-            key = (int(layer_idx), eid)
-            if self.cache.contains(key):
-                continue
+        with self._close_lock:
+            self._ensure_open()
+            executor = self._executor
+            if executor is None:
+                raise SsdMoeStreamerError("ExpertStreamer I/O executor is not initialized")
             with self._inflight_lock:
-                if key in self._inflight:
-                    continue
-                fut = executor.submit(self.read_expert_raw, int(layer_idx), eid)
-                self._inflight[key] = fut
-                submitted += 1
+                for eid in expert_ids:
+                    if len(self._inflight) >= self.io_workers:
+                        break
+                    eid = int(eid)
+                    key = (lidx, eid)
+                    if key in self._inflight or self.cache.contains((lidx, eid, raw)):
+                        continue
+                    self._inflight[key] = executor.submit(self.read_expert_raw, lidx, eid)
+                    submitted += 1
         with self._stats_lock:
             self.stats.prefetch_submitted += submitted
         return submitted
@@ -1032,18 +1037,15 @@ class ExpertStreamer:
         t_io0 = time.perf_counter()
         lidx = int(layer_idx)
         unique_ids = list(dict.fromkeys(int(e) for e in expert_ids))
-        loader: Callable[[int, int], Any] = (
-            self.read_expert_raw if raw else self.load_expert_tensors
-        )
+        loader = self.read_expert_raw if raw else self.load_expert_tensors
 
         result: Dict[int, Any] = {}
-        from_prefetch: List[Tuple[int, Future[Any]]] = []
+        from_prefetch: List[Tuple[int, Future[RawLoadedExpert]]] = []
         missing: List[int] = []
 
         for eid in unique_ids:
-            key = (lidx, eid)
             prom_before = self.cache.promotions
-            cached = self.cache.get(key, record_stats=True)
+            cached = self.cache.get((lidx, eid, raw), record_stats=True)
             prom_delta = self.cache.promotions - prom_before
             if cached is not None:
                 result[eid] = cached
@@ -1053,68 +1055,69 @@ class ExpertStreamer:
                     self.stats.bytes_served_ram += cached.nbytes
                 continue
             with self._inflight_lock:
-                fut = self._inflight.pop(key, None)
+                fut = self._inflight.pop((lidx, eid), None)
             if fut is not None:
                 from_prefetch.append((eid, fut))
             else:
                 missing.append(eid)
 
-        def _finalize_raw(eid_val: int, raw_exp: RawLoadedExpert) -> Any:
+        # The actual route supersedes unused predictions for this layer.
+        with self._inflight_lock:
+            for key in tuple(self._inflight):
+                if key[0] == lidx:
+                    self._inflight.pop(key).cancel()
+
+        def _finalize_raw(
+            eid_val: int, raw_exp: RawLoadedExpert
+        ) -> Union[RawLoadedExpert, LoadedExpert]:
             if raw:
                 return raw_exp
             entry = self.index.get_expert(lidx, eid_val)
             return _materialize_raw_expert_to_mlx(entry, raw_exp)
 
-        miss_futs: List[Tuple[int, Future[RawLoadedExpert]]] = []
-        if missing:
-            executor = self._executor
-            if parallel_io and len(missing) > 1 and self.io_workers > 1 and executor is not None:
-                for eid in missing:
-                    miss_futs.append((eid, executor.submit(self.read_expert_raw, lidx, eid)))
-            else:
-                for eid in missing:
-                    exp = loader(lidx, eid)
-                    prom_before = self.cache.promotions
-                    ev = self.cache.put((lidx, eid), exp)
-                    prom_delta = self.cache.promotions - prom_before
-                    with self._stats_lock:
-                        self.stats.cache_misses += 1
-                        self.stats.bytes_read_ssd += exp.nbytes
-                        self.stats.unique_expert_loads += 1
-                        self.stats.cache_evictions += ev
-                        self.stats.cache_promotions += prom_delta
-                    result[eid] = exp
+        def _store(
+            eid: int,
+            expert: Union[RawLoadedExpert, LoadedExpert],
+            prefetched: Optional[bool] = None,
+        ) -> None:
+            with self._close_lock:
+                self._ensure_open()
+                prom_before = self.cache.promotions
+                evictions = self.cache.put((lidx, eid, raw), expert)
+                promotions = self.cache.promotions - prom_before
+            with self._stats_lock:
+                if prefetched is True:
+                    self.stats.prefetch_ready_on_use += 1
+                elif prefetched is False:
+                    self.stats.prefetch_waited_on_use += 1
+                self.stats.cache_misses += 1
+                self.stats.bytes_read_ssd += expert.nbytes
+                self.stats.unique_expert_loads += 1
+                self.stats.cache_evictions += evictions
+                self.stats.cache_promotions += promotions
+            result[eid] = expert
 
         for eid, fut in from_prefetch:
             already_done = fut.done()
-            exp = _finalize_raw(eid, fut.result())
-            prom_before = self.cache.promotions
-            ev = self.cache.put((lidx, eid), exp)
-            prom_delta = self.cache.promotions - prom_before
-            with self._stats_lock:
-                if already_done:
-                    self.stats.prefetch_ready_on_use += 1
-                else:
-                    self.stats.prefetch_waited_on_use += 1
-                self.stats.cache_misses += 1
-                self.stats.bytes_read_ssd += exp.nbytes
-                self.stats.unique_expert_loads += 1
-                self.stats.cache_evictions += ev
-                self.stats.cache_promotions += prom_delta
-            result[eid] = exp
+            _store(eid, _finalize_raw(eid, fut.result()), already_done)
+        from_prefetch.clear()
 
-        for eid, fut in miss_futs:
-            exp = _finalize_raw(eid, fut.result())
-            prom_before = self.cache.promotions
-            ev = self.cache.put((lidx, eid), exp)
-            prom_delta = self.cache.promotions - prom_before
-            with self._stats_lock:
-                self.stats.cache_misses += 1
-                self.stats.bytes_read_ssd += exp.nbytes
-                self.stats.unique_expert_loads += 1
-                self.stats.cache_evictions += ev
-                self.stats.cache_promotions += prom_delta
-            result[eid] = exp
+        if parallel_io and len(missing) > 1 and self.io_workers > 1:
+            for start in range(0, len(missing), self.io_workers):
+                with self._close_lock:
+                    self._ensure_open()
+                    executor = self._executor
+                    assert executor is not None
+                    batch = [
+                        (eid, executor.submit(self.read_expert_raw, lidx, eid))
+                        for eid in missing[start : start + self.io_workers]
+                    ]
+                for eid, fut in batch:
+                    _store(eid, _finalize_raw(eid, fut.result()))
+                batch.clear()
+        else:
+            for eid in missing:
+                _store(eid, loader(lidx, eid))
 
         elapsed_ms = (time.perf_counter() - t_io0) * 1000.0
         with self._stats_lock:
@@ -1260,7 +1263,9 @@ def _flatten_indices(indices: Any) -> Tuple[Tuple[int, ...], int, List[List[int]
         cur = raw
         while isinstance(cur, (list, tuple)):
             shape_list.append(len(cur))
-            cur = cur[0] if cur else []
+            if not cur:
+                break
+            cur = cur[0]
         shape = tuple(shape_list)
 
     if len(shape) == 0:
@@ -1277,6 +1282,8 @@ def _flatten_indices(indices: Any) -> Tuple[Tuple[int, ...], int, List[List[int]
     rows_out: List[List[int]] = []
 
     def _collect(node: Any, depth: int) -> None:
+        if not isinstance(node, (list, tuple)) or len(node) != shape[depth]:
+            raise ValueError("indices must have a rectangular shape (*batch, top_k)")
         if depth == len(batch_shape):
             rows_out.append([int(e) for e in node])
             return

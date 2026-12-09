@@ -20,6 +20,7 @@ Security hardening includes:
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import os
@@ -444,7 +445,20 @@ def read_safetensors_header(
     file_size: Optional[int] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Read and validate only the JSON header of a canonical .safetensors file."""
+    data_base, header, _ = _read_safetensors_header(real_path, file_size)
+    return data_base, header
+
+
+def _shard_fingerprint(file_stat: os.stat_result) -> Tuple[int, int, int, int]:
+    return file_stat.st_dev, file_stat.st_ino, file_stat.st_size, file_stat.st_mtime_ns
+
+
+def _read_safetensors_header(
+    real_path: str,
+    file_size: Optional[int] = None,
+) -> Tuple[int, Dict[str, Any], os.stat_result]:
     fd, fst = _open_regular_readonly(real_path)
+    fingerprint = _shard_fingerprint(fst)
     try:
         eff_size = fst.st_size if file_size is None else min(int(file_size), fst.st_size)
         if eff_size < 8 or eff_size > _MAX_OFF_T:
@@ -476,6 +490,8 @@ def read_safetensors_header(
                 raise SsdMoeIndexError(
                     f"Short read on safetensors header JSON: {real_path!r}"
                 )
+            if _shard_fingerprint(os.fstat(fh.fileno())) != fingerprint:
+                raise SsdMoeIndexError(f"Shard changed while indexing: {real_path!r}")
     finally:
         if fd >= 0:
             os.close(fd)
@@ -500,7 +516,7 @@ def read_safetensors_header(
         )
 
     data_base = 8 + header_len
-    return data_base, header
+    return data_base, header, fst
 
 
 def _parse_tensor_entry(
@@ -662,6 +678,13 @@ class SafeTensorsExpertIndex:
     _entry_cache: Dict[Tuple[int, int], ExpertSlice] = field(
         default_factory=dict, repr=False
     )
+    _shard_fingerprints: Dict[str, Tuple[int, int, int, int]] = field(
+        default_factory=dict, repr=False
+    )
+
+    def _shard_matches(self, path: str, file_stat: os.stat_result) -> bool:
+        expected = self._shard_fingerprints.get(path)
+        return expected is None or expected == _shard_fingerprint(file_stat)
 
     @property
     def shard_count(self) -> int:
@@ -694,6 +717,30 @@ class SafeTensorsExpertIndex:
         if not expert_ids:
             return 0
         return self.get_expert(first_layer, expert_ids[0]).nbytes
+
+    def _active_expert_bytes(self, top_k: int) -> int:
+        """Calculate the largest possible active expert set in any single layer."""
+        largest = 0
+        for layer, projections in self._packed_layers.items():
+            expert_bytes = sum(
+                part.expert_stride_bytes
+                for parts in projections.values()
+                for part in parts.values()
+            )
+            active = min(top_k, self._layer_expert_counts[layer])
+            largest = max(largest, active * expert_bytes)
+
+        for layer, ids in self._unpacked_layer_ids.items():
+            sizes = (
+                sum(
+                    part.nbytes
+                    for parts in self._unpacked_experts[(layer, eid)].values()
+                    for part in parts.values()
+                )
+                for eid in ids
+            )
+            largest = max(largest, sum(heapq.nlargest(top_k, sizes)))
+        return largest
 
     @property
     def expert_bytes(self) -> int:
@@ -849,16 +896,16 @@ class SafeTensorsExpertIndex:
         if not raw_shards:
             raise SsdMoeIndexError(f"No .safetensors files found in {model_dir!r}")
 
-        validated: List[Tuple[str, int]] = []
+        validated: List[str] = []
         for sp in raw_shards:
-            real_path, file_size = validate_shard_path(
+            real_path, _ = validate_shard_path(
                 sp,
                 allow_symlinks=allow_symlinks,
                 allow_hf_cache_symlinks=allow_hf_cache_symlinks,
                 allowed_root=allowed_root,
                 model_dir=model_dir,
             )
-            validated.append((real_path, file_size))
+            validated.append(real_path)
 
         quant_bits = 4
         quant_group_size = 64
@@ -908,9 +955,12 @@ class SafeTensorsExpertIndex:
         saw_packed = False
         saw_unpacked = False
 
-        for real_path, file_size in validated:
+        shard_fingerprints: Dict[str, Tuple[int, int, int, int]] = {}
+        for real_path in validated:
+            data_base, header, header_stat = _read_safetensors_header(real_path)
+            shard_fingerprints[real_path] = _shard_fingerprint(header_stat)
+            file_size = header_stat.st_size
             total_checkpoint_bytes += file_size
-            data_base, header = read_safetensors_header(real_path, file_size)
 
             for tensor_name, meta in header.items():
                 if tensor_name == "__metadata__":
@@ -1047,7 +1097,7 @@ class SafeTensorsExpertIndex:
 
         return cls(
             model_dir=os.path.abspath(model_dir),
-            shard_paths=[rp for rp, _ in validated],
+            shard_paths=validated,
             index_time_ms=index_time_ms,
             total_checkpoint_bytes=total_checkpoint_bytes,
             pinned_dense_bytes=pinned_dense_bytes,
@@ -1064,6 +1114,7 @@ class SafeTensorsExpertIndex:
             _unpacked_experts=unpacked_experts,
             _layer_expert_counts=layer_expert_counts,
             _unpacked_layer_ids=unpacked_layer_ids,
+            _shard_fingerprints=shard_fingerprints,
         )
 
 
@@ -1183,15 +1234,17 @@ def plan_ssd_moe_budget(
     else:
         coverage_ratio = ram_budget_bytes / expert_pool_bytes
         max_resident_experts = (
-            ram_budget_bytes // per_expert_bytes if per_expert_bytes > 0 else 0
+            min(total_expert_slots, ram_budget_bytes // per_expert_bytes)
+            if per_expert_bytes > 0
+            else 0
         )
         min_active_experts = max(1, index.num_experts_per_tok or 1)
-        if per_expert_bytes > 0 and max_resident_experts < min_active_experts:
+        active_expert_bytes = index._active_expert_bytes(min_active_experts)
+        if ram_budget_bytes < active_expert_bytes:
             tier = "insufficient_ram"
             reason = (
-                f"Remaining expert RAM budget ({ram_budget_bytes} B) holds "
-                f"{max_resident_experts} expert(s), below minimum active requirement "
-                f"({min_active_experts})."
+                f"Remaining expert RAM budget ({ram_budget_bytes} B) cannot fit "
+                f"the largest active set of routed experts ({active_expert_bytes} B)."
             )
         elif coverage_ratio >= float(interactive_min_coverage):
             tier = "interactive_tiered"

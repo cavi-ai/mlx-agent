@@ -24,11 +24,7 @@ from mlx_agent.ssd_moe_index import (
     validate_shard_path,
 )
 
-QWEN3_VL_SNAPSHOT = (
-    "/Users/dev/.cache/huggingface/hub/"
-    "models--mlx-community--Qwen3-VL-30B-A3B-Instruct-4bit/"
-    "snapshots/0555d34cb1ed80c0e61a5635194c70027b4c2ff3"
-)
+QWEN3_VL_SNAPSHOT = os.environ.get("MLX_AGENT_SSD_MOE_TEST_SNAPSHOT", "")
 
 
 def _write_safetensors(
@@ -665,6 +661,34 @@ class TestPathSecurityAndHfCacheConfinement(unittest.TestCase):
 
 
 class TestPlanSsdMoeBudget(unittest.TestCase):
+    def test_active_route_must_fit_in_every_layer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tensors = {}
+            for layer, width in ((0, 2), (1, 8)):
+                for projection in ("gate_proj", "up_proj", "down_proj"):
+                    name = f"model.layers.{layer}.mlp.switch_mlp.{projection}.weight"
+                    tensors[name] = ("F16", (2, width, width), bytes(4 * width * width))
+            _write_safetensors(os.path.join(tmpdir, "model.safetensors"), tensors)
+            Path(tmpdir, "config.json").write_text('{"num_experts_per_tok": 2}', encoding="utf-8")
+            index = SafeTensorsExpertIndex.from_directory(tmpdir)
+
+            self.assertEqual(plan_ssd_moe_budget(index, 767, 0, 0).tier, "insufficient_ram")
+            self.assertEqual(plan_ssd_moe_budget(index, 768, 0, 0).tier, "interactive_tiered")
+
+    def test_unpacked_active_route_uses_the_largest_experts_in_a_layer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tensors = {}
+            for expert, width in enumerate((2, 8, 6)):
+                for projection in ("gate_proj", "up_proj", "down_proj"):
+                    name = f"model.layers.0.mlp.experts.{expert}.{projection}.weight"
+                    tensors[name] = ("F16", (width, width), bytes(2 * width * width))
+            _write_safetensors(os.path.join(tmpdir, "model.safetensors"), tensors)
+            Path(tmpdir, "config.json").write_text('{"num_experts_per_tok": 2}', encoding="utf-8")
+            index = SafeTensorsExpertIndex.from_directory(tmpdir)
+
+            self.assertEqual(plan_ssd_moe_budget(index, 599, 0, 0).tier, "insufficient_ram")
+            self.assertEqual(plan_ssd_moe_budget(index, 600, 0, 0).tier, "interactive_tiered")
+
     """Verify all 4 memory tier classifications and deterministic to_dict()."""
 
     def test_all_four_budget_tiers(self) -> None:
@@ -765,7 +789,10 @@ class TestPlanSsdMoeBudget(unittest.TestCase):
 class TestCachedQwen3VLCheckpoint(unittest.TestCase):
     """Validate real cached Qwen3-VL-30B-A3B-Instruct-4bit indexing speed and tiering."""
 
-    @unittest.skipUnless(os.path.isdir(QWEN3_VL_SNAPSHOT), "Qwen3-VL checkpoint not cached locally")
+    @unittest.skipUnless(
+        os.path.isdir(QWEN3_VL_SNAPSHOT),
+        "Set MLX_AGENT_SSD_MOE_TEST_SNAPSHOT to a cached Qwen3-VL-30B-A3B-Instruct-4bit snapshot",
+    )
     def test_qwen3_vl_hf_cache_index_under_20ms_and_tier_plans(self) -> None:
         # Default strict mode rejects HF snapshot symlinks
         with self.assertRaises(SsdMoeIndexError):

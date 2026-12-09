@@ -47,6 +47,10 @@ lru_budget = max(0, usable_ram - pinned_dense - kv_reserve - safety_headroom)
 coverage_ratio = lru_budget / expert_pool
 ```
 
+The minimum active memory is the largest sum of routed expert bytes in any
+layer. The planner uses the checkpoint's routing fan-out when available. This
+estimates weight capacity. In-flight reads and activations also use memory.
+
 When `--ram-budget-gb` is omitted, `usable_ram` defaults to 75% of detected
 host physical RAM (`sysctl -n hw.memsize`). Default reserves are `4.0` GB for
 KV cache and `2.0` GB for safety headroom.
@@ -60,8 +64,8 @@ KV cache and `2.0` GB for safety headroom.
 
 ## Inspecting a checkpoint
 
-`serve inspect-ssd-moe` is read-only: it never downloads weights, mutates
-files, or starts a server.
+`serve inspect-ssd-moe` reads checkpoint headers and reports a sizing plan.
+Applications can use the streaming classes as library components.
 
 ```bash
 python3 scripts/mlx-agent serve inspect-ssd-moe --path /path/to/model
@@ -86,7 +90,9 @@ python3 scripts/mlx-agent serve inspect-ssd-moe --path /path/to/hf/snapshot --al
   `layout`, `num_layers`, `num_experts_per_layer`, `pinned_dense_gb`,
   `expert_pool_gb`, `lru_budget_gb`, `coverage_ratio`, `tier`, and nested
   `index` and `plan` objects.
-- Exit code `1`: returned on invalid arguments or checkpoint indexing errors.
+- Exit code `1`: returned on invalid budget values or checkpoint indexing errors.
   With `--json`, prints `{"ok": false, "operation": "serve-inspect-ssd-moe", "error": {"code": ..., "message": ...}}`.
+- Exit code `2`: returned on command-line syntax errors, such as an omitted
+  `--path`. The parser prints usage to standard error.
 
 See [Command line](./cli.md) and [Runtimes](./runtimes.md) for related serving commands.

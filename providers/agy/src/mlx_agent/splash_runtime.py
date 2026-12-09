@@ -37,7 +37,19 @@ TUNING = {
     "splash_max_cache_disk_gb": ("--max-cache-disk", None),
     "splash_project_cache": ("--cache-dir", None),
     "splash_max_cache_disk_writes_gb": ("--max-cache-disk-writes", None),
+    "splash_expert_memory_gb": ("--expert-memory", None),
+    "splash_ple_memory_gb": ("--ple-memory", None),
+    "splash_sparse_kv_memory_gb": ("--sparse-kv-memory", None),
+    "splash_weights": ("--weights", ("original", "auto")),
 }
+_OPTIONAL_PLAN_TUNING = (
+    "splash_project_cache",
+    "splash_max_cache_disk_writes_gb",
+    "splash_expert_memory_gb",
+    "splash_ple_memory_gb",
+    "splash_sparse_kv_memory_gb",
+    "splash_weights",
+)
 _TEMPLATE_BYTES = 1 << 20
 
 
@@ -309,7 +321,7 @@ def tuning_arguments(tuning):
             continue
         cli = "--splash-" + flag[2:]
         if choices is not None:
-            if value not in choices:
+            if not isinstance(value, str) or value not in choices:
                 raise _invalid("Splash {0} must be one of {1}.".format(flag[2:], ", ".join(choices)), cli)
             args += [flag, value]
         elif key == "splash_thinking_token_budget":
@@ -321,6 +333,23 @@ def tuning_arguments(tuning):
             if type(value) is not bool:
                 raise _invalid("Splash persistent cache must be on or off.", cli)
             args += [flag] if value else []
+        elif key in ("splash_expert_memory_gb", "splash_ple_memory_gb"):
+            if value == "off":
+                args += [flag, "off"]
+            elif type(value) not in (int, float) or not math.isfinite(value) or not (1 <= value * 1e9 and value <= 4096):
+                raise _invalid(
+                    "Splash {0} must be 'off' or a positive finite value up to 4096 GB (at least one byte).".format(flag[2:]),
+                    cli + "-gb",
+                )
+            else:
+                args += [flag, str(math.floor(value * 1e9))]
+        elif key == "splash_sparse_kv_memory_gb":
+            if type(value) not in (int, float) or not math.isfinite(value) or not (1 <= value * 1e9 and value <= 4096):
+                raise _invalid(
+                    "Splash sparse KV memory must be a positive finite value up to 4096 GB (at least one byte).",
+                    cli + "-gb",
+                )
+            args += [flag, str(math.floor(value * 1e9))]
         elif type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 4096:
             raise _invalid("Splash SSD cache size must be a finite value from 0 to 4096 GB; 0 turns it off.", cli + "-gb")
         else:
@@ -474,7 +503,7 @@ def plan_contribution(local_path, has_repo, repo, hf_cache, adapter_path, jit, r
               "splash_draft_fingerprint": draft["fingerprint"] if draft else None,
               "splash_max_memory_gb": max_memory_gb, "splash_max_context_tokens": max_context_tokens,
               **{key: (tuning or {}).get(key) for key in TUNING
-                 if key not in ("splash_project_cache", "splash_max_cache_disk_writes_gb") or key in (tuning or {})},
+                 if key not in _OPTIONAL_PLAN_TUNING or (tuning or {}).get(key) is not None},
               "splash_chat_template": template["path"] if template else None,
               "splash_chat_template_sha256": template["sha256"] if template else None,
               "weight_format": target["format"], "weight_bytes": target["weight_bytes"],

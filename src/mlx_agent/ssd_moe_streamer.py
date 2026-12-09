@@ -148,8 +148,8 @@ def pread_exact(fd: int, nbytes: int, offset: int) -> bytes:
     return b"".join(chunks)
 
 
-def read_tensor_slice_to_mlx(fd: int, tslice: TensorSlice) -> Any:
-    """Read a single TensorSlice via os.pread and convert directly to mx.array."""
+def _bytes_to_mlx_tensor(raw: bytes, tslice: TensorSlice) -> Any:
+    """Convert raw safetensors bytes to an MLX array on the calling thread."""
     mx = _import_mlx()
     dtype_map = _mlx_dtype_map(mx)
     mx_dtype = dtype_map.get(tslice.dtype)
@@ -157,9 +157,14 @@ def read_tensor_slice_to_mlx(fd: int, tslice: TensorSlice) -> Any:
         raise ValueError(
             f"Unsupported safetensors dtype for MLX loading: {tslice.dtype!r}"
         )
-    raw = pread_exact(fd, tslice.nbytes, tslice.file_offset)
     arr_u8 = mx.array(memoryview(raw), dtype=mx.uint8)
     return arr_u8.view(mx_dtype).reshape(tslice.shape)
+
+
+def read_tensor_slice_to_mlx(fd: int, tslice: TensorSlice) -> Any:
+    """Read a single TensorSlice via os.pread and convert directly to mx.array."""
+    raw = pread_exact(fd, tslice.nbytes, tslice.file_offset)
+    return _bytes_to_mlx_tensor(raw, tslice)
 
 
 @dataclass(frozen=True)
@@ -734,6 +739,47 @@ def _load_projection_mlx(fds: Mapping[str, int], ps: ProjectionSlices) -> Loaded
     return LoadedProjection(weight=w, scales=s, biases=b, nbytes=ps.nbytes)
 
 
+def _materialize_projection_mlx(
+    raw_proj: RawLoadedProjection,
+    ps: ProjectionSlices,
+) -> LoadedProjection:
+    w = _bytes_to_mlx_tensor(raw_proj.weight, ps.weight)
+    s = (
+        _bytes_to_mlx_tensor(raw_proj.scales, ps.scales)
+        if ps.scales is not None and raw_proj.scales is not None
+        else None
+    )
+    b = (
+        _bytes_to_mlx_tensor(raw_proj.biases, ps.biases)
+        if ps.biases is not None and raw_proj.biases is not None
+        else None
+    )
+    return LoadedProjection(weight=w, scales=s, biases=b, nbytes=ps.nbytes)
+
+
+def _materialize_raw_expert_to_mlx(
+    entry: ExpertSlice,
+    raw_expert: RawLoadedExpert,
+) -> LoadedExpert:
+    """Materialize a RawLoadedExpert into MLX tensors strictly on the calling thread."""
+    for required in ("gate_proj", "up_proj", "down_proj"):
+        if required not in entry.projections or required not in raw_expert.projections:
+            raise SsdMoeStreamerError(
+                f"Expert ({entry.layer_idx}, {entry.expert_id}) missing required projection {required!r}"
+            )
+    gate = _materialize_projection_mlx(raw_expert.projections["gate_proj"], entry.projections["gate_proj"])
+    up = _materialize_projection_mlx(raw_expert.projections["up_proj"], entry.projections["up_proj"])
+    down = _materialize_projection_mlx(raw_expert.projections["down_proj"], entry.projections["down_proj"])
+    return LoadedExpert(
+        layer_idx=entry.layer_idx,
+        expert_id=entry.expert_id,
+        gate_proj=gate,
+        up_proj=up,
+        down_proj=down,
+        nbytes=entry.nbytes,
+    )
+
+
 def _load_expert_slice_mlx(fds: Mapping[str, int], entry: ExpertSlice) -> LoadedExpert:
     for required in ("gate_proj", "up_proj", "down_proj"):
         if required not in entry.projections:
@@ -947,9 +993,9 @@ class ExpertStreamer:
         if executor is None:
             raise SsdMoeStreamerError("ExpertStreamer I/O executor is not initialized")
 
-        loader: Callable[[int, int], Any] = (
-            self.read_expert_raw if raw else self.load_expert_tensors
-        )
+        # Always perform pure os.pread on I/O worker threads; materialize MLX tensors
+        # strictly on the calling thread so MLX >= 0.32 thread-local GPU streams stay valid.
+        _ = raw
         submitted = 0
         for eid in dict.fromkeys(int(e) for e in expert_ids):
             key = (int(layer_idx), eid)
@@ -958,7 +1004,7 @@ class ExpertStreamer:
             with self._inflight_lock:
                 if key in self._inflight:
                     continue
-                fut = executor.submit(loader, int(layer_idx), eid)
+                fut = executor.submit(self.read_expert_raw, int(layer_idx), eid)
                 self._inflight[key] = fut
                 submitted += 1
         with self._stats_lock:
@@ -1013,12 +1059,18 @@ class ExpertStreamer:
             else:
                 missing.append(eid)
 
-        miss_futs: List[Tuple[int, Future[Any]]] = []
+        def _finalize_raw(eid_val: int, raw_exp: RawLoadedExpert) -> Any:
+            if raw:
+                return raw_exp
+            entry = self.index.get_expert(lidx, eid_val)
+            return _materialize_raw_expert_to_mlx(entry, raw_exp)
+
+        miss_futs: List[Tuple[int, Future[RawLoadedExpert]]] = []
         if missing:
             executor = self._executor
             if parallel_io and len(missing) > 1 and self.io_workers > 1 and executor is not None:
                 for eid in missing:
-                    miss_futs.append((eid, executor.submit(loader, lidx, eid)))
+                    miss_futs.append((eid, executor.submit(self.read_expert_raw, lidx, eid)))
             else:
                 for eid in missing:
                     exp = loader(lidx, eid)
@@ -1035,7 +1087,7 @@ class ExpertStreamer:
 
         for eid, fut in from_prefetch:
             already_done = fut.done()
-            exp = fut.result()
+            exp = _finalize_raw(eid, fut.result())
             prom_before = self.cache.promotions
             ev = self.cache.put((lidx, eid), exp)
             prom_delta = self.cache.promotions - prom_before
@@ -1052,7 +1104,7 @@ class ExpertStreamer:
             result[eid] = exp
 
         for eid, fut in miss_futs:
-            exp = fut.result()
+            exp = _finalize_raw(eid, fut.result())
             prom_before = self.cache.promotions
             ev = self.cache.put((lidx, eid), exp)
             prom_delta = self.cache.promotions - prom_before

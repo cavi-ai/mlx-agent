@@ -14,6 +14,7 @@ import time
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from mlx_agent.http_relay import BodyFramingError, read_bounded_body
 from mlx_agent.jit_serve import GatewayError, GatewayHandler, GatewayServer, MAX_BODY, model_aliases
 from mlx_agent.task_contracts import TaskError
 from mlx_agent.task_runtime import task_result
@@ -150,13 +151,12 @@ class TaskHandler(GatewayHandler):
     def do_POST(self):
         try:
             self._guard(control=self.path in ('/_mlx/unload', '/_mlx/policy', '/_mlx/cache'))
-            if self.headers.get('Transfer-Encoding'):
-                raise GatewayError(400, 'invalid_body', 'Use a bounded Content-Length request.')
             try:
-                length = int(self.headers.get('Content-Length', '0'))
-                if not 0 <= length <= 1024 * 1024:
-                    raise ValueError()
-                body = json.loads(self.rfile.read(length)) if length else {}
+                raw = read_bounded_body(self.headers, self.rfile, 1024 * 1024)
+            except BodyFramingError as error:
+                raise GatewayError(error.status, error.code, str(error)) from None
+            try:
+                body = json.loads(raw) if raw else {}
                 if not isinstance(body, dict):
                     raise ValueError()
             except (ValueError, UnicodeError):

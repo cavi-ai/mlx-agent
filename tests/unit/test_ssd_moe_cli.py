@@ -355,6 +355,66 @@ class TestServeInspectSsdMoeCliEndToEnd(unittest.TestCase):
             self.assertEqual(payload["usable_ram_gb"], 24.0)
             self.assertIn("index", payload)
             self.assertIn("plan", payload)
+            self.assertEqual(payload["expert_pool_gb"], payload["index"]["expert_pool_gb"])
+            self.assertEqual(payload["pinned_dense_gb"], payload["index"]["pinned_dense_gb"])
+            self.assertEqual(
+                payload["total_checkpoint_gb"], payload["index"]["total_checkpoint_gb"]
+            )
+
+    def test_cli_json_gb_fields_use_binary_gib_and_match_index(self) -> None:
+        synthetic = _make_sized_index(
+            pinned_dense_bytes=2 * BYTES_PER_GIB,
+            expert_pool_bytes=20 * BYTES_PER_GIB,
+        )
+        with mock.patch.object(
+            SafeTensorsExpertIndex, "from_directory", return_value=synthetic
+        ):
+            code, out, err = _run_cli([
+                "serve", "inspect-ssd-moe",
+                "--path", "/synthetic/moe-model",
+                "--ram-budget-gb", "18",
+                "--kv-reserve-gb", "4",
+                "--safety-headroom-gb", "2",
+                "--json",
+            ])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertEqual(payload["expert_pool_gb"], 20.0)
+        self.assertEqual(payload["pinned_dense_gb"], 2.0)
+        self.assertEqual(payload["total_checkpoint_gb"], 22.0)
+        self.assertEqual(payload["expert_pool_gb"], payload["index"]["expert_pool_gb"])
+        self.assertEqual(payload["expert_pool_gb"], payload["plan"]["expert_pool_gb"])
+        self.assertEqual(payload["pinned_dense_gb"], payload["index"]["pinned_dense_gb"])
+        self.assertEqual(payload["pinned_dense_gb"], payload["plan"]["pinned_dense_gb"])
+        self.assertEqual(
+            payload["total_checkpoint_gb"], payload["index"]["total_checkpoint_gb"]
+        )
+
+    def test_cli_missing_weight_projection_reports_index_error_not_key_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_safetensors(
+                os.path.join(tmpdir, "broken.safetensors"),
+                {
+                    "model.layers.0.mlp.switch_mlp.gate_proj.scales": (
+                        "BF16",
+                        (2, 2, 1),
+                        b"\x00" * 8,
+                    ),
+                },
+            )
+            code, out, err = _run_cli([
+                "serve", "inspect-ssd-moe",
+                "--path", tmpdir,
+                "--ram-budget-gb", "16",
+                "--json",
+            ])
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], "ssd_moe_index_error")
+        self.assertIn("Missing weight tensor", payload["error"]["message"])
 
     def test_cli_human_output_contains_required_summary_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

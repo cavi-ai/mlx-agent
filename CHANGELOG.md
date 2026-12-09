@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Cold-load admission settings `--weight-overhead`, `--runtime-allowance-gb`, `--admission-basis limit|estimate` and `--available-pages` in serve start, policy and profiles; defaults keep current admission.
 - Add a `source_separation` task that publishes a mix's stem or the rest as `output.wav`, and a `words` option on the `transcribe` task for word start and end times.
 - LTX video renders join their audio with ffmpeg's one-pass AAC coder inside a 60-second limit. ffmpeg's default AAC coder could search without end on a near-silent track and hold the render until the job timeout.
 

@@ -444,7 +444,9 @@ The gateway starts Splash's own Python launcher with a fresh worker key in
 `SPLASH_API_KEY` and its process ID in `SPLASH_APP_PID`, so Splash stops when
 the gateway exits. Requests reach Splash under its served name. Memory
 admission reserves `--splash-max-memory-gb` when it is set, otherwise the
-target and draft weights plus 10% and 1.5 GB.
+target and draft weight estimate described under cold-load admission. With
+`--admission-basis estimate`, a set limit stays Splash's memory limit and
+admission reserves the weight estimate, bounded by that limit.
 
 ## Load on request
 
@@ -675,7 +677,25 @@ reclamation. Omitting `--unload-under-pressure` in a policy replacement disables
 both the loaded-request guard and pressure unloading.
 
 Before a guarded cold load, fresh OS headroom must cover estimated local weight
-bytes × 1.10, a 1.5 GB runtime allowance, and the requested reserve in decimal GB.
+bytes × (1 + weight overhead), a runtime allowance, and the requested reserve in
+decimal GB. These are policy settings, accepted by `serve start`, `serve policy`
+and `serve profile save`; omitted settings use the defaults below, and a policy
+replacement that omits one returns it to its default.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--weight-overhead` | `0.10` | Fraction (0–1) added to weight bytes |
+| `--runtime-allowance-gb` | `1.5`; Strata `5` | Runtime workspace (0–1024 GB) |
+| `--admission-basis` | `limit` | With a runtime memory limit such as `--splash-max-memory-gb`: `limit` reserves the limit; `estimate` reserves the weight estimate, bounded by the limit |
+| `--available-pages` | `free,inactive` | macOS `vm_stat` page classes counted as available, from `free`, `inactive` and `speculative`; Linux uses `MemAvailable` |
+
+```bash
+python3 scripts/mlx-agent serve policy --port 8080 --expected-pid <gateway-pid> --idle-timeout 0 --unload-under-pressure --min-headroom-gb 16 --admission-basis estimate --json
+```
+
+With `--admission-basis estimate`, growth above the estimate is bounded by the
+runtime's own memory limit and protected after loading by
+`--unload-under-pressure`.
 
 Add `--context-tokens N` (1024–1048576, with `--min-headroom-gb`) to also cover
 the KV cache for N tokens: 2 × layers × KV heads × head dimension × 2 bytes per

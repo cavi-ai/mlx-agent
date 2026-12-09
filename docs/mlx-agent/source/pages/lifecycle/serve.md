@@ -414,6 +414,10 @@ default:
 | `--splash-max-cache-disk-gb` | 0–4096 decimal GB | SSD prompt cache quota; `0` turns the cache off. |
 | `--splash-project-cache` | lowercase project name | Names the persistent SSD cache for a keyed project endpoint. |
 | `--splash-max-cache-disk-writes-gb` | positive decimal GB | Limits daily writes to a named project cache. |
+| `--splash-expert-memory-gb` | positive decimal GB (≤4096) or `off` | Fixed RAM store for routed MoE experts streamed from SSD (Splash 1.7.6+); `off` loads all experts into RAM. |
+| `--splash-ple-memory-gb` | positive decimal GB (≤4096) or `off` | RAM row cache for PLE n-gram tables streamed from SSD (Splash 1.7.6+); `off` loads the whole table into RAM. |
+| `--splash-sparse-kv-memory-gb` | positive decimal GB (≤4096) | RAM cache for SSD-backed block-sparse KV blocks (Splash 1.7.6+). |
+| `--splash-weights` | `original`, `auto` | Weight loading format (Splash 1.7.6+): `original` keeps stored precision; `auto` loads BF16/F16 projections, experts, and output head as Q8_0. |
 | `--splash-chat-template` | file | A local Jinja chat template used in place of the model's own. |
 
 A named project cache requires JIT, an API key file or digest, and explicit positive disk and write caps. Use a dedicated keyed endpoint for the project and give its key only to profiles joining that project. Persisted cache state can include conversation data. Start the endpoint from a receipts location whose directory path is protected against changes by other users. On macOS, the cache path must also be free of ACL entries that grant access. Splash's native defaults apply to options left unset.

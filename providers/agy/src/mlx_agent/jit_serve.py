@@ -30,7 +30,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mlx_agent import chat_completions, responses_api
-from mlx_agent.http_relay import ClientDisconnected, RelayLimits, Reply, client_closed
+from mlx_agent.http_relay import BodyFramingError, ClientDisconnected, RelayLimits, Reply, client_closed, read_bounded_body
 from mlx_agent.messages_api import (MessagesRequestError, StreamTranslator, WorkerResponseError, error_body,
                                     from_chat_response, to_chat_request)
 from mlx_agent.transactions import _atomic_in_directory
@@ -1262,22 +1262,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
         reply_failed = False
         try:
             self._guard(control=self.path in ("/_mlx/unload", "/_mlx/policy", "/_mlx/cache", "/_mlx/idle-stop"))
-            if self.headers.get("Transfer-Encoding"):
-                raise GatewayError(400, "invalid_body", "Use a bounded Content-Length request.")
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                raise GatewayError(400, "invalid_body", "Invalid Content-Length.")
             limit = MAX_BODY
             if self.server.config.get("private_worker"):
                 from mlx_agent.private_serve import MAX_BODY as PRIVATE_MAX_BODY
                 limit = PRIVATE_MAX_BODY
-            if not 0 <= length <= limit:
-                raise GatewayError(413, "body_too_large", "Request exceeds {} bytes.".format(limit))
             try:
-                body = json.loads(self.rfile.read(length)) if length else {}
+                raw = read_bounded_body(self.headers, self.rfile, limit)
+            except BodyFramingError as error:
+                raise GatewayError(error.status, error.code, str(error)) from None
+            try:
+                body = json.loads(raw) if raw else {}
             except (ValueError, UnicodeError):
-                raise GatewayError(400, "invalid_body", "Expected a JSON object.")
+                raise GatewayError(400, "invalid_body", "Expected a JSON object.") from None
             if not isinstance(body, dict):
                 raise GatewayError(400, "invalid_body", "Expected a JSON object.")
             if self._dispatch_control(body):

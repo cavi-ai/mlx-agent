@@ -605,12 +605,13 @@ def _target_locks(targets, create_parents=False, lock_root=None, blocking=False)
                 _parent, directory_fd = _walk_directory(lock_root, create=True)
             lock_fd = None
             try:
-                lock_fd = os.open(
-                    ".mlx-agent-wire-{0}.lock".format(digest),
-                    os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=directory_fd,
-                )
+                lock_name = ".mlx-agent-wire-{0}.lock".format(digest)
+                lock_flags = os.O_RDWR | os.O_NOFOLLOW
+                try:
+                    lock_fd = os.open(lock_name, lock_flags | os.O_CREAT, 0o600, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    # macOS can report ENOENT when a peer wins the openat(O_CREAT) race.
+                    lock_fd = os.open(lock_name, lock_flags, dir_fd=directory_fd)
                 if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
                     raise ValueError("target transaction lock is not a regular file")
                 os.fsync(directory_fd)

@@ -33,6 +33,23 @@ class Contribution:
         return True
 
 
+class _PrecomputedWeightKind(str):
+    """Plan memory-basis kind backed by precomputed basis.weights."""
+
+    def __eq__(self, other):
+        if super().__eq__(other):
+            return True
+        # memory_policy.reservation reads basis.weights when basis.kind == "splash"
+        # and ignores the cap override when basis.cap_gb is None.
+        return other == "splash"
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return super().__hash__()
+
+
 class MemoryBasis:
     """Sizes on a reviewed plan that reservation consumes without naming a runtime's fields."""
 
@@ -66,6 +83,16 @@ def memory_basis(plan):
             estimate_bytes=plan.get("strata_memory_estimate_bytes"),
             growth_bytes=plan.get("strata_memory_growth_bytes"),
         )
+    ssd_moe = plan.get("ssd_moe_profile")
+    if isinstance(ssd_moe, dict):
+        estimated = ssd_moe.get("estimated_resident_bytes")
+        if type(estimated) is int and estimated > 0:
+            return MemoryBasis(
+                _PrecomputedWeightKind("ssd_moe"),
+                weights=estimated,
+                allocation_bytes=estimated,
+                estimate_bytes=estimated,
+            )
     return MemoryBasis("local")
 
 
@@ -102,7 +129,7 @@ def worker_config(plan, *, control_token, state_path, log_path=None, config_path
             if key in plan:
                 config[key] = plan[key]
     for key in (
-        "jit", "prefill_kernel", "decode_profile", "vision_profile", "shared_prefix_cache",
+        "jit", "prefill_kernel", "decode_profile", "vision_profile", "ssd_moe_profile", "shared_prefix_cache",
         "splash_model_dir", "splash_model_fingerprint", "splash_draft_model", "splash_draft_fingerprint",
         "splash_launcher", "splash_runtime_fingerprint", "splash_project_cache_dir",
         "strata_memory_estimate_bytes", "strata_memory_growth_bytes",
@@ -143,6 +170,8 @@ def receipt_fields(plan):
         fields["decode_profile"] = plan["decode_profile"]
     if "vision_profile" in plan:
         fields["vision_profile"] = plan["vision_profile"]
+    if "ssd_moe_profile" in plan:
+        fields["ssd_moe_profile"] = plan["ssd_moe_profile"]
     if "strata_decoding" in plan:
         fields["strata_decoding"] = plan["strata_decoding"]
     if "strata_memory_allocation" in plan:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -38,6 +39,7 @@ from .wiring import require_secret_free_config, validate_health_endpoint
 SERVE_RECEIPT_SCHEMA_VERSION = "1.0"
 SERVE_RECEIPT_KIND = "serve"
 MAX_TOKENS_MIN, MAX_TOKENS_MAX, MAX_TOKENS_DEFAULT = 256, 65536, 8192
+SSD_MOE_EXPERT_MEMORY_GB_MIN, SSD_MOE_EXPERT_MEMORY_GB_MAX = 0.1, 4096.0
 PORT_MIN, PORT_MAX = 1, 65535
 READINESS_DEADLINE_DEFAULT = 60.0
 STOP_DEADLINE_SECONDS = 10.0
@@ -210,7 +212,7 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                m5_prefill=False, prompt_lookup=False, vision_cache=False, api_key_file=None, api_key_sha256=None,
                system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
                splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
-               splash_tuning=None, splash_chat_template=None):
+               splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None):
     """Render the start plan and local file identities without side effects."""
     splash_tuning = {key: value for key, value in (splash_tuning or {}).items() if value is not None}
     if runtime != "splash" and (splash_draft_model is not None or splash_max_memory_gb is not None
@@ -220,6 +222,35 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
     if thinking == "off" and "splash_reasoning_effort" in splash_tuning:
         raise ServeError("invalid_arguments", "Splash refuses a reasoning effort together with --thinking off.",
                          "Use --splash-reasoning-effort none instead of --thinking off.")
+    if ssd_moe_expert_memory_gb is not None:
+        if (isinstance(ssd_moe_expert_memory_gb, bool)
+                or not isinstance(ssd_moe_expert_memory_gb, (int, float))
+                or not math.isfinite(ssd_moe_expert_memory_gb)
+                or not SSD_MOE_EXPERT_MEMORY_GB_MIN <= float(ssd_moe_expert_memory_gb) <= SSD_MOE_EXPERT_MEMORY_GB_MAX):
+            raise ServeError(
+                "invalid_arguments",
+                "SSD-MoE expert memory budget must be a finite number between 0.1 and 4096 GB.",
+                "Pass --ssd-moe-expert-memory-gb between 0.1 and 4096.",
+            )
+        if runtime != "mlx_lm":
+            raise ServeError(
+                "invalid_arguments",
+                "SSD-MoE expert tiering requires the MLX-LM runtime.",
+                "Use --runtime mlx_lm (or auto for an MLX-LM model), or omit --ssd-moe-expert-memory-gb.",
+            )
+        if type(jit) is not bool or not jit:
+            raise ServeError(
+                "jit_required",
+                "SSD-MoE expert tiering requires a JIT endpoint.",
+                "Pass --jit with --ssd-moe-expert-memory-gb.",
+            )
+        if (adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup
+                or vision_cache or shared_prefix_cache_mib is not None):
+            raise ServeError(
+                "invalid_arguments",
+                "SSD-MoE expert tiering cannot be combined with adapters, training receipts, M5 prefill, prompt lookup, vision cache, or shared prefix cache.",
+                "Remove conflicting runtime options or omit --ssd-moe-expert-memory-gb.",
+            )
     if shared_prefix_cache_mib is not None:
         if (type(shared_prefix_cache_mib) is not int or not 16 <= shared_prefix_cache_mib <= 2048
                 or runtime != "mlx_lm" or not jit or api_key_file is None or m5_prefill or prompt_lookup
@@ -481,6 +512,80 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
             raise ServeError("model_not_local", "JIT requires existing local model files.",
                              "Select an existing local model directory; serving never downloads weights.")
         local = local.resolve()
+        if ssd_moe_expert_memory_gb is not None:
+            from .ssd_moe_index import (
+                BYTES_PER_GIB,
+                SafeTensorsExpertIndex,
+                SsdMoeIndexError,
+                plan_ssd_moe_budget,
+            )
+            from .ssd_moe_runtime import can_wrap_runtime, identity
+
+            allow_hf_cache_symlinks = bool(has_repo)
+            try:
+                index = SafeTensorsExpertIndex.from_directory(
+                    str(local),
+                    allow_symlinks=False,
+                    allow_hf_cache_symlinks=allow_hf_cache_symlinks,
+                )
+            except SsdMoeIndexError as error:
+                raise ServeError(
+                    "ssd_moe_index_error",
+                    str(error),
+                    "Point --path or --repo at a valid local SafeTensors MoE checkpoint.",
+                ) from error
+
+            if index.layout == "none" or index.expert_pool_bytes <= 0 or index.total_expert_slots <= 0:
+                raise ServeError(
+                    "ssd_moe_not_moe",
+                    "The selected checkpoint contains no routed MoE expert tensors.",
+                    "Omit --ssd-moe-expert-memory-gb for dense checkpoints, or select a MoE checkpoint.",
+                )
+
+            expert_memory_gb = float(ssd_moe_expert_memory_gb)
+            expert_memory_bytes = int(round(expert_memory_gb * BYTES_PER_GIB))
+            tier_plan = plan_ssd_moe_budget(
+                index,
+                usable_ram_bytes=index.pinned_dense_bytes + expert_memory_bytes,
+                kv_reserve_bytes=0,
+                safety_headroom_bytes=0,
+            )
+            if tier_plan.tier == "insufficient_ram":
+                raise ServeError(
+                    "insufficient_ram",
+                    tier_plan.reason,
+                    "Increase --ssd-moe-expert-memory-gb so at least one active set of routed experts fits in RAM.",
+                    data={"tier_plan": tier_plan.to_dict()},
+                )
+
+            profile = dict(identity())
+            profile.update(
+                adapter_enabled=bool(can_wrap_runtime(values["executable"])),
+                runtime_executable=values["executable"],
+                expert_memory_gb=expert_memory_gb,
+                expert_memory_bytes=expert_memory_bytes,
+                pinned_dense_bytes=index.pinned_dense_bytes,
+                expert_pool_bytes=index.expert_pool_bytes,
+                estimated_resident_bytes=index.pinned_dense_bytes + expert_memory_bytes,
+                coverage_ratio=round(tier_plan.coverage_ratio, 6),
+                tier=tier_plan.tier,
+                layout=index.layout,
+                num_layers=index.num_layers,
+                num_experts=index.num_experts_per_layer,
+                allow_hf_cache_symlinks=allow_hf_cache_symlinks,
+            )
+            plan["ssd_moe_profile"] = profile
+            if profile["adapter_enabled"]:
+                argv = (
+                    [
+                        sys.executable,
+                        str(Path(__file__).with_name("ssd_moe_runtime.py").resolve()),
+                        "--expected-ssd-moe-fingerprint", profile["fingerprint"],
+                        "--ssd-moe-expert-memory-bytes", str(profile["expert_memory_bytes"]),
+                    ]
+                    + (["--ssd-moe-allow-hf-cache-symlinks"] if allow_hf_cache_symlinks else [])
+                    + argv[1:]
+                )
         worker = list(argv)
         if contribution is None or not contribution.retarget_worker(worker):
             worker[worker.index("--model") + 1] = str(local)
@@ -628,6 +733,25 @@ def _default_path_present(path):
     return Path(path).is_dir()
 
 
+def _recheck_ssd_moe_identity(plan):
+    if "ssd_moe_profile" not in plan:
+        return
+    from .ssd_moe_runtime import can_wrap_runtime, identity
+
+    configured = plan["ssd_moe_profile"]
+    current = identity()
+    if (configured.get("fingerprint") != current.get("fingerprint")
+            or configured.get("name") != current.get("name")
+            or configured.get("versions") != current.get("versions")
+            or configured.get("sources") != current.get("sources")
+            or (configured.get("adapter_enabled") and not can_wrap_runtime(configured.get("runtime_executable")))):
+        raise ServeError(
+            "ssd_moe_profile_changed",
+            "SSD-MoE runtime source or dependencies changed.",
+            "Review a fresh serving preview.",
+        )
+
+
 def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
                 which=None, model_present=None, path_present=None, port_free=None,
                 wired_claims=None, spawn=None, readiness=None,
@@ -657,6 +781,7 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
             "Re-run serve start without --confirm and review the fresh plan.",
         )
     recheck_bound_identity(plan)
+    _recheck_ssd_moe_identity(plan)
 
     from .model_serving import acquire, resolve_model, ModelServingError
     try:
@@ -775,6 +900,7 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
             )
         try:
             recheck_bound_identity(plan)
+            _recheck_ssd_moe_identity(plan)
         except ServeError:
             _terminate_pid(pid)
             raise
@@ -928,6 +1054,8 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
             entries[-1]["decode_profile"] = receipt["decode_profile"]
         if "vision_profile" in receipt:
             entries[-1]["vision_profile"] = receipt["vision_profile"]
+        if "ssd_moe_profile" in receipt:
+            entries[-1]["ssd_moe_profile"] = receipt["ssd_moe_profile"]
         if "protection" in receipt:
             entries[-1]["protection"] = receipt["protection"]
         if receipt["runtime"] == "splash" and not receipt.get("jit") and entries[-1]["argv_match"]:

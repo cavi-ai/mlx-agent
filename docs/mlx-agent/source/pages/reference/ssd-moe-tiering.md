@@ -95,4 +95,37 @@ python3 scripts/mlx-agent serve inspect-ssd-moe --path /path/to/hf/snapshot --al
 - Exit code `2`: returned on command-line syntax errors, such as an omitted
   `--path`. The parser prints usage to standard error.
 
-See [Command line](./cli.md) and [Runtimes](./runtimes.md) for related serving commands.
+## Serving with SSD expert tiering
+
+To launch a supervised MLX-LM JIT endpoint with SSD-backed routed expert
+streaming, pass `--ssd-moe-expert-memory-gb` (finite float in `0.1`–`4096` GB)
+during both preview and confirmation:
+
+```bash
+python3 scripts/mlx-agent serve start --path /path/to/model --runtime mlx_lm --jit --ssd-moe-expert-memory-gb 12 --json
+python3 scripts/mlx-agent serve start --path /path/to/model --runtime mlx_lm --jit --ssd-moe-expert-memory-gb 12 --confirm --preview-hash <hash> --json
+```
+
+### Validation and memory reservation
+
+- **Runtime and mode**: requires `--runtime mlx_lm` (or `auto` resolving to
+  `mlx_lm`) and `--jit`. Refuses conflicting flags (`--adapter-path`,
+  `--training-receipt`, `--m5-prefill`, `--prompt-lookup`, `--vision-cache`,
+  `--shared-prefix-cache-mib`).
+- **Fail-closed checkpoint checks**: rejects dense checkpoints without routed
+  expert tensors (`ssd_moe_not_moe`), budgets classified as `insufficient_ram`,
+  and symlinked shards under `--path`. Cached `--repo` launches allow confined
+  Hugging Face Hub sibling `blobs/` symlinks and pass
+  `--ssd-moe-allow-hf-cache-symlinks` to the worker wrapper.
+- **Tiered residency sizing**: the plan records `ssd_moe_profile` with
+  `estimated_resident_bytes = pinned_dense_bytes + expert_memory_bytes`.
+  `serving_plan`, `memory_policy`, and `residency` size cold-load reservations
+  from `estimated_resident_bytes` plus KV/runtime headroom instead of the full
+  on-disk checkpoint size.
+- **Plan and receipt binding**: `ssd_moe_profile` (including the source
+  fingerprint, tier, layout, layer/expert counts, and `adapter_enabled`) is
+  bound into the preview hash, worker configuration, serve receipt, and status
+  output. Omitting `--ssd-moe-expert-memory-gb` omits `ssd_moe_profile` and
+  leaves existing preview hashes unchanged.
+
+See [Serve](../lifecycle/serve.md), [Command line](./cli.md), and [Runtimes](./runtimes.md) for related serving commands.

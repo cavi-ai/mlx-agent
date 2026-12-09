@@ -12,7 +12,7 @@ import threading
 import time
 
 from .jit_serve import GatewayError, GatewayHandler, MAX_BODY, MAX_REQUESTS, public_model_name
-from .http_relay import ClientDisconnected, RelayLimits, Reply
+from .http_relay import BodyFramingError, ClientDisconnected, RelayLimits, Reply, read_bounded_body
 
 CHAT_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses")
 EMBEDDINGS_PATH = "/v1/embeddings"
@@ -137,23 +137,23 @@ class FrontDoorHandler(GatewayHandler):
                 self._error(error)
 
     def do_POST(self):
+        if self.path.startswith("/v1/messages?"):
+            self.path = "/v1/messages"
         try:
             self._guard()
             if self.path not in CHAT_PATHS and self.path not in TASK_PATHS:
                 raise GatewayError(404, "not_found", "Unknown inference endpoint.")
-            if self.headers.get("Transfer-Encoding"):
-                raise GatewayError(400, "invalid_body", "Use a bounded Content-Length request.")
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                raise GatewayError(400, "invalid_body", "Invalid Content-Length.") from None
-            if not 0 <= length <= MAX_BODY:
-                raise GatewayError(413, "body_too_large", "Request exceeds {} bytes.".format(MAX_BODY))
-            payload = self.rfile.read(length)
+                payload = read_bounded_body(self.headers, self.rfile, MAX_BODY)
+            except BodyFramingError as error:
+                raise GatewayError(error.status, error.code, str(error)) from None
             try:
-                model = json.loads(payload).get("model")
-            except (ValueError, UnicodeError, AttributeError):
+                parsed = json.loads(payload)
+            except (ValueError, UnicodeError):
                 raise GatewayError(400, "invalid_body", "Expected a JSON object.") from None
+            if not isinstance(parsed, dict):
+                raise GatewayError(400, "invalid_body", "Expected a JSON object.")
+            model = parsed.get("model")
             self._forward(model, payload)
         except GatewayError as error:
             if not self._client_gone():

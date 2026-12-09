@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mlx_agent.task_contracts import TaskError
-from mlx_agent.task_store import TaskStore
+from mlx_agent.task_store import TaskStore, ensure_private
 from tests.task_fixtures import identity_evidence
 
 
@@ -225,3 +225,54 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(self.store.list(), [])
         artifact_root = self.root / "artifacts"
         self.assertFalse(artifact_root.exists() and list(artifact_root.iterdir()))
+
+    def test_empty_stage_inputs_enforces_private_staging_directory(self):
+        request = {"kind": "video_generation", "parameters": {}}
+        real_mkdir = Path.mkdir
+
+        def world_readable_staging_mkdir(path, *args, **kwargs):
+            real_mkdir(path, *args, **kwargs)
+            if path.name.startswith(".staging-"):
+                os.chmod(path, 0o755)
+
+        with patch.object(Path, "mkdir", autospec=True, side_effect=world_readable_staging_mkdir):
+            with self.assertRaises(TaskError) as caught:
+                self.store.stage_inputs(request)
+        self.assertEqual(caught.exception.code, "unsafe_task_storage")
+
+        checked = []
+
+        def record_ensure_private(path, directory=True):
+            checked.append((path, directory))
+            return ensure_private(path, directory=directory)
+
+        with patch("mlx_agent.task_store.ensure_private", side_effect=record_ensure_private):
+            staged = self.store.stage_inputs(request)
+        staging_dir = Path(staged["staging_directory"])
+        self.assertIn((staging_dir, True), checked)
+        self.assertEqual(staged["references"], {})
+        self.assertEqual(staged["paths"], {})
+        self.assertEqual(staging_dir.stat().st_mode & 0o777, 0o700)
+        self.store.discard_staged_input(staged)
+        self.assertFalse(staging_dir.exists())
+
+    def test_empty_stage_inputs_cleans_up_staging_directory_on_fsync_failure(self):
+        request = {"kind": "video_generation", "parameters": {}}
+        for error in (OSError("fsync failed"), KeyboardInterrupt("cancelled")):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(self.store, "fsync_directory", side_effect=error):
+                    with self.assertRaises(type(error)):
+                        self.store.stage_inputs(request)
+                artifact_root = self.root / "artifacts"
+                self.assertEqual(list(artifact_root.iterdir()), [])
+
+    def test_nonempty_stage_inputs_discards_each_staged_directory_once_on_fsync_failure(self):
+        source = self.root.parent / "frame.png"
+        source.write_bytes(b"png bytes")
+        request = {"kind": "video_generation", "parameters": {"image": str(source)}}
+        with patch.object(self.store, "fsync_directory", side_effect=[None, OSError("fsync failed")]),                 patch.object(self.store, "discard_staged_input", wraps=self.store.discard_staged_input) as discard:
+            with self.assertRaises(OSError):
+                self.store.stage_inputs(request)
+        self.assertEqual(discard.call_count, 1)
+        artifact_root = self.root / "artifacts"
+        self.assertEqual(list(artifact_root.iterdir()), [])

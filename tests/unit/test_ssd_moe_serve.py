@@ -17,9 +17,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from mlx_agent import residency as residency_module, serving_plan as serving_plan_module
 from mlx_agent.cli import build_parser, main as cli_main
+from mlx_agent.identity_pass import recheck_bound_identity
+from mlx_agent.jit_serve import GatewayError, ModelWorker
 from mlx_agent.memory_policy import reservation, validate as validate_memory_policy
-from mlx_agent.residency import MemoryRegistry, planned_resident_bytes
+from mlx_agent.residency import MemoryRegistry
 from mlx_agent.serve import ServeError, load_recipes, plan_start, start_serve, status_serve
 from mlx_agent.serving_plan import memory_basis, receipt_fields, worker_config
 from mlx_agent.ssd_moe_index import BYTES_PER_GIB, SafeTensorsExpertIndex, SsdMoeTierPlan
@@ -510,12 +513,16 @@ class SsdMoeServingPlanAndResidencyTests(unittest.TestCase):
         plan = self._tiered_plan("/models/big-moe", pinned=pinned, expert_mem=expert_mem, pool=pool)
 
         basis = memory_basis(plan)
-        self.assertEqual(str(basis.kind), "ssd_moe")
+        self.assertIs(type(basis.kind), str)
         self.assertEqual(basis.kind, "ssd_moe")
+        self.assertNotEqual(basis.kind, "splash")
         self.assertEqual(basis.weights, pinned + expert_mem)
         self.assertEqual(basis.allocation_bytes, pinned + expert_mem)
         self.assertEqual(basis.estimate_bytes, pinned + expert_mem)
         self.assertIsNone(basis.cap_gb)
+        self.assertFalse(hasattr(serving_plan_module, "_PrecomputedWeightKind"))
+        self.assertFalse(hasattr(residency_module, "planned_resident_bytes"))
+        self.assertFalse(hasattr(MemoryRegistry, "reserve_plan"))
 
         config = worker_config(plan, control_token="tok", state_path="/state")
         self.assertEqual(config["ssd_moe_profile"], plan["ssd_moe_profile"])
@@ -540,32 +547,109 @@ class SsdMoeServingPlanAndResidencyTests(unittest.TestCase):
         self.assertEqual(outcome["size"], expected_size)
         self.assertLess(outcome["size"], pinned + pool)
 
-    def test_residency_reserve_plan_admits_over_ram_moe_using_tiered_size(self):
+    def test_memory_basis_and_reservation_fall_back_to_local_when_adapter_disabled(self):
+        pinned = 4 * BYTES_PER_GIB
+        expert_mem = 12 * BYTES_PER_GIB
+        pool = 200 * BYTES_PER_GIB
+        disk_bytes = pinned + pool
+
+        for disabled_value in (False, None, 1, "true"):
+            with self.subTest(adapter_enabled=disabled_value):
+                plan = self._tiered_plan("/models/big-moe", pinned=pinned, expert_mem=expert_mem, pool=pool)
+                if disabled_value is None:
+                    plan["ssd_moe_profile"].pop("adapter_enabled", None)
+                else:
+                    plan["ssd_moe_profile"]["adapter_enabled"] = disabled_value
+                basis = memory_basis(plan)
+                self.assertEqual(basis.kind, "local")
+                self.assertIsNone(basis.weights)
+
+                config = worker_config(plan, control_token="tok", state_path="/state")
+                with patch("mlx_agent.memory_policy._weight_bytes", return_value=disk_bytes):
+                    outcome = reservation(validate_memory_policy(None), config)
+                self.assertIsNotNone(outcome)
+                expected_local_size = math.ceil(disk_bytes * 1.10 + 1_500_000_000)
+                self.assertEqual(outcome["size"], expected_local_size)
+                self.assertGreater(outcome["size"], disk_bytes)
+
+    def test_residency_reserve_admits_over_ram_moe_using_memory_policy_reservation(self):
         pinned = 4 * BYTES_PER_GIB
         expert_mem = 12 * BYTES_PER_GIB
         pool = 200 * BYTES_PER_GIB
         plan = self._tiered_plan("/models/big-moe", pinned=pinned, expert_mem=expert_mem, pool=pool)
-        self.assertEqual(planned_resident_bytes(plan, fallback_bytes=pinned + pool), pinned + expert_mem)
+        config = worker_config(plan, control_token="tok", state_path="/state")
+
+        with patch("mlx_agent.memory_policy._weight_bytes", return_value=pinned + pool):
+            outcome = reservation(validate_memory_policy(None), config)
+        self.assertIsNotNone(outcome)
 
         with TemporaryDirectory() as folder:
             registry = MemoryRegistry(Path(folder) / "memory")
             # Host has 24 GiB available: far below 204 GiB on-disk checkpoint,
-            # but enough for 16 GiB tiered resident + 1.5 GiB workspace + 2 GiB headroom.
+            # but enough for 16 GiB tiered resident (+ 10% overhead + 1.5 GiB workspace) + 2 GiB headroom.
             available = 24 * BYTES_PER_GIB
-            result = registry.reserve_plan(
+            result = registry.reserve(
                 "moe-route",
                 "d" * 64,
-                plan,
-                workspace_bytes=1_500_000_000,
+                outcome["reserve_bytes"],
+                outcome["workspace_bytes"],
                 headroom_bytes=2 * BYTES_PER_GIB,
                 probe=lambda: available,
-                fallback_resident_bytes=pinned + pool,
+                growth_bytes=outcome["growth_bytes"],
             )
-            self.assertEqual(result["allocation"]["resident_bytes"], pinned + expert_mem)
-            self.assertEqual(
-                result["allocation"]["reserved_bytes"],
-                pinned + expert_mem + 1_500_000_000,
+            self.assertEqual(result["allocation"]["resident_bytes"], outcome["reserve_bytes"])
+            self.assertEqual(result["allocation"]["reserved_bytes"], outcome["size"])
+            self.assertLess(result["allocation"]["reserved_bytes"], pinned + pool)
+
+    def test_recheck_bound_identity_and_jit_worker_fail_closed_on_tampered_ssd_moe(self):
+        with TemporaryDirectory() as folder, _runtime_contract(can_wrap=True):
+            model = _make_moe_checkpoint(Path(folder) / "model")
+            plan = plan_start(
+                None,
+                "mlx_lm",
+                RECIPES,
+                path=str(model),
+                jit=True,
+                receipts_dir=folder,
+                ssd_moe_expert_memory_gb=1.0,
             )
+            config = worker_config(
+                plan,
+                control_token="tok",
+                state_path=str(Path(folder) / "state.json"),
+            )
+            # Valid plan and JIT worker config pass identity recheck.
+            recheck_bound_identity(plan)
+            recheck_bound_identity(config)
+
+            worker = ModelWorker(config)
+            try:
+                worker._match_serving_plan()
+
+                # Tampered fingerprint fails closed in both recheck_bound_identity and JIT cold-load/reload.
+                with _runtime_contract(can_wrap=True, fingerprint="e" * 64):
+                    with self.assertRaises(ServeError) as direct_err:
+                        recheck_bound_identity(config)
+                    self.assertEqual(direct_err.exception.code, "ssd_moe_profile_changed")
+
+                    with self.assertRaises(GatewayError) as jit_err:
+                        worker._match_serving_plan()
+                    self.assertEqual(jit_err.exception.status, 503)
+                    self.assertEqual(jit_err.exception.code, "ssd_moe_profile_changed")
+            finally:
+                worker.close()
+
+            # Wrapper executable becoming unwrappable also fails closed.
+            with _runtime_contract(can_wrap=False):
+                with self.assertRaises(ServeError) as wrap_err:
+                    recheck_bound_identity(config)
+                self.assertEqual(wrap_err.exception.code, "ssd_moe_profile_changed")
+
+            # Malformed ssd_moe_profile fails closed instead of raising AttributeError.
+            malformed = dict(config, ssd_moe_profile="corrupted")
+            with self.assertRaises(ServeError) as malformed_err:
+                recheck_bound_identity(malformed)
+            self.assertEqual(malformed_err.exception.code, "ssd_moe_profile_changed")
 
 
 class SsdMoeCliWiringTests(unittest.TestCase):

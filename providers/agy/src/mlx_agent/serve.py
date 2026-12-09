@@ -733,25 +733,6 @@ def _default_path_present(path):
     return Path(path).is_dir()
 
 
-def _recheck_ssd_moe_identity(plan):
-    if "ssd_moe_profile" not in plan:
-        return
-    from .ssd_moe_runtime import can_wrap_runtime, identity
-
-    configured = plan["ssd_moe_profile"]
-    current = identity()
-    if (configured.get("fingerprint") != current.get("fingerprint")
-            or configured.get("name") != current.get("name")
-            or configured.get("versions") != current.get("versions")
-            or configured.get("sources") != current.get("sources")
-            or (configured.get("adapter_enabled") and not can_wrap_runtime(configured.get("runtime_executable")))):
-        raise ServeError(
-            "ssd_moe_profile_changed",
-            "SSD-MoE runtime source or dependencies changed.",
-            "Review a fresh serving preview.",
-        )
-
-
 def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
                 which=None, model_present=None, path_present=None, port_free=None,
                 wired_claims=None, spawn=None, readiness=None,
@@ -781,7 +762,6 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
             "Re-run serve start without --confirm and review the fresh plan.",
         )
     recheck_bound_identity(plan)
-    _recheck_ssd_moe_identity(plan)
 
     from .model_serving import acquire, resolve_model, ModelServingError
     try:
@@ -900,7 +880,6 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
             )
         try:
             recheck_bound_identity(plan)
-            _recheck_ssd_moe_identity(plan)
         except ServeError:
             _terminate_pid(pid)
             raise

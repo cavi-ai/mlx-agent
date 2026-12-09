@@ -25,17 +25,6 @@ def _bytes(value):
     return type(value) is int and 0 <= value <= 2**60
 
 
-def planned_resident_bytes(plan, *, fallback_bytes=None):
-    """Return planned resident weight bytes, honoring tiered SSD-MoE profiles."""
-    if isinstance(plan, dict):
-        from .serving_plan import memory_basis
-        basis = memory_basis(plan)
-        for candidate in (basis.weights, basis.allocation_bytes, basis.estimate_bytes):
-            if _bytes(candidate) and candidate > 0:
-                return candidate
-    return fallback_bytes
-
-
 class MemoryRegistry:
     """Reserve future allocations; OS headroom already includes resident arrays."""
     def __init__(self, root=None, owner=None, inspector=process_identity,
@@ -219,15 +208,6 @@ class MemoryRegistry:
                 'reserved_bytes':resident_bytes+workspace_bytes+growth_bytes,'headroom_bytes':details['requested_headroom_bytes'],'telemetry':None}
             self._validate({'schema':SCHEMA,'entries':rows})
             return dict(details,registry=self._summary(rows),allocation=dict(rows[key]))
-
-    def reserve_plan(self, key, model_key, plan, workspace_bytes, headroom_bytes, probe,
-                     growth_bytes=0, *, fallback_resident_bytes=None):
-        """Reserve a cold load sized from a reviewed serving plan's memory basis."""
-        resident_bytes = planned_resident_bytes(plan, fallback_bytes=fallback_resident_bytes)
-        return self.reserve(
-            key, model_key, resident_bytes, workspace_bytes, headroom_bytes, probe,
-            growth_bytes=growth_bytes,
-        )
 
     def launching(self,key):
         with self._locked() as rows:

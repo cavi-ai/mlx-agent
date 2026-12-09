@@ -14,34 +14,56 @@ import json
 import logging
 import os
 import re
+import stat
+import struct
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 if __package__:
     from .prefill_runtime import can_wrap_runtime
-    from .ssd_moe_index import SafeTensorsExpertIndex, TensorSlice, read_safetensors_header
+    from .ssd_moe_index import (
+        MAX_HEADER_BYTES,
+        SafeTensorsExpertIndex,
+        SsdMoeIndexError,
+        TensorSlice,
+        _parse_tensor_entry,
+        _reject_json_constant,
+    )
     from .ssd_moe_streamer import (
         DEFAULT_IO_WORKERS,
         DEFAULT_PROBATION_RATIO,
         ExpertStreamer,
         StreamedSwitchGLU,
-        read_tensor_slice_to_mlx,
+        _bytes_to_mlx_tensor,
+        pread_exact,
     )
 else:
-    from prefill_runtime import can_wrap_runtime
-    from ssd_moe_index import SafeTensorsExpertIndex, TensorSlice, read_safetensors_header
-    from ssd_moe_streamer import (
+    _src_root = str(Path(__file__).resolve().parent.parent)
+    if _src_root not in sys.path:
+        sys.path.insert(0, _src_root)
+    from mlx_agent.prefill_runtime import can_wrap_runtime
+    from mlx_agent.ssd_moe_index import (
+        MAX_HEADER_BYTES,
+        SafeTensorsExpertIndex,
+        SsdMoeIndexError,
+        TensorSlice,
+        _parse_tensor_entry,
+        _reject_json_constant,
+    )
+    from mlx_agent.ssd_moe_streamer import (
         DEFAULT_IO_WORKERS,
         DEFAULT_PROBATION_RATIO,
         ExpertStreamer,
         StreamedSwitchGLU,
-        read_tensor_slice_to_mlx,
+        _bytes_to_mlx_tensor,
+        pread_exact,
     )
 
 __all__ = [
     "SOURCE_FILES",
     "VERSION_PACKAGES",
+    "SsdMoeRuntimeError",
     "can_wrap_runtime",
     "identity",
     "is_routed_expert_tensor_name",
@@ -49,6 +71,26 @@ __all__ = [
     "load_ssd_moe_model",
     "main",
 ]
+
+_MAX_OFF_T: int = (1 << 63) - 1
+_SUPPORTED_MLX_DTYPES: FrozenSet[str] = frozenset({
+    "BOOL",
+    "U8",
+    "I8",
+    "U16",
+    "I16",
+    "U32",
+    "I32",
+    "U64",
+    "I64",
+    "F16",
+    "BF16",
+    "F32",
+})
+
+
+class SsdMoeRuntimeError(RuntimeError):
+    """Raised on SSD-MoE runtime invariant, shard verification, or pinned load errors."""
 
 VERSION_PACKAGES: Tuple[str, ...] = ("mlx", "mlx-metal", "mlx-lm")
 SOURCE_FILES: Tuple[str, ...] = (
@@ -229,40 +271,143 @@ def patch_mlx_lm_moe_model(
     return patched
 
 
+def _read_verified_safetensors_header(
+    fd: int,
+    shard_path: str,
+    file_size: int,
+) -> Tuple[int, Dict[str, Any]]:
+    """Read and validate a SafeTensors JSON header directly from a verified FD."""
+    if file_size < 8 or file_size > _MAX_OFF_T:
+        raise SsdMoeIndexError(
+            f"Truncated or invalid safetensors file ({file_size} bytes): {shard_path!r}"
+        )
+    try:
+        raw_len = pread_exact(fd, 8, 0)
+    except (EOFError, OSError) as exc:
+        raise SsdMoeIndexError(
+            f"Short read on safetensors header length: {shard_path!r}"
+        ) from exc
+    header_len = struct.unpack("<Q", raw_len)[0]
+    if header_len == 0:
+        raise SsdMoeIndexError(
+            f"Empty safetensors header (header_len=0): {shard_path!r}"
+        )
+    if header_len > MAX_HEADER_BYTES:
+        raise SsdMoeIndexError(
+            f"Safetensors header_len={header_len} exceeds {MAX_HEADER_BYTES} byte cap: {shard_path!r}"
+        )
+    if header_len > file_size - 8:
+        raise SsdMoeIndexError(
+            f"Safetensors header_len={header_len} exceeds file_size={file_size}: {shard_path!r}"
+        )
+    try:
+        header_bytes = pread_exact(fd, header_len, 8)
+    except (EOFError, OSError) as exc:
+        raise SsdMoeIndexError(
+            f"Short read on safetensors header JSON: {shard_path!r}"
+        ) from exc
+    try:
+        header_text = header_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SsdMoeIndexError(
+            f"Safetensors header is not valid UTF-8 in {shard_path!r}: {exc}"
+        ) from exc
+    try:
+        header = json.loads(header_text, parse_constant=_reject_json_constant)
+    except json.JSONDecodeError as exc:
+        raise SsdMoeIndexError(
+            f"Corrupt safetensors JSON header in {shard_path!r}: {exc}"
+        ) from exc
+    if not isinstance(header, dict):
+        raise SsdMoeIndexError(
+            f"Safetensors header is not a JSON object: {shard_path!r}"
+        )
+    return 8 + header_len, header
+
+
 def _load_pinned_weights(
     index: SafeTensorsExpertIndex,
-    streamer: ExpertStreamer,
+    streamer: Optional[ExpertStreamer] = None,
 ) -> Dict[str, Any]:
-    """Load only non-routed-expert tensors from validated shards via pread."""
-    import mlx.core as mx
+    """Load only non-routed-expert tensors from TOCTOU-verified shards via pread.
 
+    Never falls back to mx.load(shard_path), which would materialize routed MoE
+    expert weights into unified RAM. Fails closed on shard mismatch, non-regular
+    files, corrupt headers/entries, or unsupported dtypes.
+    """
+    del streamer
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     pinned_weights: Dict[str, Any] = {}
     for shard_path in dict.fromkeys(index.shard_paths):
-        data_base, header = read_safetensors_header(shard_path)
-        fd = streamer._fds[shard_path]
-        fallback_shard: Optional[Dict[str, Any]] = None
-        for name, meta in header.items():
-            if name == "__metadata__" or not isinstance(meta, dict):
-                continue
-            if is_routed_expert_tensor_name(name):
-                continue
-            dtype = str(meta["dtype"])
-            shape = tuple(int(d) for d in meta["shape"])
-            start, end = meta["data_offsets"]
-            tslice = TensorSlice(
-                shard_path=shard_path,
-                tensor_name=name,
-                dtype=dtype,
-                shape=shape,
-                file_offset=data_base + int(start),
-                nbytes=int(end) - int(start),
+        try:
+            fd = os.open(shard_path, open_flags)
+        except OSError as exc:
+            raise SsdMoeIndexError(
+                f"Cannot open shard {shard_path!r}: {exc}"
+            ) from exc
+        try:
+            shard_stat = os.fstat(fd)
+            if not stat.S_ISREG(shard_stat.st_mode):
+                raise SsdMoeIndexError(
+                    f"Shard path is not a regular file: {shard_path!r} "
+                    f"(mode={oct(shard_stat.st_mode)})"
+                )
+            if not index._shard_matches(shard_path, shard_stat):
+                raise SsdMoeRuntimeError(
+                    f"Shard changed since indexing: {shard_path!r}"
+                )
+            file_size = shard_stat.st_size
+            data_base, header = _read_verified_safetensors_header(
+                fd, shard_path, file_size
             )
-            try:
-                pinned_weights[name] = read_tensor_slice_to_mlx(fd, tslice)
-            except ValueError:
-                if fallback_shard is None:
-                    fallback_shard = mx.load(shard_path)
-                pinned_weights[name] = fallback_shard[name]
+            for name, meta in header.items():
+                if name == "__metadata__":
+                    continue
+                dtype, shape, start_off, nbytes = _parse_tensor_entry(
+                    name,
+                    meta,
+                    data_base=data_base,
+                    file_size=file_size,
+                    real_path=shard_path,
+                )
+                if is_routed_expert_tensor_name(name):
+                    continue
+                if dtype not in _SUPPORTED_MLX_DTYPES:
+                    raise SsdMoeRuntimeError(
+                        f"Unsupported safetensors dtype {dtype!r} for pinned tensor "
+                        f"{name!r} in {shard_path!r}"
+                    )
+                tslice = TensorSlice(
+                    shard_path=shard_path,
+                    tensor_name=name,
+                    dtype=dtype,
+                    shape=shape,
+                    file_offset=data_base + start_off,
+                    nbytes=nbytes,
+                )
+                try:
+                    raw = pread_exact(fd, tslice.nbytes, tslice.file_offset)
+                except (EOFError, OSError, ValueError) as exc:
+                    raise SsdMoeRuntimeError(
+                        f"Failed to read pinned tensor {name!r} from {shard_path!r}: {exc}"
+                    ) from exc
+                try:
+                    pinned_weights[name] = _bytes_to_mlx_tensor(raw, tslice)
+                except ValueError as exc:
+                    raise SsdMoeRuntimeError(
+                        f"Unsupported dtype or corrupt pinned tensor {name!r} "
+                        f"(dtype={dtype!r}, shape={shape!r}) in {shard_path!r}: {exc}"
+                    ) from exc
+            if not index._shard_matches(shard_path, os.fstat(fd)):
+                raise SsdMoeRuntimeError(
+                    f"Shard changed while loading pinned weights: {shard_path!r}"
+                )
+        finally:
+            os.close(fd)
     return pinned_weights
 
 

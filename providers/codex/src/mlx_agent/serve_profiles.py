@@ -7,7 +7,7 @@ import re
 import stat
 
 from .allocator_cache import FIELDS as CACHE_FIELDS
-from .memory_policy import policy_from_profile, validate
+from .memory_policy import ADMISSION_FIELDS, policy_from_profile, validate
 from .serve import receipts_root
 from .splash_runtime import TUNING as SPLASH_TUNING
 from .strata_runtime import StrataError, _validate_context
@@ -16,7 +16,8 @@ from .transactions import _atomic_in_directory, _target_locks, _walk_directory
 _COMMON = {"min_headroom_gb", "idle_timeout", "keep_loaded", "unload_under_pressure"}
 _STRATA = {"strata_context_tokens", "strata_decoding"}
 SPLASH_FIELDS = frozenset({"splash_max_memory_gb", "splash_max_context_tokens", *SPLASH_TUNING})
-_FIELDS = _COMMON | _STRATA | SPLASH_FIELDS | {"memory_budget_gb"} | CACHE_FIELDS | {"execution_wait_seconds", "release_after_request"}
+_FIELDS = (_COMMON | _STRATA | SPLASH_FIELDS | {"memory_budget_gb"} | CACHE_FIELDS
+           | {"execution_wait_seconds", "release_after_request"} | set(ADMISSION_FIELDS))
 
 
 def _validate(settings):

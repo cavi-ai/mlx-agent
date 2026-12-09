@@ -59,6 +59,7 @@ def _make_moe_checkpoint(
     num_experts: int = 8,
     num_experts_per_tok: int = 2,
     packed: bool = True,
+    expert_bias: bool = False,
 ) -> Path:
     """Create a local SafeTensors MoE checkpoint directory."""
     root.mkdir(parents=True, exist_ok=True)
@@ -92,6 +93,10 @@ def _make_moe_checkpoint(
                     [num_experts, 8, 16],
                     b"\x01" * (num_experts * 8 * 16),
                 )
+                if expert_bias:
+                    tensors[f"model.layers.{layer}.mlp.switch_mlp.{proj}.bias"] = (
+                        "F16", [num_experts, 8], bytes(num_experts * 8 * 2),
+                    )
         else:
             for eid in range(num_experts):
                 for proj in ("gate_proj", "up_proj", "down_proj"):
@@ -217,8 +222,9 @@ class SsdMoeServePlanTests(unittest.TestCase):
             self.assertGreater(profile["expert_pool_bytes"], 0)
             self.assertEqual(
                 profile["estimated_resident_bytes"],
-                profile["pinned_dense_bytes"] + expected_bytes,
+                profile["pinned_dense_bytes"] + profile["expert_pool_bytes"] + 3072,
             )
+            self.assertEqual(profile["expert_staging_bytes"], 3072)
             self.assertEqual(profile["layout"], "packed_3d_switch_mlp")
             self.assertEqual(profile["num_layers"], 2)
             self.assertEqual(profile["num_experts"], 8)
@@ -382,6 +388,15 @@ class SsdMoeServePlanTests(unittest.TestCase):
                     ssd_moe_expert_memory_gb=2.0,
                 )
             self.assertEqual(caught.exception.code, "ssd_moe_not_moe")
+
+    def test_preview_rejects_additive_expert_biases(self):
+        with TemporaryDirectory() as folder, _runtime_contract(can_wrap=True):
+            model = _make_moe_checkpoint(Path(folder) / "biased", expert_bias=True)
+            with self.assertRaises(ServeError) as failure:
+                plan_start(None, "mlx_lm", RECIPES, path=str(model), jit=True,
+                           receipts_dir=folder, ssd_moe_expert_memory_gb=0.1)
+            self.assertEqual(failure.exception.code, "ssd_moe_unsupported_checkpoint")
+            self.assertIn("additive expert bias", str(failure.exception))
 
     def test_fails_closed_on_insufficient_ram_tier(self):
         with TemporaryDirectory() as folder, _runtime_contract(can_wrap=True):

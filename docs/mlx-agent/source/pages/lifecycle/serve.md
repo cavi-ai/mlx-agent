@@ -365,14 +365,15 @@ This option requires `--runtime mlx_lm` (or `--runtime auto` resolving to
 `--training-receipt`, `--m5-prefill`, `--prompt-lookup`, `--vision-cache`, or
 `--shared-prefix-cache-mib`.
 
-During preview, `mlx-agent` reads only the local `.safetensors` JSON headers
-without copying or splitting weights on disk. Non-MoE checkpoints and budgets
-that classify as `insufficient_ram` are refused before launch. Local `--path`
+During preview, `mlx-agent` reads the local `.safetensors` JSON headers.
+Preview refuses non-MoE checkpoints, checkpoints with additive expert projection
+biases, and budgets that classify as `insufficient_ram`. Local `--path`
 directories reject symbolic links; `--repo` permits Hugging Face Hub snapshot
 symlinks confined to the sibling `blobs/` directory.
 
-Tiered memory admission reserves `pinned_dense_bytes + expert_memory_bytes`
-plus KV cache and runtime headroom rather than the full on-disk checkpoint size.
+Tiered memory admission accounts for pinned dense weights, the expert cache,
+and staging for an I/O-sized batch of expert weights, plus KV cache and runtime
+headroom. The worker evaluates each batch before loading the next.
 The preview, worker config, receipt, and status record `ssd_moe_profile`,
 including the runtime source fingerprint, tier classification, layout, and
 estimated resident bytes. Changed runtime sources or dependencies require a

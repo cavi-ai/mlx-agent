@@ -520,6 +520,7 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                 plan_ssd_moe_budget,
             )
             from .ssd_moe_runtime import can_wrap_runtime, identity
+            from .ssd_moe_streamer import DEFAULT_IO_WORKERS
 
             allow_hf_cache_symlinks = bool(has_repo)
             try:
@@ -541,6 +542,12 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                     "The selected checkpoint contains no routed MoE expert tensors.",
                     "Omit --ssd-moe-expert-memory-gb for dense checkpoints, or select a MoE checkpoint.",
                 )
+            if index.additive_expert_bias is not None:
+                raise ServeError(
+                    "ssd_moe_unsupported_checkpoint",
+                    f"SSD-MoE does not support additive expert bias {index.additive_expert_bias!r}.",
+                    "Start the model without --ssd-moe-expert-memory-gb.",
+                )
 
             expert_memory_gb = float(ssd_moe_expert_memory_gb)
             expert_memory_bytes = int(round(expert_memory_gb * BYTES_PER_GIB))
@@ -558,6 +565,11 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                     data={"tier_plan": tier_plan.to_dict()},
                 )
 
+            expert_cache_bytes = min(expert_memory_bytes, index.expert_pool_bytes)
+            # One I/O-sized batch can retain both raw buffers and MLX tensors
+            # alongside cached weights until its expert outputs are evaluated.
+            experts_per_batch = min(DEFAULT_IO_WORKERS, index.num_experts_per_layer)
+            expert_staging_bytes = 2 * experts_per_batch * index.max_expert_bytes
             profile = dict(identity())
             profile.update(
                 adapter_enabled=bool(can_wrap_runtime(values["executable"])),
@@ -566,7 +578,8 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                 expert_memory_bytes=expert_memory_bytes,
                 pinned_dense_bytes=index.pinned_dense_bytes,
                 expert_pool_bytes=index.expert_pool_bytes,
-                estimated_resident_bytes=index.pinned_dense_bytes + expert_memory_bytes,
+                expert_staging_bytes=expert_staging_bytes,
+                estimated_resident_bytes=index.pinned_dense_bytes + expert_cache_bytes + expert_staging_bytes,
                 coverage_ratio=round(tier_plan.coverage_ratio, 6),
                 tier=tier_plan.tier,
                 layout=index.layout,

@@ -475,8 +475,13 @@ class TestMainLifecycleAndSecurity(unittest.TestCase):
 
         def fake_server_main() -> None:
             observed_argv.append(list(sys.argv[1:]))
-            model, tok = fake_server.load("/tmp/moe-model", tokenizer_config={"trust_remote_code": True})
+            model, tok = fake_server.load(
+                "/tmp/moe-model", tokenizer_config={"trust_remote_code": False},
+                trust_remote_code=False,
+            )
             self.assertEqual((model, tok), ("fake-model", "fake-tokenizer"))
+            with self.assertRaisesRegex(SsdMoeRuntimeError, "built-in MLX-LM model code"):
+                fake_server.load("/tmp/moe-model", trust_remote_code=True)
             self.assertEqual(closed_flags, [])
 
         fake_server = SimpleNamespace(load=original_load, main=fake_server_main)
@@ -734,7 +739,25 @@ def _build_hybrid_checkpoint(tmpdir: str, *, seed: int = 123):
 
 @unittest.skipUnless(_HAS_MLX, "mlx.core not installed in this Python environment")
 class TestMlxBitExactParityAndPinnedLoader(unittest.TestCase):
-    """Bit-exact MLX parity tests for patch_mlx_lm_moe_model and load_ssd_moe_model (MLX 0.31 & 0.32)."""
+    """Bit-exact MLX parity tests for patch_mlx_lm_moe_model and load_ssd_moe_model."""
+
+    def test_patched_switch_evaluates_prefill_in_io_sized_expert_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model, _ = _build_hybrid_checkpoint(tmpdir)
+            index = SafeTensorsExpertIndex.from_directory(tmpdir)
+            x = mx.ones((4, 64), dtype=mx.bfloat16)
+            routes = mx.arange(4).reshape((4, 1))
+            expected = model.layers[0].mlp.switch_mlp(x, routes)
+            mx.eval(expected)
+
+            with ExpertStreamer(index, ram_budget_bytes=index.per_expert_bytes,
+                                io_workers=2, direct_io=False) as streamer:
+                patch_mlx_lm_moe_model(model, streamer)
+                with mock.patch.object(streamer, "get_experts", wraps=streamer.get_experts) as fetch:
+                    actual = model.layers[0].mlp.switch_mlp(x, routes)
+                    mx.eval(actual)
+                self.assertTrue(mx.array_equal(actual, expected).item())
+                self.assertEqual([call.args[1] for call in fetch.call_args_list], [[0, 1], [2, 3]])
 
     def test_patch_mlx_lm_moe_model_bit_exact_parity_and_shared_expert_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -980,8 +1003,9 @@ class TestMlxBitExactParityAndPinnedLoader(unittest.TestCase):
 class TestRealMlxLmQwen3MoeBitExactParity(unittest.TestCase):
     """End-to-end bit-exact parity against real mlx_lm.models.qwen3_moe.Model + SwitchGLU."""
 
-    def test_qwen3_moe_load_ssd_moe_model_bit_exact_against_unpatched_switch_glu(self) -> None:
+    def test_server_loads_qwen3_moe_with_mixed_quantization(self) -> None:
         from mlx.utils import tree_flatten  # type: ignore[import-not-found]
+        from mlx_lm import server
         from mlx_lm.models import qwen3_moe  # type: ignore[import-not-found]
 
         mx.random.seed(2026)
@@ -1007,8 +1031,16 @@ class TestRealMlxLmQwen3MoeBitExactParity(unittest.TestCase):
             "quantization": {"bits": 4, "group_size": 64, "mode": "affine"},
         }
 
+        gate_projection = "model.layers.0.mlp.switch_mlp.gate_proj"
+        gate_settings = {"bits": 8, "group_size": 64, "mode": "affine"}
+        config["quantization"][gate_projection] = gate_settings
         ref_model = qwen3_moe.Model(qwen3_moe.ModelArgs.from_dict(config))
-        nn.quantize(ref_model, group_size=64, bits=4, mode="affine")
+        nn.quantize(
+            ref_model, group_size=64, bits=4, mode="affine",
+            class_predicate=lambda path, module: (
+                gate_settings if path == gate_projection else hasattr(module, "to_quantized")
+            ),
+        )
         # Cast float32 parameters/scales/biases to bf16 to match real MLX checkpoints
         ref_model.set_dtype(mx.bfloat16)
         mx.eval(ref_model.parameters())
@@ -1025,18 +1057,22 @@ class TestRealMlxLmQwen3MoeBitExactParity(unittest.TestCase):
             tensors = {k: _serialize_mx_array(v) for k, v in tree_flatten(ref_model.parameters())}
             _write_safetensors(os.path.join(tmpdir, "model-00001-of-00001.safetensors"), tensors)
 
-            with mock.patch("mlx_lm.utils.load_tokenizer", return_value="fake-tok"):
-                model, tokenizer, streamer = load_ssd_moe_model(
-                    tmpdir,
-                    expert_memory_bytes=4 * 1024 * 1024,
-                    io_workers=2,
-                )
-            try:
-                self.assertEqual(tokenizer, "fake-tok")
+            args = SimpleNamespace(
+                model=tmpdir, adapter_path=None, draft_model=None, pipeline=False,
+                trust_remote_code=False, chat_template=None, use_default_chat_template=False,
+            )
+            loaded_streamers = []
+
+            def load_default():
+                provider = server.ModelProvider(args)
+                provider.load_default()
+                model = provider.model
+                self.assertEqual(provider.tokenizer, "fake-tok")
                 self.assertEqual(len(model.layers), 2)
                 for lidx, layer in enumerate(model.layers):
                     self.assertIsInstance(layer.mlp.switch_mlp, StreamedSwitchGLU)
                     self.assertEqual(layer.mlp.switch_mlp.layer_idx, lidx)
+                loaded_streamers.append(model.layers[0].mlp.switch_mlp.streamer)
 
                 param_keys = {k for k, _ in tree_flatten(model.parameters())}
                 self.assertFalse(any(is_routed_expert_tensor_name(k) for k in param_keys))
@@ -1048,8 +1084,16 @@ class TestRealMlxLmQwen3MoeBitExactParity(unittest.TestCase):
                 )
                 self.assertEqual(max_abs_diff, 0.0)
                 self.assertTrue(bool(mx.array_equal(logits_stream, logits_ref).item()))
-            finally:
-                streamer.close()
+            with (
+                mock.patch.object(server, "main", load_default),
+                mock.patch("mlx_lm.utils.load_tokenizer", return_value="fake-tok"),
+            ):
+                main([
+                    "--expected-ssd-moe-fingerprint", identity()["fingerprint"],
+                    "--ssd-moe-expert-memory-bytes", str(4 * 1024 * 1024),
+                ])
+            self.assertEqual(len(loaded_streamers), 1)
+            streamer = loaded_streamers[0]
             self.assertTrue(streamer.is_closed)
             self.assertEqual(streamer.open_fd_count, 0)
 

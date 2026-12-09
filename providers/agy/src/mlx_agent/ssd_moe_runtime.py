@@ -195,6 +195,7 @@ def patch_mlx_lm_moe_model(
     bits: Optional[int] = 4,
     group_size: Optional[int] = 64,
     mode: Optional[str] = "affine",
+    quantization: Optional[Dict[str, Any]] = None,
 ) -> int:
     """Replace routed MoE switch_mlp modules with StreamedSwitchGLU.
 
@@ -210,6 +211,32 @@ def patch_mlx_lm_moe_model(
         return 0
 
     indexed_layers = set(streamer.index.layer_indices)
+    named_modules = getattr(model, "named_modules", None)
+    module_paths = (
+        {id(module): name for name, module in named_modules()}
+        if quantization and callable(named_modules)
+        else {}
+    )
+
+    def replacement(current: Any, layer_idx: int) -> StreamedSwitchGLU:
+        path = module_paths.get(id(current))
+        overrides = {}
+        if path is not None and quantization is not None:
+            for projection in ("gate_proj", "up_proj", "down_proj"):
+                settings = quantization.get(f"{path}.{projection}")
+                if isinstance(settings, dict):
+                    # MLX passes override dictionaries directly to SwitchLinear.to_quantized.
+                    overrides[projection] = (
+                        int(settings.get("bits", 4)),
+                        int(settings.get("group_size", 64)),
+                        str(settings.get("mode", "affine")),
+                    )
+        return StreamedSwitchGLU(
+            streamer, layer_idx, bits=bits, group_size=group_size, mode=mode,
+            max_experts_per_batch=streamer.io_workers,
+            projection_quantization=overrides,
+        )
+
     patched = 0
 
     for layer_idx, layer in enumerate(layers):
@@ -221,49 +248,22 @@ def patch_mlx_lm_moe_model(
             container = getattr(layer, attr, None)
             if container is None:
                 continue
-            if getattr(container, "switch_mlp", None) is not None:
-                setattr(
-                    container,
-                    "switch_mlp",
-                    StreamedSwitchGLU(
-                        streamer,
-                        layer_idx,
-                        bits=bits,
-                        group_size=group_size,
-                        mode=mode,
-                    ),
-                )
+            switch = getattr(container, "switch_mlp", None)
+            if switch is not None:
+                container.switch_mlp = replacement(switch, layer_idx)
                 layer_patched = True
                 break
             experts = getattr(container, "experts", None)
             if _is_switch_glu_like(experts):
-                setattr(
-                    container,
-                    "experts",
-                    StreamedSwitchGLU(
-                        streamer,
-                        layer_idx,
-                        bits=bits,
-                        group_size=group_size,
-                        mode=mode,
-                    ),
-                )
+                container.experts = replacement(experts, layer_idx)
                 layer_patched = True
                 break
 
-        if not layer_patched and getattr(layer, "switch_mlp", None) is not None:
-            setattr(
-                layer,
-                "switch_mlp",
-                StreamedSwitchGLU(
-                    streamer,
-                    layer_idx,
-                    bits=bits,
-                    group_size=group_size,
-                    mode=mode,
-                ),
-            )
-            layer_patched = True
+        if not layer_patched:
+            switch = getattr(layer, "switch_mlp", None)
+            if switch is not None:
+                layer.switch_mlp = replacement(switch, layer_idx)
+                layer_patched = True
 
         if layer_patched:
             patched += 1
@@ -482,10 +482,14 @@ def load_ssd_moe_model(
         raise ValueError(
             f"Model directory {str(resolved_dir)!r} contains no indexed routed MoE layers"
         )
+    if index.additive_expert_bias is not None:
+        raise SsdMoeRuntimeError(
+            f"SSD-MoE does not support additive expert bias {index.additive_expert_bias!r}"
+        )
 
     streamer = ExpertStreamer(
         index,
-        ram_budget_bytes=expert_memory_bytes,
+        ram_budget_bytes=min(expert_memory_bytes, index.expert_pool_bytes),
         probation_ratio=probation_ratio,
         io_workers=io_workers,
     )
@@ -528,6 +532,7 @@ def load_ssd_moe_model(
             bits=stream_bits,
             group_size=stream_group_size,
             mode=stream_mode,
+            quantization=quantization,
         )
         if patched_layers == 0:
             raise ValueError(
@@ -622,7 +627,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         lazy: bool = False,
         return_config: bool = False,
         revision: Optional[str] = None,
+        trust_remote_code: bool = False,
     ) -> Any:
+        if trust_remote_code:
+            raise SsdMoeRuntimeError("SSD-MoE only supports built-in MLX-LM model code.")
         _close_active_streamers()
         model, tokenizer, streamer = load_ssd_moe_model(
             path_or_hf_repo,

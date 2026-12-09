@@ -118,6 +118,22 @@ class DatasetValidationTests(unittest.TestCase):
             summary = validate_dataset(directory)
             self.assertEqual(summary["train_lines"], 1)
 
+    def test_mixed_row_formats_in_one_split_are_rejected(self):
+        with TemporaryDirectory() as directory:
+            _dataset(directory, ['{"text":"first"}', '{"prompt":"Choose a label","completion":"billing"}'])
+            with self.assertRaisesRegex(LoraError, r"train\.jsonl line 2"):
+                validate_dataset(directory)
+
+    def test_prompt_masking_rejects_text_and_chat_without_a_final_answer(self):
+        for row in ({"text": "raw text"}, {"messages": [
+            {"role": "assistant", "content": "label"},
+            {"role": "user", "content": "a new question"},
+        ]}):
+            with self.subTest(row=row), TemporaryDirectory() as directory:
+                _dataset(directory, [json.dumps(row)])
+                with self.assertRaisesRegex(LoraError, r"train\.jsonl line 1"):
+                    validate_dataset(directory, mask_prompt=True)
+
     def test_valid_jsonl_counted(self):
         with TemporaryDirectory() as directory:
             _dataset(directory)

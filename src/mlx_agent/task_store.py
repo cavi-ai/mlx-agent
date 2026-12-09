@@ -6,7 +6,7 @@ import os
 import sqlite3
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -240,7 +240,14 @@ class TaskStore:
                 identifier = str(uuid4())
                 directory = self._ensure_artifact_root() / (".staging-" + identifier)
                 directory.mkdir(mode=0o700)
-                ensure_private(directory)
+                try:
+                    ensure_private(directory)
+                except (OSError, TaskError):
+                    # The UUID was exclusively allocated here. Never traverse unvalidated contents.
+                    with suppress(OSError, TaskError):
+                        ensure_private(directory.parent)
+                        directory.rmdir()
+                    raise
                 first = {"id": identifier, "staging_directory": str(directory)}
                 cleanup_items.append(first)
             references = {}

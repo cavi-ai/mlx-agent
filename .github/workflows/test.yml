@@ -34,16 +34,17 @@ jobs:
           uv venv --seed --python 3.12 "$RUNNER_TEMP/venv"
           echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-      # A host runner keeps its home between jobs, so this job's git settings stay in its own file.
-      - name: Owned sources from Forgejo
+      - name: Install development validators
         env:
           TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_VALUE_1: https://github.com/${{ github.repository_owner }}/
         run: |
-          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
-          git config --file "$RUNNER_TEMP/gitconfig" \
-            url."https://x-access-token:${TOKEN}@${GITHUB_SERVER_URL#https://}/cavi-ai/".insteadOf "https://github.com/cavi-ai/"
-      - name: Install development validators
-        run: uv pip install -r requirements-dev.txt
+          export GIT_CONFIG_KEY_1="url.https://x-access-token:${TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY_OWNER}/.insteadOf"
+          uv pip install -r requirements-dev.txt
       - name: Compile all supported Python sources
         run: PYTHONPATH=src python -m compileall -q -x '/_lab/' src skills scripts tests
       - name: Validate canonical contracts

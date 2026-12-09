@@ -46,8 +46,8 @@ def read_bounded_body(headers, rfile, limit):
         return b""
     if len(lengths) > 1:
         raise BodyFramingError(400, "invalid_body", "Duplicate Content-Length header.")
-    raw_length = lengths[0]
-    if not isinstance(raw_length, str) or not raw_length or not raw_length.isascii() or not raw_length.isdigit():
+    raw_length = lengths[0].strip(" \t") if isinstance(lengths[0], str) else ""
+    if not raw_length.isascii() or not raw_length.isdigit():
         raise BodyFramingError(400, "invalid_body", "Invalid Content-Length.")
     digits = raw_length.lstrip("0") or "0"
     if limit < 0 or len(digits) > len(str(limit)):

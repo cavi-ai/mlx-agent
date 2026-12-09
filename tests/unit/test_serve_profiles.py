@@ -55,6 +55,25 @@ class ServeProfileTests(unittest.TestCase):
             with self.subTest(delta=delta), self.assertRaises(ValueError):
                 profiles.save_profile('invalid', dict(settings, **delta), self.root)
 
+    def test_splash_tiering_profile_roundtrip_and_validation(self):
+        settings = dict(
+            min_headroom_gb=8, idle_timeout=300, keep_loaded=False, unload_under_pressure=True,
+            splash_expert_memory_gb="off", splash_ple_memory_gb=2.0,
+            splash_sparse_kv_memory_gb=1.2, splash_weights="auto",
+        )
+        profiles.save_profile("splash-tiering", settings, self.root)
+        self.assertEqual(profiles.load_profile("splash-tiering", self.root), settings)
+        for delta in (
+            {"splash_expert_memory_gb": True},
+            {"splash_expert_memory_gb": 0},
+            {"splash_ple_memory_gb": "auto"},
+            {"splash_sparse_kv_memory_gb": "off"},
+            {"splash_sparse_kv_memory_gb": float("nan")},
+            {"splash_weights": "q8_0"},
+        ):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                profiles.save_profile("bad-tiering", dict(settings, **delta), self.root)
+
     def test_task_budget_profile_needs_no_strata_context_or_decoding(self):
         settings = dict(min_headroom_gb=2, idle_timeout=0, keep_loaded=False,
                         unload_under_pressure=False, memory_budget_gb=12)

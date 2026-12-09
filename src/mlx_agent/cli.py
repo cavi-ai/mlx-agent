@@ -1124,6 +1124,15 @@ def _add_serve_arguments(parser):
     discover.add_argument("--json", action="store_true")
 
 
+def _splash_memory_or_off(value):
+    if value == "off":
+        return "off"
+    try:
+        return float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected a decimal GB value or 'off'") from error
+
+
 def _add_splash_tuning_arguments(parser):
     from .splash_runtime import EFFORTS
     parser.add_argument("--splash-verify-rows", choices=["auto", "all"],
@@ -1142,6 +1151,14 @@ def _add_splash_tuning_arguments(parser):
     parser.add_argument("--splash-max-cache-disk-writes-gb", type=float, help="project cache write cap in decimal GB")
     parser.add_argument("--splash-max-cache-disk-gb", type=float,
                         help="SSD prompt cache quota in decimal GB (0 turns the cache off; default: Splash's own)")
+    parser.add_argument("--splash-expert-memory-gb", type=_splash_memory_or_off,
+                        help="RAM store for routed MoE experts in decimal GB (<=4096), or 'off' to load all experts (default: Splash's own)")
+    parser.add_argument("--splash-ple-memory-gb", type=_splash_memory_or_off,
+                        help="RAM row cache for PLE n-gram tables in decimal GB (<=4096), or 'off' to load the whole table (default: Splash's own)")
+    parser.add_argument("--splash-sparse-kv-memory-gb", type=float,
+                        help="RAM cache for SSD-backed block-sparse KV blocks in decimal GB (<=4096; default: Splash's own)")
+    parser.add_argument("--splash-weights", choices=["original", "auto"],
+                        help="how Splash loads model weights: original keeps file precision; auto loads BF16/F16 weights as Q8_0 (default: original)")
 
 
 def _splash_tuning(arguments):

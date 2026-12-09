@@ -51,6 +51,25 @@ class LoraCliTests(unittest.TestCase):
             self.assertTrue(payload["data"]["requires_confirmation"])
             self.assertEqual(payload["data"]["plan"]["dataset"]["train_lines"], 4)
 
+    def test_classifier_completion_preview_can_mask_the_prompt(self):
+        with TemporaryDirectory() as directory:
+            for name, text in (("train.jsonl", "An invoice arrived"), ("valid.jsonl", "Pay this bill")):
+                row = {"prompt": "Classify as billing or support. " + text, "completion": "billing"}
+                (Path(directory) / name).write_text(json.dumps(row) + "\n")
+            options = ["--repo", "pub/model", "--data", directory, "--batch-size", "1", "--json"]
+            inspect_code, inspection = self._run(["lora", "inspect", *options, "--mask-prompt"])
+            self.assertEqual(inspect_code, 0)
+            splits = {check["id"]: check for check in json.loads(inspection)["data"]["checks"]}
+            self.assertEqual(splits["train"]["format"], "completion")
+            self.assertEqual(splits["valid"]["status"], "ready")
+
+            code, output = self._run(["lora", "start", *options, "--mask-prompt"])
+            self.assertEqual(code, 2)
+            plan = json.loads(output)["data"]["plan"]
+            self.assertIn("--mask-prompt", plan["argv"])
+            _, unmasked = self._run(["lora", "start", *options])
+            self.assertNotEqual(plan["preview_hash"], json.loads(unmasked)["data"]["plan"]["preview_hash"])
+
     def test_missing_validation_cannot_preview_or_start(self):
         with TemporaryDirectory() as directory:
             self._dataset(directory)

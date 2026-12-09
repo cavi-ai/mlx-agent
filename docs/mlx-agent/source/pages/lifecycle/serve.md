@@ -49,11 +49,15 @@ accounted totals and each active allocation's `execution_bytes` ceiling.
 Observed allocations consume that reservation, avoiding a second charge as a
 worker grows. Completion releases workspace while retaining any idle weights.
 
-An uncapped task keeps exclusive host execution and the existing remaining-pool
-ceiling. Without a shared budget, all execution remains exclusive; a configured
-task cap still sets its MLX memory guideline. Conversion, training, cache
-maintenance and other non-serving operations always require exclusive ownership.
-Each shared execution persists its process identity and worker group separately;
+An uncapped task reserves its model and workspace estimate, not the remaining
+pool. The remaining capacity only bounds its MLX memory guideline, so other
+jobs that fit beside it are admitted. Memory admission decides concurrency for
+every model job with a weight estimate: served text routes, typed task routes,
+durable tasks and `convert` inference verbs reserve their estimate and run
+beside each other while system headroom and any shared budget allow. Without a
+shared budget, system headroom alone decides. Conversion, training, laboratory
+runs and models whose weights cannot be measured still require exclusive
+ownership. Each shared execution persists its process identity and worker group separately;
 orphaned groups retain ownership until confirmed stopped. Legacy ownership
 records continue to block admission while their owner or group may be alive.
 
@@ -812,8 +816,10 @@ python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime aut
 Confirm with the same arguments and the returned preview hash. Use
 `--keep-loaded --no-release-after-request` to retain the loaded model between
 jobs instead. The default for typed endpoints releases weights after each job.
-By default, a job that cannot acquire host compute fails with `compute_busy`;
-any retained idle model stays loaded for retry. Set `--execution-wait 30` to
+By default, a job that cannot acquire host compute fails with `compute_busy`
+while an exclusive operation such as conversion or training owns the host, and
+a job whose estimate does not fit fails with a memory admission error; any
+retained idle model stays loaded for retry. Set `--execution-wait 30` to
 wait up to 30 seconds instead. Cancelling a waiting job preserves its idle model.
 `serve policy` can change either mode on an owned endpoint. Manual `serve unload`
 releases idle weights without closing its port; active jobs must finish or be
@@ -887,10 +893,11 @@ endpoints `POST /v1/systemone`.
 Resident coding, vision and typed-model endpoints coordinate host execution
 ownership with other guarded model operations. Idle endpoints retain their weights without
 holding execution ownership. Requests to one text backend can use its native
-batching. Without a shared memory budget, another model waits or receives
-HTTP 503 `compute_busy`. With that budget, served text routes and capped task
-routes share execution subject to memory admission. Uncapped task routes and
-non-serving operations remain exclusive.
+batching. Served text routes, capped and uncapped task routes, idle unloads and
+allocator cache maintenance hold shared execution; memory admission decides
+whether another model runs beside them. Another model waits or receives HTTP 503
+`compute_busy` only while an exclusive operation, such as conversion, training
+or a model without a weight estimate, owns the host.
 
 `--execution-wait` accepts 0–3600 seconds and defaults to 0. It is available on
 `serve start`, `serve policy` and saved profiles. Waiting requests count toward
@@ -953,7 +960,7 @@ Apply settings through the protected `POST /_mlx/policy`, for example:
 
 `POST /_mlx/cache` with an empty JSON object reclaims an idle loaded worker's
 free buffers immediately. It requires the endpoint control token. Active jobs
-return `model_busy`; host contention returns `compute_busy`. Automatic maintenance
+return `model_busy`; an exclusive host owner returns `compute_busy`. Automatic maintenance
 defers during contention. Saved changes during a job apply at its next safe
 boundary. Reclamation never starts an unloaded model.
 

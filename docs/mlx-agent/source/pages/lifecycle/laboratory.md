@@ -13,7 +13,7 @@ python scripts/mlx-agent lab --help
 python scripts/mlx-agent lab experiment list --json
 ```
 
-Heavy generation, conversion, and training share a private compute lease. A live owner blocks conflicting launches. Receipt-backed detached jobs retain ownership; dead processes can be reclaimed, while unverifiable live identity fails closed.
+Conversion, training and laboratory runs hold the private compute lease exclusively; model inference with a weight estimate holds it shared and is admitted by memory. A live exclusive owner blocks conflicting launches. Receipt-backed detached jobs retain ownership; dead processes can be reclaimed, while unverifiable live identity fails closed.
 
 ## Native workflows
 

@@ -41,7 +41,7 @@ class ConvertCliTests(unittest.TestCase):
             {"word": "world", "start": 0.5, "end": 1.0},
         ]}
         argv = ["convert", "transcribe", "--path", "/model", "--audio", "/mix.wav"]
-        with patch("mlx_agent.transcribe.plan_transcribe"), patch("mlx_agent.compute.guarded_start", return_value=result):
+        with patch("mlx_agent.transcribe.plan_transcribe"), patch("mlx_agent.compute.admitted_run", return_value=result):
             self.assertEqual(self._run(argv), (0, "Hello world\n"))
             code, output = self._run(argv + ["--words"])
             self.assertEqual(code, 0)

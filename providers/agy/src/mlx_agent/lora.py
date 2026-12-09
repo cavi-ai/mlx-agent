@@ -47,7 +47,7 @@ def _utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def inspect_lora(repo=None, data=None, batch_size=BATCH_DEFAULT, hf_cache=None):
+def inspect_lora(repo=None, data=None, batch_size=BATCH_DEFAULT, hf_cache=None, *, mask_prompt=False):
     """Read independent prerequisites without a plan, receipt, download or model load."""
     from .convert import cached_snapshot
     from .serve import _default_which
@@ -93,11 +93,8 @@ def inspect_lora(repo=None, data=None, batch_size=BATCH_DEFAULT, hf_cache=None):
         if not path.exists():
             code = "validation_required" if filename == "valid.jsonl" else "dataset_invalid"
             raise LoraError(code, filename + " is missing.", "Provide separate training and validation examples.")
-        digest = _dataset_digest(path)
-        count = _validate_jsonl(path)
-        if _dataset_digest(path) != digest:
-            raise LoraError("dataset_changed", filename + " changed during inspection.", "Finish editing the dataset, then check setup again.")
-        result = {"examples": count, "sha256": digest, "path": str(path)}
+        result = _inspect_split(path, mask_prompt)
+        count = result["examples"]
         if count < batch_size:
             result.update(status="blocked", code="dataset_too_small",
                           message="{0} has {1} examples; batch size is {2}.".format(filename, count, batch_size),
@@ -114,7 +111,7 @@ def inspect_lora(repo=None, data=None, batch_size=BATCH_DEFAULT, hf_cache=None):
             "repo": repo, "data": data, "batch_size": batch_size, "checks": checks}
 
 
-def validate_dataset(data_dir):
+def validate_dataset(data_dir, *, mask_prompt=False):
     """Validate an mlx_lm training dataset directory; bounded and read-only."""
     root = Path(data_dir)
     train = root / "train.jsonl"
@@ -122,18 +119,26 @@ def validate_dataset(data_dir):
         raise LoraError(
             "dataset_invalid",
             "The dataset directory must contain train.jsonl: {0}".format(data_dir),
-            "Provide a directory with train.jsonl (text or messages per line).",
+            "Provide train.jsonl with text, messages, or prompt and completion rows.",
         )
-    summary = {"train_lines": _validate_jsonl(train), "valid_lines": 0}
-    valid = root / "valid.jsonl"
-    if valid.is_file():
-        summary["valid_lines"] = _validate_jsonl(valid)
-    summary["sha256"] = {}
-    for name in ("train.jsonl", "valid.jsonl"):
-        path = root / name
+    summary = {"train_lines": 0, "valid_lines": 0, "sha256": {}, "formats": {}}
+    for name in ("train", "valid"):
+        path = root / (name + ".jsonl")
         if path.exists():
-            summary["sha256"][name] = _dataset_digest(path)
+            split = _inspect_split(path, mask_prompt)
+            summary[name + "_lines"] = split["examples"]
+            summary["sha256"][path.name] = split["sha256"]
+            summary["formats"][path.name] = split["format"]
     return summary
+
+
+def _inspect_split(path, mask_prompt):
+    digest = _dataset_digest(path)
+    count, row_format = _validate_jsonl(path, mask_prompt)
+    if _dataset_digest(path) != digest:
+        raise LoraError("dataset_changed", path.name + " changed during validation.",
+                        "Finish editing the dataset, then check it again.")
+    return {"examples": count, "sha256": digest, "path": str(path), "format": row_format}
 
 
 def _dataset_digest(path):
@@ -146,9 +151,9 @@ def _dataset_digest(path):
     return digest.hexdigest()
 
 
-def _validate_jsonl(path):
+def _validate_jsonl(path, mask_prompt):
     count = 0
-    _dataset_digest(path)
+    split_format = None
     try:
         with open(path, "r", encoding="utf-8") as handle:
             for line in iter(lambda: handle.readline(MAX_RECORD_BYTES + 1), ""):
@@ -172,7 +177,16 @@ def _validate_jsonl(path):
                         "{0} line {1} is not valid JSON.".format(path.name, count),
                         "Fix the dataset line; every line must be one JSON object.",
                     )
-                _validate_record(record, path.name, count)
+                row_format = _validate_record(record, path.name, count, mask_prompt)
+                if split_format is None:
+                    split_format = row_format
+                elif split_format != row_format:
+                    raise LoraError(
+                        "dataset_invalid",
+                        "{0} line {1} uses {2} format, but the split starts with {3}.".format(
+                            path.name, count, row_format, split_format),
+                        "Use one format per split. MLX-LM chooses the format from the first row.",
+                    )
     except (OSError, UnicodeError) as error:
         raise LoraError(
             "dataset_invalid",
@@ -185,21 +199,23 @@ def _validate_jsonl(path):
             "{0} is empty.".format(path.name),
             "Provide at least one training example.",
         )
-    return count
+    return count, split_format
 
 
-def _validate_record(record, name, line):
+def _validate_record(record, name, line, mask_prompt):
+    location = "{0} line {1}".format(name, line)
+    formats = 'Use {"text": ...}, {"messages": [...]}, or {"prompt": ..., "completion": ...}.'
     if not isinstance(record, dict):
-        raise LoraError(
-            "dataset_invalid",
-            "{0} line {1} must be a JSON object.".format(name, line),
-            "Use {\"text\": ...} or {\"messages\": [...]} per line.",
-        )
-    text = record.get("text")
-    if isinstance(text, str) and text.strip():
-        return
-    messages = record.get("messages")
-    if isinstance(messages, list) and messages:
+        raise LoraError("dataset_invalid", location + " must be a JSON object.", formats)
+    # Match MLX-LM's format precedence when a row contains multiple field names.
+    if "prompt" in record and "completion" in record:
+        if all(isinstance(record[key], str) and record[key].strip() for key in ("prompt", "completion")):
+            return "completion"
+        raise LoraError("dataset_invalid", location + " needs nonempty prompt and completion strings.", formats)
+    if "messages" in record:
+        messages = record["messages"]
+        if not isinstance(messages, list) or not messages:
+            raise LoraError("dataset_invalid", location + " needs a nonempty messages array.", formats)
         for message in messages:
             if (
                 not isinstance(message, dict)
@@ -211,12 +227,19 @@ def _validate_record(record, name, line):
                     "{0} line {1} has a malformed message.".format(name, line),
                     "Each message needs string role and content fields.",
                 )
-        return
-    raise LoraError(
-        "dataset_invalid",
-        "{0} line {1} needs a non-empty text field or a messages array.".format(name, line),
-        "Use {\"text\": ...} or {\"messages\": [{\"role\": ..., \"content\": ...}]}.",
-    )
+        if mask_prompt and (len(messages) < 2 or messages[-1]["role"] != "assistant" or not messages[-1]["content"].strip()):
+            raise LoraError("dataset_invalid", location + " needs a prompt and a final assistant answer for prompt masking.",
+                            "End each conversation with the answer or label to train on.")
+        return "messages"
+    text = record.get("text")
+    if ("prompt" in record) != ("completion" in record) and "text" not in record:
+        raise LoraError("dataset_invalid", location + " needs both prompt and completion fields.", formats)
+    if isinstance(text, str) and text.strip():
+        if mask_prompt:
+            raise LoraError("dataset_invalid", location + " uses raw text, which cannot be prompt-masked.",
+                            "Use prompt and completion pairs or messages ending in an assistant answer.")
+        return "text"
+    raise LoraError("dataset_invalid", location + " needs a supported training format.", formats)
 
 
 def _validate_hyperparameters(iters, batch_size, learning_rate, num_layers):
@@ -277,7 +300,7 @@ def _training_base_identity(snapshot):
 
 
 def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
-              learning_rate=LR_DEFAULT, num_layers=LAYERS_DEFAULT, out=None, hf_cache=None):
+              learning_rate=LR_DEFAULT, num_layers=LAYERS_DEFAULT, out=None, hf_cache=None, *, mask_prompt=False):
     """Validate inputs and render the exact training plan; side-effect free."""
     if not isinstance(repo, str) or not _MODEL.fullmatch(repo):
         raise LoraError(
@@ -286,7 +309,7 @@ def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
             "Pass --repo as publisher/model exactly as it appears in the Hugging Face cache.",
         )
     _validate_hyperparameters(iters, batch_size, learning_rate, num_layers)
-    dataset = validate_dataset(data)
+    dataset = validate_dataset(data, mask_prompt=mask_prompt)
     if not dataset["valid_lines"]:
         raise LoraError(
             "validation_required", "Training requires a nonempty valid.jsonl validation set.",
@@ -313,6 +336,7 @@ def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
         "batch_size": batch_size,
         "learning_rate": float(learning_rate),
         "num_layers": num_layers,
+        "mask_prompt": mask_prompt,
         "out": str(out),
         "dataset": dataset,
         "argv": [
@@ -327,6 +351,8 @@ def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
             "--adapter-path", str(out),
         ],
     }
+    if mask_prompt:
+        plan["argv"].append("--mask-prompt")
     canonical = json.dumps(
         {key: plan[key] for key in sorted(plan) if key != "preview_hash"},
         sort_keys=True, separators=(",", ":"),
@@ -337,6 +363,21 @@ def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
 
 def _receipt_filename(plan):
     return "{0}-lora.json".format(plan["repo"].split("/", 1)[1])
+
+
+def require_preview_hash(plan, preview_hash):
+    if not preview_hash:
+        raise LoraError(
+            "preview_hash_required",
+            "--confirm requires the hash from a reviewed lora preview.",
+            "Run lora start without --confirm, inspect the plan, then pass --preview-hash.",
+        )
+    if preview_hash != plan["preview_hash"]:
+        raise LoraError(
+            "preview_stale",
+            "The supplied preview hash does not match this lora plan.",
+            "Re-run lora start without --confirm and review the fresh plan.",
+        )
 
 
 def start_lora(plan, receipts_dir=None, confirm=False, preview_hash=None,
@@ -353,18 +394,7 @@ def start_lora(plan, receipts_dir=None, confirm=False, preview_hash=None,
 
     if not confirm:
         return {"status": "preview", "plan": plan, "requires_confirmation": True}
-    if not preview_hash:
-        raise LoraError(
-            "preview_hash_required",
-            "--confirm requires the hash from a reviewed lora preview.",
-            "Run lora start without --confirm, inspect the plan, then pass --preview-hash.",
-        )
-    if preview_hash != plan["preview_hash"]:
-        raise LoraError(
-            "preview_stale",
-            "The supplied preview hash does not match this lora plan.",
-            "Re-run lora start without --confirm and review the fresh plan.",
-        )
+    require_preview_hash(plan, preview_hash)
     if which(EXECUTABLE) is None:
         raise LoraError(
             "runtime_not_installed",
@@ -399,7 +429,7 @@ def start_lora(plan, receipts_dir=None, confirm=False, preview_hash=None,
     name = "{0}-{1}-lora".format(plan["repo"].split("/", 1)[1], run_id)
     log_path = root / (name + ".log")
     result_path = root / (name + ".result")
-    if validate_dataset(plan["data"]) != plan["dataset"]:
+    if validate_dataset(plan["data"], mask_prompt=plan["mask_prompt"]) != plan["dataset"]:
         raise LoraError("preview_stale", "Dataset changed after preview.", "Review a fresh training plan.")
     if plan.get("base_identity"):
         from .jit_serve import model_fingerprint

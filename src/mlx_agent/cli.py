@@ -2724,6 +2724,7 @@ def _add_lora_arguments(parser):
     inspect.add_argument("--repo", default=None)
     inspect.add_argument("--data", default=None)
     inspect.add_argument("--batch-size", type=int, default=BATCH_DEFAULT)
+    inspect.add_argument("--mask-prompt", action="store_true", help="check that only the answer can be used for training loss")
     inspect.add_argument("--hf-cache", default=None)
     inspect.add_argument("--json", action="store_true")
     start = actions.add_parser(
@@ -2734,6 +2735,7 @@ def _add_lora_arguments(parser):
     start.add_argument("--data", required=True, help="dataset directory with train.jsonl")
     start.add_argument("--iters", type=int, default=ITERS_DEFAULT)
     start.add_argument("--batch-size", type=int, default=BATCH_DEFAULT)
+    start.add_argument("--mask-prompt", action="store_true", help="compute loss only on the completion or final assistant answer")
     start.add_argument("--learning-rate", type=float, default=LR_DEFAULT)
     start.add_argument("--num-layers", type=int, default=LAYERS_DEFAULT, help="-1 trains all layers")
     start.add_argument("--out", default=None, help="adapter output directory (default <model>-lora)")
@@ -2754,13 +2756,14 @@ def _add_lora_arguments(parser):
 
 def _run_lora(arguments):
     from .compute import ComputeBusy
-    from .lora import LoraError, plan_lora, start_lora, status_lora
+    from .lora import LoraError, plan_lora, require_preview_hash, start_lora, status_lora
     from .serve import default_model_present
     operation = "lora-{0}".format(arguments.lora_command)
     try:
         if arguments.lora_command == "inspect":
             from .lora import inspect_lora
-            report = inspect_lora(arguments.repo, arguments.data, arguments.batch_size, arguments.hf_cache)
+            report = inspect_lora(arguments.repo, arguments.data, arguments.batch_size, arguments.hf_cache,
+                                  mask_prompt=arguments.mask_prompt)
             return _emit_serve_result(ResultEnvelope.ok(operation, report), arguments.json,
                                       human="\n".join("{0}: {1} — {2}".format(item["id"], item["status"], item["message"])
                                                       for item in report["checks"]))
@@ -2783,6 +2786,7 @@ def _run_lora(arguments):
             num_layers=arguments.num_layers,
             out=arguments.out,
             hf_cache=arguments.hf_cache,
+            mask_prompt=arguments.mask_prompt,
         )
         if not arguments.confirm:
             result = ResultEnvelope.ok(
@@ -2799,6 +2803,7 @@ def _run_lora(arguments):
                 print("Confirmation required: rerun with --confirm --preview-hash PREVIEW_HASH.")
             return 2
         from .compute import guarded_start
+        require_preview_hash(plan, arguments.preview_hash)
         outcome = guarded_start('lora', start_lora,
             plan,
             receipts_dir=arguments.receipts_dir,

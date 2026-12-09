@@ -41,8 +41,9 @@ from mlx_agent import inference_defaults
 from mlx_agent.compute import ComputeBusy, ComputeLease, ExecutionAdmission, group_members, process_identity, process_birth_identity
 from mlx_agent.process_table import identities
 from mlx_agent.identity_pass import listed_paths, recheck_bound_identity
-from mlx_agent.memory_policy import (PolicyRejected, enforce_configure, execution_wait_seconds, reject_cache_outside_tasks,
-                                     release_reason, releases_after_request, reservation, validate as validate_memory_policy)
+from mlx_agent.memory_policy import (DEFAULT_AVAILABLE_PAGES, RUNTIME_ALLOWANCE_GB, PolicyRejected, enforce_configure,
+                                     execution_wait_seconds, reject_cache_outside_tasks, release_reason,
+                                     releases_after_request, reservation, validate as validate_memory_policy)
 
 MAX_BODY = 16 * 1024 * 1024
 MAX_REQUESTS = 32
@@ -50,14 +51,18 @@ STORED_RESPONSES = 64
 DRAIN_TIMEOUT_SECONDS = 30
 
 
-def available_memory_bytes():
-    """Fresh OS headroom, or unknown. Runs on the worker-loading thread."""
+def available_memory_bytes(pages=None):
+    """Fresh OS headroom, or unknown. Runs on the worker-loading thread.
+
+    On macOS ``pages`` names the vm_stat page classes counted as available;
+    Linux reports the kernel's MemAvailable.
+    """
     try:
         if sys.platform == "darwin":
             output = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=2, check=True).stdout
             page_size = int(re.search(r"page size of (\d+) bytes", output)[1])
             pages = [int(re.search(r"^Pages {}:\s+(\d+)".format(name), output, re.M)[1])
-                     for name in ("free", "inactive")]
+                     for name in (DEFAULT_AVAILABLE_PAGES if pages is None else pages)]
             return sum(pages) * page_size
         if sys.platform.startswith("linux"):
             return int(re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)[1]) * 1024
@@ -149,13 +154,13 @@ class ModelWorker:
         self.strata_children = {}
         self.owned_session = None
         self.clock = time.monotonic
-        self.memory_probe = available_memory_bytes
+        self.memory_probe = lambda: available_memory_bytes(self.memory_policy.get("available_pages"))
         self.memory_registry = MemoryRegistry(config.get('memory_state_dir'))
         self.memory_token = secrets.token_hex(16)
         self.memory_reservation = None
         self.worker_memory = None
         self.cache_control_active = False
-        self.workspace_bytes = 1_500_000_000
+        self.workspace_bytes = math.ceil(RUNTIME_ALLOWANCE_GB * 1e9)
         self.growth_bytes = 0
         self.memory_materialized = False
         self.memory_transition_blocked = False

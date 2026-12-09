@@ -728,6 +728,15 @@ class JITServingTests(unittest.TestCase):
         with mock.patch('mlx_agent.jit_serve.sys.platform', 'linux'), mock.patch('mlx_agent.jit_serve.Path.read_text', return_value='MemAvailable: 123 kB\n'):
             self.assertEqual(available_memory_bytes(), 123 * 1024)
 
+    def test_endpoint_policy_selects_the_counted_page_classes(self):
+        output = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages inactive: 20.\nPages speculative: 99.\n'
+        with mock.patch('mlx_agent.jit_serve.sys.platform', 'darwin'), mock.patch('mlx_agent.jit_serve.subprocess.run') as run:
+            run.return_value.stdout = output
+            self.assertEqual(self.server.controller.memory_probe(), 30 * 16384)
+            self.assertEqual(self.configure({'minimum_headroom_gb': 2,
+                                             'available_pages': ['free', 'inactive', 'speculative']})[0], 200)
+            self.assertEqual(self.server.controller.memory_probe(), 129 * 16384)
+
     def test_idle_unload_keeps_endpoint_and_reloads_on_next_request(self):
         now = [100.0]
         self.server.controller.clock = lambda: now[0]

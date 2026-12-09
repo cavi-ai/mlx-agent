@@ -1098,6 +1098,7 @@ def _add_serve_arguments(parser):
             action.add_argument("--execution-wait", dest="execution_wait_seconds", type=int, default=None)
             action.add_argument("--release-after-request", action=argparse.BooleanOptionalAction, default=None)
             _add_allocator_cache_arguments(action)
+            _add_admission_arguments(action)
             action.add_argument("--replace", action="store_true")
     workflow = actions.add_parser("workflow", help="manage local serving workflows")
     workflow_actions = workflow.add_subparsers(dest="workflow_command", required=True)
@@ -1176,8 +1177,30 @@ def _add_allocator_cache_arguments(parser):
                         help='reclaim idle resident worker cache; pressure requires --min-headroom-gb')
 
 
+def _page_classes(value):
+    return [page.strip() for page in value.split(",") if page.strip()]
+
+
+def _add_admission_arguments(parser):
+    from .memory_policy import (ADMISSION_BASES, AVAILABLE_PAGES, DEFAULT_AVAILABLE_PAGES, RUNTIME_ALLOWANCE_GB,
+                                STRATA_RUNTIME_ALLOWANCE_GB, WEIGHT_OVERHEAD_RATIO)
+    parser.add_argument("--admission-basis", choices=ADMISSION_BASES, default=None,
+                        help="cold-load size when the runtime has a memory limit: the limit, or the weight "
+                             "estimate bounded by it (default: limit)")
+    parser.add_argument("--weight-overhead", dest="weight_overhead_ratio", type=float, default=None,
+                        help="fraction added to weight bytes in cold-load estimates (0-1; default {})".format(
+                            WEIGHT_OVERHEAD_RATIO))
+    parser.add_argument("--runtime-allowance-gb", type=float, default=None,
+                        help="GB of runtime workspace in cold-load estimates (default {}; Strata {})".format(
+                            RUNTIME_ALLOWANCE_GB, STRATA_RUNTIME_ALLOWANCE_GB))
+    parser.add_argument("--available-pages", type=_page_classes, default=None,
+                        help="macOS vm_stat page classes counted as available, comma-separated from {} "
+                             "(default: {})".format(", ".join(AVAILABLE_PAGES), ",".join(DEFAULT_AVAILABLE_PAGES)))
+
+
 def _add_memory_arguments(parser, clear_budget=False):
     _add_allocator_cache_arguments(parser)
+    _add_admission_arguments(parser)
     budgets = parser.add_mutually_exclusive_group()
     budgets.add_argument("--memory-budget-gb", type=float, default=None,
                         help="Strata model allowance or task job memory cap in GB; default reserve: 2 GB")
@@ -1315,7 +1338,9 @@ def _run_serve(arguments):
                 if strata:
                     settings.setdefault("strata_context_tokens", 16384)
                     settings.setdefault("strata_decoding", "plain")
-                for key in ("execution_wait_seconds", "release_after_request", "allocator_cache_limit_mib", "cache_reclaim"):
+                from .memory_policy import ADMISSION_FIELDS
+                for key in ("execution_wait_seconds", "release_after_request", "allocator_cache_limit_mib", "cache_reclaim",
+                            *ADMISSION_FIELDS):
                     if getattr(arguments, key) is not None:
                         settings[key] = getattr(arguments, key)
                 if arguments.clear_allocator_cache_limit:

@@ -13,7 +13,8 @@ def _args(**overrides):
     values = dict(idle_timeout=None, keep_loaded=None, min_headroom_gb=None, context_tokens=None,
                   unload_under_pressure=None, memory_budget_gb=None, execution_wait_seconds=None,
                   release_after_request=None, allocator_cache_limit_mib=None, cache_reclaim=None,
-                  clear_allocator_cache_limit=False, clear_memory_budget=False)
+                  clear_allocator_cache_limit=False, clear_memory_budget=False, admission_basis=None,
+                  weight_overhead_ratio=None, runtime_allowance_gb=None, available_pages=None)
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -68,6 +69,65 @@ class MemoryPolicyTests(unittest.TestCase):
         outcome = reservation(validate(None), {"runtime": "splash", "splash_weight_bytes": 10,
                                                 "splash_max_memory_gb": 4, "local_path": "/missing"})
         self.assertEqual(outcome["size"], 4_000_000_000)
+
+    def test_splash_estimate_basis_admits_below_the_limit(self):
+        plan = {"runtime": "splash", "splash_weight_bytes": 32_945_288_902,
+                "splash_max_memory_gb": 48.0, "local_path": "/missing"}
+        headroom = 16_000_000_000
+        available = 55_700_000_000
+        limit = reservation(validate({"minimum_headroom_gb": 16}), plan)
+        self.assertGreater(limit["size"] + headroom, available)
+        estimate = reservation(validate({"minimum_headroom_gb": 16, "admission_basis": "estimate"}), plan)
+        self.assertEqual(estimate["size"], 37_739_817_793)
+        self.assertLessEqual(estimate["size"] + headroom, available)
+        capped = reservation(validate({"minimum_headroom_gb": 16, "admission_basis": "estimate"}),
+                             dict(plan, splash_max_memory_gb=30.0))
+        self.assertEqual(capped["size"], 30_000_000_000)
+
+    def test_estimate_overhead_and_allowance_are_policy_settings(self):
+        plan = {"runtime": "splash", "splash_weight_bytes": 10_000_000_000, "local_path": "/missing"}
+        self.assertEqual(reservation(validate(None), plan)["size"], 12_500_000_000)
+        tuned = validate({"weight_overhead_ratio": 0.05, "runtime_allowance_gb": 3})
+        outcome = reservation(tuned, plan)
+        self.assertEqual(outcome["size"], 13_500_000_000)
+        self.assertEqual(outcome["workspace_bytes"], 3_000_000_000)
+        strata = {"runtime": "strata", "local_path": "/missing", "strata_memory_estimate_bytes": 20_000_000_000,
+                  "strata_memory_growth_bytes": 0}
+        self.assertEqual(reservation(validate(None), strata)["workspace_bytes"], 5_000_000_000)
+        self.assertEqual(reservation(validate({"runtime_allowance_gb": 2}), strata)["workspace_bytes"], 2_000_000_000)
+
+    def test_validate_rejects_invalid_admission_settings(self):
+        for bad in ({"admission_basis": "ceiling"}, {"weight_overhead_ratio": -0.1},
+                    {"weight_overhead_ratio": 1.5}, {"weight_overhead_ratio": True},
+                    {"runtime_allowance_gb": float("nan")}, {"runtime_allowance_gb": 2000},
+                    {"available_pages": []}, {"available_pages": ["free", "wired"]},
+                    {"available_pages": "free"}, {"available_pages": ["free", "free"]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate(bad)
+        self.assertEqual(validate({"available_pages": ["speculative", "free"]})["available_pages"],
+                         ["free", "speculative"])
+        self.assertNotIn("admission_basis", validate({"admission_basis": None}))
+
+    def test_admission_settings_reach_policy_from_cli_and_profile(self):
+        arguments = _args(min_headroom_gb=16, admission_basis="estimate", weight_overhead_ratio=0.05,
+                          runtime_allowance_gb=2.0, available_pages=["free", "inactive", "speculative"])
+        policy = validate(from_cli(arguments))
+        self.assertEqual(policy["admission_basis"], "estimate")
+        self.assertEqual(policy["weight_overhead_ratio"], 0.05)
+        self.assertEqual(policy["runtime_allowance_gb"], 2.0)
+        self.assertEqual(policy["available_pages"], ["free", "inactive", "speculative"])
+        self.assertTrue(cli_supplied(_args(admission_basis="estimate")))
+        profile = {"min_headroom_gb": 16, "idle_timeout": 0, "keep_loaded": False, "unload_under_pressure": True,
+                   "admission_basis": "estimate", "available_pages": ["free", "inactive", "speculative"]}
+        self.assertEqual(validate(policy_from_profile(profile))["admission_basis"], "estimate")
+
+    def test_configure_serve_memory_resets_omitted_admission_settings(self):
+        with patch("mlx_agent.serve._configure_owned_jit", return_value={}) as send:
+            configure_serve_memory(19080, {"minimum_headroom_gb": 2})
+            payload = send.call_args.args[4]
+        for key in ("admission_basis", "weight_overhead_ratio", "runtime_allowance_gb", "available_pages"):
+            self.assertIn(key, payload)
+            self.assertIsNone(payload[key])
 
     def test_strata_reservation_uses_the_stored_sizes(self):
         policy = validate({"minimum_headroom_gb": 2, "model_memory_budget_gb": 8})

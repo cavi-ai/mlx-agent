@@ -19,6 +19,15 @@ TASK_CONTEXT = "Task endpoints do not use text KV context settings."
 
 _DEFAULTS = {"idle_timeout_seconds": 0, "keep_loaded": False, "minimum_headroom_gb": None}
 
+ADMISSION_BASES = ("limit", "estimate")
+AVAILABLE_PAGES = ("free", "inactive", "speculative")
+DEFAULT_AVAILABLE_PAGES = ("free", "inactive")
+WEIGHT_OVERHEAD_RATIO = 0.10
+RUNTIME_ALLOWANCE_GB = 1.5
+STRATA_RUNTIME_ALLOWANCE_GB = 5.0
+MODEL_BUDGET_HEADROOM_GB = 2
+ADMISSION_FIELDS = ("admission_basis", "weight_overhead_ratio", "runtime_allowance_gb", "available_pages")
+
 def model_key(config):
     """Stable registry key for the planned model and worker identity."""
     return hashlib.sha256(json.dumps([str(Path(config['local_path']).resolve()),
@@ -28,8 +37,35 @@ def model_key(config):
 
 _EXTRA = CACHE_FIELDS | {
     "context_tokens", "unload_under_pressure", "model_memory_budget_gb",
-    "release_after_request", "execution_wait_seconds",
+    "release_after_request", "execution_wait_seconds", *ADMISSION_FIELDS,
 }
+
+
+def _admission_settings(policy):
+    """Validated cold-admission settings that are present. None means the default."""
+    settings = {}
+    basis = policy.get("admission_basis")
+    if basis is not None:
+        if basis not in ADMISSION_BASES:
+            raise ValueError("Admission basis must be limit or estimate.")
+        settings["admission_basis"] = basis
+    ratio = policy.get("weight_overhead_ratio")
+    if ratio is not None:
+        if type(ratio) not in (int, float) or not math.isfinite(ratio) or not 0 <= ratio <= 1:
+            raise ValueError("Weight overhead must be a finite fraction from 0 to 1.")
+        settings["weight_overhead_ratio"] = ratio
+    allowance = policy.get("runtime_allowance_gb")
+    if allowance is not None:
+        if type(allowance) not in (int, float) or not math.isfinite(allowance) or not 0 <= allowance <= 1024:
+            raise ValueError("Runtime allowance must be a finite value from 0 to 1024 GB.")
+        settings["runtime_allowance_gb"] = allowance
+    pages = policy.get("available_pages")
+    if pages is not None:
+        if (not isinstance(pages, (list, tuple)) or not pages or len(set(pages)) != len(pages)
+                or any(page not in AVAILABLE_PAGES for page in pages)):
+            raise ValueError("Available pages must name distinct classes from: " + ", ".join(AVAILABLE_PAGES) + ".")
+        settings["available_pages"] = [page for page in AVAILABLE_PAGES if page in pages]
+    return settings
 
 
 class PolicyRejected(ValueError):
@@ -48,6 +84,10 @@ def validate(policy=None):
     if not isinstance(policy, dict) or set(policy) - set(_DEFAULTS) - _EXTRA:
         raise ValueError("Unknown memory policy fields.")
     result = dict(_DEFAULTS, **policy)
+    admission = _admission_settings(result)
+    for key in ADMISSION_FIELDS:
+        result.pop(key, None)
+    result.update(admission)
     cache = from_memory(result)
     if cache["cache_reclaim"] == "pressure" and result["minimum_headroom_gb"] is None:
         raise ValueError("Pressure cache reclaim requires a headroom reserve.")
@@ -67,7 +107,7 @@ def validate(policy=None):
             raise ValueError("Model memory budget must be a finite value from 1 to 1024 GB.")
         result["model_memory_budget_gb"] = budget
         if result["minimum_headroom_gb"] is None:
-            result["minimum_headroom_gb"] = 2
+            result["minimum_headroom_gb"] = MODEL_BUDGET_HEADROOM_GB
     idle, keep, reserve = (result[key] for key in _DEFAULTS)
     if type(idle) is not int or not 0 <= idle <= 86400:
         raise ValueError("Idle timeout must be an integer between 0 and 86400 seconds.")
@@ -113,6 +153,9 @@ def from_cli(arguments):
         policy["context_tokens"] = arguments.context_tokens
     if arguments.unload_under_pressure is not None:
         policy["unload_under_pressure"] = arguments.unload_under_pressure
+    for key in ADMISSION_FIELDS:
+        if getattr(arguments, key, None) is not None:
+            policy[key] = getattr(arguments, key)
     return policy
 
 
@@ -129,7 +172,8 @@ def cli_supplied(arguments):
             or getattr(arguments, "allocator_cache_limit_mib", None) is not None
             or getattr(arguments, "cache_reclaim", None) is not None
             or getattr(arguments, "clear_allocator_cache_limit", False)
-            or getattr(arguments, "clear_memory_budget", False)):
+            or getattr(arguments, "clear_memory_budget", False)
+            or any(getattr(arguments, key, None) is not None for key in ADMISSION_FIELDS)):
         return True
     return False
 
@@ -164,7 +208,7 @@ def policy_from_profile(settings):
               "keep_loaded": settings["keep_loaded"], "unload_under_pressure": settings["unload_under_pressure"]}
     if "memory_budget_gb" in settings:
         policy["model_memory_budget_gb"] = settings["memory_budget_gb"]
-    for key in ("execution_wait_seconds", "release_after_request", *CACHE_FIELDS):
+    for key in ("execution_wait_seconds", "release_after_request", *CACHE_FIELDS, *ADMISSION_FIELDS):
         if key in settings:
             policy[key] = settings[key]
     return policy
@@ -280,10 +324,16 @@ def reservation(policy, config, *, weight_bytes=None):
 
     Returns None when the estimate is unavailable. Splash weight bytes and Strata
     estimate, allocation, and growth are the values already stored on the plan.
+    A runtime memory limit is the size under the default ``limit`` basis; the
+    ``estimate`` basis reserves the weight estimate, bounded by that limit.
     """
     context = policy.get("context_tokens")
     basis = memory_basis(config)
-    runtime_bytes = 1_500_000_000
+    allowance = policy.get("runtime_allowance_gb")
+    if allowance is None:
+        allowance = STRATA_RUNTIME_ALLOWANCE_GB if basis.kind == "strata" else RUNTIME_ALLOWANCE_GB
+    runtime_bytes = math.ceil(allowance * 1e9)
+    ratio = policy.get("weight_overhead_ratio", WEIGHT_OVERHEAD_RATIO)
     weights = 0
     kv = 0
     if basis.kind == "splash":
@@ -295,11 +345,14 @@ def reservation(policy, config, *, weight_bytes=None):
     if basis.kind != "strata":
         kv = 0 if context is None else _kv_cache_bytes(config["local_path"], context)
     dynamic_bytes = runtime_bytes + (kv or 0)
-    size = math.ceil(weights * 1.10 + kv + 1.5e9) if weights and kv is not None else None
+    size = math.ceil(weights * (1 + ratio) + kv + runtime_bytes) if weights and kv is not None else None
     if basis.kind == "splash" and basis.cap_gb is not None:
-        size = math.ceil(basis.cap_gb * 1e9)
+        limit = math.ceil(basis.cap_gb * 1e9)
+        if size is None or policy.get("admission_basis", "limit") == "limit":
+            size = limit
+        else:
+            size = min(size, limit)
     if basis.kind == "strata":
-        runtime_bytes = 5_000_000_000
         if policy.get("model_memory_budget_gb") is not None:
             size = basis.allocation_bytes
         else:

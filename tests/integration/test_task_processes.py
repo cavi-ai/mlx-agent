@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import unittest
+import wave
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -43,11 +44,20 @@ if behavior == "ignore-term":
 (model.parent / "started").write_text(str(os.getpid()))
 if behavior in ("sleep", "descendant", "ignore-term"):
     time.sleep(60)
-if "--audio" in args:
+if args[0].endswith("separate_runner.py"):
+    parts = {"path": args[args.index("--out") + 1], "rest": args[args.index("--rest") + 1] if "--rest" in args else None}
+    for name, frame in (("path", b"\x00\x01"), ("rest", b"\x00\x02")):
+        if parts[name]:
+            with wave.open(parts[name], "wb") as output:
+                output.setparams((1, 2, 8000, 2000, "NONE", "not compressed"))
+                output.writeframes(frame * 2000)
+    print(json.dumps({**parts, "sample_rate": 8000, "audio_seconds": .25, "seconds": .1}))
+elif "--audio" in args:
     while behavior == "hold-transcription" and not (model.parent / "release-transcription").exists():
         time.sleep(.01)
     audio = Path(args[args.index("--audio") + 1])
-    print(json.dumps({"text": audio.read_bytes().decode("utf-8"), "seconds": .1, "audio_seconds": .25}))
+    words = {"words": [{"word": "original", "start": .0, "end": .1}]} if "--words" in args else {}
+    print(json.dumps({"text": audio.read_bytes().decode("utf-8"), "seconds": .1, "audio_seconds": .25, **words}))
 elif "--out" in args:
     target = args[args.index("--out") + 1]
     if target.endswith(".png"):
@@ -161,9 +171,10 @@ class TaskProcessTests(unittest.TestCase):
         self.processes.append(process)
         return process
 
-    def prepare_request(self, kind="classification", behavior="success"):
+    def prepare_request(self, kind="classification", behavior="success", extra=None):
         model_type = {"classification": "laya", "music_generation": "minimax_music3",
-                      "transcribe": "whisper", "speak": "kokoro", "image_generation": "qwen_image_21",
+                      "transcribe": "whisper", "source_separation": "mel_band_roformer", "speak": "kokoro",
+                      "image_generation": "qwen_image_21",
                       "image_understanding": "qwen2_5_vl", "video_understanding": "qwen2_5_vl",
                       "video_generation": "t2v"}[kind]
         (self.model / "config.json").write_text(json.dumps({"model_type": model_type, "fixture_behavior": behavior}))
@@ -173,7 +184,7 @@ class TaskProcessTests(unittest.TestCase):
             params = {"state": "refund", "questions": {"route": {"type": "choice", "instructions": "Which team should handle this request?", "criteria": ["billing", "other"]}}}
         elif kind == "music_generation":
             params = {"caption": "Quiet piano"}
-        elif kind == "transcribe":
+        elif kind in ("transcribe", "source_separation"):
             self.audio = self.root / "input.wav"
             self.audio.write_bytes(b"original speech snapshot")
             params = {"audio_path": str(self.audio)}
@@ -198,11 +209,12 @@ class TaskProcessTests(unittest.TestCase):
             params = {"prompt": "A slow camera pan."}
             schema = "task-request/2"
         request = self.root / "request.json"
-        request.write_text(json.dumps({"schema": schema, "kind": kind, "model_path": str(self.model), "parameters": params}))
+        request.write_text(json.dumps({"schema": schema, "kind": kind, "model_path": str(self.model),
+                                       "parameters": {**params, **(extra or {})}}))
         return request
 
-    def start(self, kind="classification", behavior="success", launcher=None):
-        return start_task(self.prepare_request(kind, behavior), self.state, launcher=launcher or self.launch)
+    def start(self, kind="classification", behavior="success", launcher=None, extra=None):
+        return start_task(self.prepare_request(kind, behavior, extra), self.state, launcher=launcher or self.launch)
 
     def wait_for(self, condition, timeout=20):
         deadline = time.monotonic() + timeout
@@ -246,6 +258,28 @@ class TaskProcessTests(unittest.TestCase):
         self.assertEqual(evidence["text"], "original speech snapshot")
         self.assertEqual(evidence["input_artifact"], result["input_artifact"])
         self.assertEqual(Path(result["input_artifact"]["path"]).read_bytes(), b"original speech snapshot")
+
+    def test_transcription_returns_word_times_when_asked(self):
+        task = self.start("transcribe", extra={"words": True})
+        result = self.wait_for(lambda: self.terminal(task["id"]))
+        self.assertEqual(result["state"], "succeeded", result)
+        evidence = task_result(task["id"], self.state)["result"]
+        self.assertEqual(evidence["words"], [{"word": "original", "start": .0, "end": .1}])
+
+    def test_separation_publishes_only_the_requested_part(self):
+        for part, frame in (("stem", b"\x00\x01"), ("rest", b"\x00\x02")):
+            with self.subTest(part=part):
+                task = self.start("source_separation", extra={"part": part})
+                result = self.wait_for(lambda: self.terminal(task["id"]))
+                self.assertEqual(result["state"], "succeeded", result)
+                evidence = task_result(task["id"], self.state)["result"]
+                output = Path(evidence["output_artifact"]["path"])
+                self.assertEqual((evidence["schema"], evidence["part"], evidence["path"], evidence["rest"]),
+                                 ("separate/1", part, str(output), None))
+                with wave.open(str(output), "rb") as audio:
+                    self.assertEqual(audio.readframes(1), frame)
+                self.assertFalse((output.parent / "stem.wav").exists())
+                self.processes[-1].wait(timeout=10)
 
     def test_speech_synthesis_returns_only_a_validated_wav_artifact(self):
         task = self.start("speak")

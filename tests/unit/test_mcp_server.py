@@ -76,7 +76,8 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(capabilities["operation"], "task.capabilities")
         tasks = {task["kind"]: task for task in capabilities["data"]["tasks"]}
         self.assertEqual(set(tasks), {"classification", "music_generation", "transcribe", "speak", "image_generation", "image_understanding",
-                                      "video_generation", "video_understanding", "mesh_generation", "embedding", "image_segmentation"})
+                                      "video_generation", "video_understanding", "mesh_generation", "embedding", "image_segmentation",
+                                      "source_separation"})
         self.assertEqual(tasks["transcribe"]["request_schema"], "task-request/2")
         self.assertEqual(tasks["image_generation"]["run_schema"], "task-run/2")
         self.assertEqual(tasks["video_generation"]["result_schema"], "video/1")

@@ -681,6 +681,7 @@ class SafeTensorsExpertIndex:
     _shard_fingerprints: Dict[str, Tuple[int, int, int, int]] = field(
         default_factory=dict, repr=False
     )
+    additive_expert_bias: Optional[str] = None
 
     def _shard_matches(self, path: str, file_stat: os.stat_result) -> bool:
         expected = self._shard_fingerprints.get(path)
@@ -741,6 +742,11 @@ class SafeTensorsExpertIndex:
             )
             largest = max(largest, sum(heapq.nlargest(top_k, sizes)))
         return largest
+
+    @property
+    def max_expert_bytes(self) -> int:
+        """Return the largest individual routed expert's stored size."""
+        return self._active_expert_bytes(1)
 
     @property
     def expert_bytes(self) -> int:
@@ -952,6 +958,7 @@ class SafeTensorsExpertIndex:
         total_checkpoint_bytes = 0
         expert_pool_bytes = 0
         pinned_dense_bytes = 0
+        additive_expert_bias = None
         saw_packed = False
         saw_unpacked = False
 
@@ -1046,6 +1053,10 @@ class SafeTensorsExpertIndex:
                     saw_packed = True
                     continue
 
+                if additive_expert_bias is None and tensor_name.endswith(".bias"):
+                    projection_weight = tensor_name.removesuffix(".bias") + ".weight"
+                    if _PACKED_RE.match(projection_weight) or _UNPACKED_RE.match(projection_weight):
+                        additive_expert_bias = tensor_name
                 pinned_dense_bytes += nbytes
 
         mixed_same_layers = sorted(
@@ -1115,6 +1126,7 @@ class SafeTensorsExpertIndex:
             _layer_expert_counts=layer_expert_counts,
             _unpacked_layer_ids=unpacked_layer_ids,
             _shard_fingerprints=shard_fingerprints,
+            additive_expert_bias=additive_expert_bias,
         )
 
 

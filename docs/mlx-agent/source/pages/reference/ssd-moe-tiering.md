@@ -112,16 +112,18 @@ python3 scripts/mlx-agent serve start --path /path/to/model --runtime mlx_lm --j
   `mlx_lm`) and `--jit`. Refuses conflicting flags (`--adapter-path`,
   `--training-receipt`, `--m5-prefill`, `--prompt-lookup`, `--vision-cache`,
   `--shared-prefix-cache-mib`).
-- **Fail-closed checkpoint checks**: rejects dense checkpoints without routed
-  expert tensors (`ssd_moe_not_moe`), budgets classified as `insufficient_ram`,
-  and symlinked shards under `--path`. Cached `--repo` launches allow confined
+- **Checkpoint checks** include rejection of dense checkpoints (`ssd_moe_not_moe`),
+  additive expert projection biases (`ssd_moe_unsupported_checkpoint`), budgets
+  classified as `insufficient_ram`, and symlinked shards under `--path`.
+  Cached `--repo` launches allow confined
   Hugging Face Hub sibling `blobs/` symlinks and pass
   `--ssd-moe-allow-hf-cache-symlinks` to the worker wrapper.
-- **Tiered residency sizing**: the plan records `ssd_moe_profile` with
-  `estimated_resident_bytes = pinned_dense_bytes + expert_memory_bytes`.
-  `serving_plan`, `memory_policy`, and `residency` size cold-load reservations
-  from `estimated_resident_bytes` plus KV/runtime headroom instead of the full
-  on-disk checkpoint size.
+- **Tiered residency sizing** uses pinned dense weights, the smaller of the
+  requested cache budget and total expert pool, and `expert_staging_bytes` for
+  raw buffers and MLX weights in a single I/O-sized batch. The worker evaluates
+  that batch before reading the next. The plan stores their sum as
+  `ssd_moe_profile.estimated_resident_bytes`.
+  Cold-load admission adds KV cache and runtime headroom to this estimate.
 - **Plan and receipt binding**: `ssd_moe_profile` (including the source
   fingerprint, tier, layout, layer/expert counts, and `adapter_enabled`) is
   bound into the preview hash, worker configuration, serve receipt, and status

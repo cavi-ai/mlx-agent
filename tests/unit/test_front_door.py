@@ -174,6 +174,60 @@ class FrontDoorTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)['error']['code'], 'invalid_origin')
         self.assertEqual(self.forwarded(), 0)
 
+    def _raw_post(self, path, header_lines, body=b'', half_close=False):
+        with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=5) as sock:
+            lines = [
+                f'POST {path} HTTP/1.1'.encode('latin-1'),
+                f'Host: 127.0.0.1:{self.server.server_port}'.encode('latin-1'),
+                f'Authorization: Bearer {AUTH_PROBE_VALUE}'.encode('latin-1'),
+                *header_lines,
+                b'Connection: close',
+                b'',
+                b'',
+            ]
+            sock.sendall(b'\r\n'.join(lines) + body)
+            if half_close:
+                sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while chunk := sock.recv(4096):
+                chunks.append(chunk)
+        raw = b''.join(chunks)
+        if not raw:
+            return None, None
+        head, _, payload = raw.partition(b'\r\n\r\n')
+        status = int(head.split(b' ', 2)[1])
+        return status, json.loads(payload) if payload else None
+
+    def test_post_messages_with_query_string_routes_to_chat_model(self):
+        body = {'model': 'Chat-9B-4bit', 'messages': [{'role': 'user', 'content': 'hi'}]}
+        status, raw = self.request('POST', '/v1/messages?beta=true', body)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw), {'served_by': self.upstreams['chat'].server_port, 'path': '/v1/messages'})
+        self.assertEqual(self.upstreams['chat'].seen[-1]['path'], '/v1/messages')
+
+    def test_post_enforces_strict_http_body_framing(self):
+        valid = json.dumps({'model': 'Chat-9B-4bit'}).encode()
+        bad_cases = [
+            ('duplicate_same_cl', [f'Content-Length: {len(valid)}'.encode(), f'Content-Length: {len(valid)}'.encode()], valid),
+            ('duplicate_diff_cl', [f'Content-Length: {len(valid)}'.encode(), b'Content-Length: 99'], valid),
+            ('empty_te', [b'Transfer-Encoding:', f'Content-Length: {len(valid)}'.encode()], valid),
+            ('chunked_te', [b'Transfer-Encoding: chunked'], b'0\r\n\r\n'),
+            ('plus_cl', [f'Content-Length: +{len(valid)}'.encode()], valid),
+            ('negative_cl', [b'Content-Length: -1'], b''),
+            ('underscore_cl', [b'Content-Length: 1_0'], b'0123456789'),
+            ('empty_cl', [b'Content-Length: '], b''),
+            ('non_ascii_cl', [b'Content-Length: \xb2'], b'{}'),
+        ]
+        for label, headers, body in bad_cases:
+            with self.subTest(case=label):
+                status, parsed = self._raw_post('/v1/chat/completions', headers, body)
+                self.assertEqual((status, parsed['error']['code']), (400, 'invalid_body'), (label, status, parsed))
+        status, parsed = self._raw_post('/v1/chat/completions', [b'Content-Length: 99999999'], b'')
+        self.assertEqual((status, parsed['error']['code']), (413, 'body_too_large'))
+        # Truncated short read must never be forwarded to upstream.
+        self._raw_post('/v1/chat/completions', [f'Content-Length: {len(valid) + 20}'.encode()], valid, half_close=True)
+        self.assertEqual(self.forwarded(), 0)
+
     def test_front_door_requires_one_key_source(self):
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):

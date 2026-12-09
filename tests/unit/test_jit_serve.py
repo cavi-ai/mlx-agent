@@ -1376,3 +1376,166 @@ class JITServingTests(unittest.TestCase):
             self.assertEqual(self.request('GET', '/v1/models')[0], 200)
         finally:
             self.port = previous
+
+
+class HttpFramingAndRelayTests(unittest.TestCase):
+    @staticmethod
+    def _raw_post(port, path, header_lines, body=b'', half_close=False):
+        import socket
+        with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+            lines = [
+                f'POST {path} HTTP/1.1'.encode('latin-1'),
+                f'Host: 127.0.0.1:{port}'.encode('latin-1'),
+                *header_lines,
+                b'Connection: close',
+                b'',
+                b'',
+            ]
+            sock.sendall(b'\r\n'.join(lines) + body)
+            if half_close:
+                sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while chunk := sock.recv(4096):
+                chunks.append(chunk)
+        raw = b''.join(chunks)
+        if not raw:
+            return None, None
+        head, _, payload = raw.partition(b'\r\n\r\n')
+        status = int(head.split(b' ', 2)[1])
+        return status, json.loads(payload) if payload else None
+
+    def test_client_closed_returns_false_on_blocking_io_error(self):
+        import socket
+        from mlx_agent.http_relay import client_closed
+
+        server_sock, peer_sock = socket.socketpair()
+        self.addCleanup(server_sock.close)
+        self.addCleanup(peer_sock.close)
+        server_sock.setblocking(False)
+        # Open idle peer raises BlockingIOError on non-blocking MSG_PEEK; must not report closed.
+        self.assertFalse(client_closed(server_sock))
+        peer_sock.sendall(b'x')
+        self.assertFalse(client_closed(server_sock))
+        peer_sock.close()
+        server_sock.recv(1)
+        self.assertTrue(client_closed(server_sock))
+
+        class _ResetSocket:
+            def recv(self, *_args):
+                raise ConnectionResetError('peer reset')
+
+        self.assertTrue(client_closed(_ResetSocket()))
+
+    def test_read_bounded_body_enforces_strict_rfc9112_rules(self):
+        import email.message
+        import io
+        from mlx_agent.http_relay import BodyFramingError, BodyTooLargeError, read_bounded_body
+
+        def headers(*pairs):
+            msg = email.message.Message()
+            for name, value in pairs:
+                msg.add_header(name, value)
+            return msg
+
+        self.assertEqual(read_bounded_body(headers(), io.BytesIO(b''), 64), b'')
+        self.assertEqual(read_bounded_body(headers(('Content-Length', '0')), io.BytesIO(b''), 64), b'')
+        self.assertEqual(read_bounded_body(headers(('Content-Length', '2')), io.BytesIO(b'{}'), 64), b'{}')
+
+        bad_headers = [
+            ('empty_te', [('Transfer-Encoding', ''), ('Content-Length', '2')]),
+            ('chunked_te', [('Transfer-Encoding', 'chunked')]),
+            ('duplicate_same_cl', [('Content-Length', '2'), ('Content-Length', '2')]),
+            ('duplicate_diff_cl', [('Content-Length', '2'), ('Content-Length', '5')]),
+            ('empty_cl', [('Content-Length', '')]),
+            ('plus_cl', [('Content-Length', '+2')]),
+            ('negative_cl', [('Content-Length', '-1')]),
+            ('underscore_cl', [('Content-Length', '1_0')]),
+            ('arabic_indic_digit_cl', [('Content-Length', '\u0665')]),
+            ('superscript_digit_cl', [('Content-Length', '\u00b2')]),
+            ('comma_list_cl', [('Content-Length', '2, 2')]),
+        ]
+        for label, pairs in bad_headers:
+            with self.subTest(case=label):
+                with self.assertRaises(BodyFramingError) as exc:
+                    read_bounded_body(headers(*pairs), io.BytesIO(b'0123456789'), 64)
+                self.assertEqual((exc.exception.status, exc.exception.code), (400, 'invalid_body'))
+
+        with self.assertRaises(BodyTooLargeError) as exc:
+            read_bounded_body(headers(('Content-Length', '65')), io.BytesIO(b'x' * 65), 64)
+        self.assertEqual((exc.exception.status, exc.exception.code), (413, 'body_too_large'))
+
+        with self.assertRaises(BodyTooLargeError) as exc:
+            read_bounded_body(headers(('Content-Length', '9' * 5000)), io.BytesIO(b''), 64)
+        self.assertEqual((exc.exception.status, exc.exception.code), (413, 'body_too_large'))
+
+        with self.assertRaises(BodyFramingError) as exc:
+            read_bounded_body(headers(('Content-Length', '10')), io.BytesIO(b'12345'), 64)
+        self.assertEqual((exc.exception.status, exc.exception.code), (400, 'invalid_body'))
+
+    def test_gateway_and_task_handlers_enforce_strict_http_body_framing(self):
+        from mlx_agent.task_serve import TaskServer
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        model = root / 'model'
+        model.mkdir()
+        (model / 'config.json').write_text('{}')
+        (model / 'model.safetensors').write_bytes(b'x')
+        common = {
+            'memory_state_dir': str(root / 'memory'),
+            'compute_state_dir': str(root / 'compute'),
+            'model': str(model),
+            'local_path': str(model),
+            'fingerprint': model_fingerprint(model),
+            'control_token': 'test-control-token',
+            'worker_argv': [sys.executable, '-c', 'pass'],
+            'max_tokens': 128,
+        }
+        jit_server = make_server(dict(common), port=0)
+        jit_thread = threading.Thread(target=jit_server.serve_forever, daemon=True)
+        jit_thread.start()
+        self.addCleanup(jit_thread.join, 2)
+        self.addCleanup(jit_server.server_close)
+        self.addCleanup(jit_server.controller.close)
+        self.addCleanup(jit_server.shutdown)
+
+        task_config = dict(common, runtime='tasks', jit=True, port=0, task_kinds=['embedding'],
+                           task_state_dir=str(root / 'tasks'), state_path=str(root / 'task-state.json'))
+        task_server = TaskServer(('127.0.0.1', 0), task_config)
+        task_thread = threading.Thread(target=task_server.serve_forever, daemon=True)
+        task_thread.start()
+        self.addCleanup(task_thread.join, 2)
+        self.addCleanup(task_server.server_close)
+        self.addCleanup(task_server.controller.close)
+        self.addCleanup(task_server.shutdown)
+
+        control = b'Authorization: Bearer test-control-token'
+        bad_cases = [
+            ('duplicate_same_cl', [control, b'Content-Length: 2', b'Content-Length: 2'], b'{}'),
+            ('duplicate_diff_cl', [control, b'Content-Length: 2', b'Content-Length: 5'], b'{}'),
+            ('empty_te', [control, b'Transfer-Encoding:', b'Content-Length: 2'], b'{}'),
+            ('plus_cl', [control, b'Content-Length: +2'], b'{}'),
+            ('negative_cl', [control, b'Content-Length: -1'], b''),
+            ('underscore_cl', [control, b'Content-Length: 1_0'], b'0123456789'),
+            ('empty_cl', [control, b'Content-Length: '], b''),
+            ('non_ascii_cl', [control, b'Content-Length: \xb2'], b'{}'),
+        ]
+        for name, server in (('jit', jit_server), ('task', task_server)):
+            port = server.server_port
+            for label, headers, body in bad_cases:
+                with self.subTest(gateway=name, case=label):
+                    status, parsed = self._raw_post(port, '/_mlx/unload', headers, body)
+                    self.assertEqual((status, parsed['error']['code']), (400, 'invalid_body'), (name, label, status, parsed))
+            with self.subTest(gateway=name, case='oversized'):
+                status, parsed = self._raw_post(port, '/_mlx/unload', [control, b'Content-Length: 99999999'], b'')
+                self.assertEqual((status, parsed['error']['code']), (413, 'body_too_large'))
+            with self.subTest(gateway=name, case='truncated_short_read'):
+                with mock.patch.object(server.controller, 'unload', wraps=server.controller.unload) as spy:
+                    status, parsed = self._raw_post(port, '/_mlx/unload', [control, b'Content-Length: 20'], b'{}', half_close=True)
+                    spy.assert_not_called()
+                    if name == 'task':
+                        self.assertEqual((status, parsed['error']['code']), (400, 'invalid_body'))
+            with self.subTest(gateway=name, case='omitted_cl_still_defaults_to_zero'):
+                status, parsed = self._raw_post(port, '/_mlx/unload', [control], b'')
+                self.assertEqual(status, 200, (name, status, parsed))

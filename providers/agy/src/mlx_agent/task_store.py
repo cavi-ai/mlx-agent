@@ -224,11 +224,13 @@ class TaskStore:
         if len(entries) > MAX_INPUT_FILES:
             raise TaskError("too_many_inputs", "Conditioning inputs are limited to 16 files per job.")
         staged = []
+        cleanup_items = []
         try:
             remaining = MAX_INPUT_BYTES
             for name, index, source, media in entries:
                 item = self.stage_input(source, media, byte_limit=remaining)
                 staged.append(item)
+                cleanup_items.append(item)
                 remaining -= item["reference"]["bytes"]
             if staged:
                 first = staged[0]
@@ -238,7 +240,9 @@ class TaskStore:
                 identifier = str(uuid4())
                 directory = self._ensure_artifact_root() / (".staging-" + identifier)
                 directory.mkdir(mode=0o700)
+                ensure_private(directory)
                 first = {"id": identifier, "staging_directory": str(directory)}
+                cleanup_items.append(first)
             references = {}
             paths = {}
             for number, ((name, index, _, _), item) in enumerate(zip(entries, staged)):
@@ -256,7 +260,7 @@ class TaskStore:
             first.update(references=references, paths=paths)
             return first
         except BaseException:
-            for item in staged:
+            for item in cleanup_items:
                 self.discard_staged_input(item)
             raise
 

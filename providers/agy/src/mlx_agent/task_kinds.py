@@ -300,11 +300,13 @@ def _plan_separation(model, parameters, output, media, directory):
 
 
 def _run_separation(plan, **options):
-    result = run_separate(plan, **options)
     if plan["part"] == "rest":
-        Path(plan["out"]).unlink(missing_ok=True)
-        result.update(path=plan["rest"], rest=None)
-    return {**result, "part": plan["part"]}
+        try:
+            result = run_separate(plan, **options)
+        finally:
+            Path(plan["out"]).unlink(missing_ok=True)
+        return {**result, "part": "rest", "path": plan["rest"], "rest": None}
+    return {**run_separate(plan, **options), "part": plan["part"]}
 
 
 def _plan_speak(model, parameters, output, media, directory):

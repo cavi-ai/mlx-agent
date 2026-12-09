@@ -1426,6 +1426,16 @@ class HttpFramingAndRelayTests(unittest.TestCase):
 
         self.assertTrue(client_closed(_ResetSocket()))
 
+    def test_content_length_accepts_http_optional_whitespace(self):
+        from http.client import parse_headers
+        from io import BytesIO
+        from mlx_agent.http_relay import read_bounded_body
+
+        headers = parse_headers(BytesIO(b"Content-Length: 2 \t\r\n\r\n"))
+        body = BytesIO(b"{}next")
+        self.assertEqual(read_bounded_body(headers, body, 2), b"{}")
+        self.assertEqual(body.read(), b"next")
+
     def test_read_bounded_body_enforces_strict_rfc9112_rules(self):
         import email.message
         import io
@@ -1447,6 +1457,8 @@ class HttpFramingAndRelayTests(unittest.TestCase):
             ('duplicate_same_cl', [('Content-Length', '2'), ('Content-Length', '2')]),
             ('duplicate_diff_cl', [('Content-Length', '2'), ('Content-Length', '5')]),
             ('empty_cl', [('Content-Length', '')]),
+            ('internal_space', [('Content-Length', '1 0')]),
+            ('vertical_tab', [('Content-Length', '2\v')]),
             ('plus_cl', [('Content-Length', '+2')]),
             ('negative_cl', [('Content-Length', '-1')]),
             ('underscore_cl', [('Content-Length', '1_0')]),

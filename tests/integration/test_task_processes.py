@@ -51,6 +51,8 @@ if args[0].endswith("separate_runner.py"):
             with wave.open(parts[name], "wb") as output:
                 output.setparams((1, 2, 8000, 2000, "NONE", "not compressed"))
                 output.writeframes(frame * 2000)
+            if behavior == "fail-after-stem" and name == "path":
+                sys.exit(1)
     print(json.dumps({**parts, "sample_rate": 8000, "audio_seconds": .25, "seconds": .1}))
 elif "--audio" in args:
     while behavior == "hold-transcription" and not (model.parent / "release-transcription").exists():
@@ -265,6 +267,14 @@ class TaskProcessTests(unittest.TestCase):
         self.assertEqual(result["state"], "succeeded", result)
         evidence = task_result(task["id"], self.state)["result"]
         self.assertEqual(evidence["words"], [{"word": "original", "start": .0, "end": .1}])
+
+    def test_failed_rest_separation_removes_the_unrequested_stem(self):
+        task = self.start("source_separation", "fail-after-stem", extra={"part": "rest"})
+        result = self.wait_for(lambda: self.terminal(task["id"]))
+        self.assertEqual(result["state"], "failed", result)
+        directory = self.state / "artifacts" / task["id"]
+        self.assertTrue(directory.is_dir())
+        self.assertFalse((directory / "stem.wav").exists())
 
     def test_separation_publishes_only_the_requested_part(self):
         for part, frame in (("stem", b"\x00\x01"), ("rest", b"\x00\x02")):

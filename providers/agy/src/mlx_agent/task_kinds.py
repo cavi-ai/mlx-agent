@@ -19,6 +19,7 @@ from .inference_runner import InferenceError
 from .music import plan_music, run_music, validate_parameters as validate_music
 from .mesh import MeshError, plan_mesh, run_mesh, validate_bbox, validate_glb
 from .segment import plan_segment, run_segment
+from .separate import plan_separate, run_separate
 from .speak import plan_speak, run_speak
 from .task_contracts import (MEDIA_REQUEST_SCHEMA, MEDIA_RUN_SCHEMA, REQUEST_SCHEMA, RUN_SCHEMA, TaskError,
                              absolute_path, encoded, finite_number)
@@ -140,9 +141,22 @@ def _validate_music(parameters):
 
 
 def _validate_transcribe(parameters):
-    _require_keys(parameters, ("audio_path",), ("language",), "Transcription parameters need audio_path and optional language.")
+    _require_keys(parameters, ("audio_path",), ("language", "words"),
+                  "Transcription parameters need audio_path and optional language and words.")
     _require_absolute(parameters, "audio_path")
     _require_string(parameters, "language")
+    if "words" in parameters and not isinstance(parameters["words"], bool):
+        raise _invalid("words must be true or false.")
+    return parameters
+
+
+def _validate_separation(parameters):
+    _require_keys(parameters, ("audio_path",), ("part", "prompt"),
+                  "Separation parameters need audio_path and optional part and prompt.")
+    _require_absolute(parameters, "audio_path")
+    _require_string(parameters, "prompt")
+    if parameters.get("part", "stem") not in ("stem", "rest"):
+        raise _invalid("part must be stem or rest.")
     return parameters
 
 
@@ -272,7 +286,25 @@ def _plan_music(model, parameters, output, media, directory):
 
 
 def _plan_transcribe(model, parameters, output, media, directory):
-    return plan_transcribe(model, media, **_options(parameters, ("language",)))
+    return plan_transcribe(model, media, **_options(parameters, ("language", "words")))
+
+
+def _plan_separation(model, parameters, output, media, directory):
+    part, prompt = parameters.get("part", "stem"), parameters.get("prompt")
+    if part == "stem":
+        plan = plan_separate(model, media, output, prompt=prompt)
+    else:
+        # One run writes both parts; the rest is published and the stem is removed after the run.
+        plan = plan_separate(model, media, str(Path(directory) / "stem.wav"), rest=output, prompt=prompt)
+    return {**plan, "part": part}
+
+
+def _run_separation(plan, **options):
+    result = run_separate(plan, **options)
+    if plan["part"] == "rest":
+        Path(plan["out"]).unlink(missing_ok=True)
+        result.update(path=plan["rest"], rest=None)
+    return {**result, "part": plan["part"]}
 
 
 def _plan_speak(model, parameters, output, media, directory):
@@ -367,6 +399,9 @@ KINDS: Dict[str, TaskKind] = {kind.name: kind for kind in (
              output="output.wav", output_check=_wav_check("Music generation")),
     TaskKind("transcribe", "transcribe/1", False, _validate_transcribe, _plan_transcribe,
              lambda plan, **options: run_transcribe(plan, **options), input_field="audio_path", input_media="audio"),
+    TaskKind("source_separation", "separate/1", False, _validate_separation, _plan_separation, _run_separation,
+             input_field="audio_path", input_media="audio", output="output.wav",
+             output_check=_wav_check("Source separation")),
     TaskKind("speak", "speak/1", False, _validate_speak, _plan_speak, lambda plan, **options: run_speak(plan, **options),
              output="output.wav", output_check=_wav_check("Speech synthesis")),
     TaskKind("image_generation", "generate/1", False, _validate_image_generation, _plan_image_generation,

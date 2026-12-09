@@ -55,14 +55,22 @@
       "required": ["schema", "kind", "model_path", "parameters"],
       "properties": {
         "schema": {"const": "task-request/2"},
-        "kind": {"enum": ["transcribe", "speak", "image_generation", "image_understanding", "video_generation", "video_understanding", "mesh_generation", "embedding"]},
+        "kind": {"enum": ["transcribe", "source_separation", "speak", "image_generation", "image_understanding", "video_generation", "video_understanding", "mesh_generation", "embedding"]},
         "model_path": {"type": "string", "pattern": "^/[^\\u0000-\\u001f]*$"},
         "parameters": {"type": "object"}
       },
       "allOf": [
         {"if": {"properties": {"kind": {"const": "transcribe"}}}, "then": {"properties": {"parameters": {
           "type": "object", "additionalProperties": false, "required": ["audio_path"],
-          "properties": {"audio_path": {"type": "string", "pattern": "^/[^\\u0000-\\u001f]*$"}, "language": {"type": "string"}}
+          "properties": {"audio_path": {"type": "string", "pattern": "^/[^\\u0000-\\u001f]*$"}, "language": {"type": "string"}, "words": {"type": "boolean"}}
+        }}}},
+        {"if": {"properties": {"kind": {"const": "source_separation"}}}, "then": {"properties": {"parameters": {
+          "type": "object", "additionalProperties": false, "required": ["audio_path"],
+          "properties": {
+            "audio_path": {"type": "string", "pattern": "^/[^\\u0000-\\u001f]*$"},
+            "part": {"enum": ["stem", "rest"]},
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 500}
+          }
         }}}},
         {"if": {"properties": {"kind": {"const": "speak"}}}, "then": {"properties": {"parameters": {
           "type": "object", "additionalProperties": false, "required": ["text"],

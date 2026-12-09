@@ -439,7 +439,7 @@ worker.close()
     def test_exited_child_ends_readiness_wait_without_waiting_for_full_deadline(self):
         with patch.object(serve.os, "waitpid", return_value=(42, 256)), patch.object(serve.urllib.request, "build_opener") as opener:
             self.assertFalse(serve._default_readiness("http://127.0.0.1:8084/v1/models", 900, child_pid=42))
-            opener.assert_not_called()
+            opener.return_value.open.assert_not_called()
 
 
 if __name__ == "__main__":

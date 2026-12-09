@@ -25,11 +25,12 @@ class DefaultHFCacheTests(unittest.TestCase):
             ({"HUGGINGFACE_HUB_CACHE": "/legacy", "HF_HOME": "/home"}, "/legacy"),
             ({"HF_HOME": "/home", "XDG_CACHE_HOME": "/xdg"}, "/home/hub"),
             ({"XDG_CACHE_HOME": "/xdg"}, "/xdg/huggingface/hub"),
-            ({}, str(Path.home() / ".cache/huggingface/hub")),
+            ({}, None),
         ]
         for environment, expected in cases:
             with self.subTest(environment=environment), patch.dict("os.environ", environment, clear=True):
-                self.assertEqual(default_hf_cache(), Path(expected))
+                # Without HOME the home directory comes from the user database, not the caller's HOME.
+                self.assertEqual(default_hf_cache(), Path(expected or Path.home() / ".cache/huggingface/hub"))
 
 
 def _hf_repo(root, name, blob_bytes=b"weights", dangling=False):

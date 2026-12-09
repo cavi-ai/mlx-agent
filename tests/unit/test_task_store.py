@@ -30,6 +30,30 @@ class TaskStoreTests(unittest.TestCase):
         return self.store.transition(task["id"], ("starting",), {
             "state": "running", "execution": {"pid": 43, "identity": "worker"}})
 
+    def test_failed_staging_check_preserves_unexpected_contents(self):
+        def fail_staging_check(path, *args, **kwargs):
+            if path.name.startswith(".staging-"):
+                (path / "unexpected").write_bytes(b"preserve")
+                raise OSError("cannot read staging metadata")
+            return ensure_private(path, *args, **kwargs)
+
+        with patch("mlx_agent.task_store.ensure_private", side_effect=fail_staging_check):
+            with self.assertRaisesRegex(OSError, "cannot read staging metadata"):
+                self.store.stage_inputs({"kind": "video_generation", "parameters": {}})
+        entries = list((self.store.root / "artifacts").glob(".staging-*/unexpected"))
+        self.assertEqual([path.read_bytes() for path in entries], [b"preserve"])
+
+    def test_empty_staging_is_removed_if_private_metadata_check_fails(self):
+        def fail_staging_check(path, *args, **kwargs):
+            if path.name.startswith(".staging-"):
+                raise OSError("cannot read staging metadata")
+            return ensure_private(path, *args, **kwargs)
+
+        with patch("mlx_agent.task_store.ensure_private", side_effect=fail_staging_check):
+            with self.assertRaisesRegex(OSError, "cannot read staging metadata"):
+                self.store.stage_inputs({"kind": "video_generation", "parameters": {}})
+        self.assertEqual(list((self.store.root / "artifacts").glob(".staging-*")), [])
+
     def test_read_does_not_create_store(self):
         self.assertEqual(self.store.list(20), [])
         with self.assertRaises(TaskError):

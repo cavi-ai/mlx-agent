@@ -363,7 +363,10 @@ class MemoryRegistry:
                             'The minimum job memory does not fit available system headroom.', details)
             # A fitting shared budget can leave a partial controller margin.
             grant = max(minimum, capacity - overhead_bytes) if limit_bytes is None else capacity
-            amount = grant - resident if row['phase'] == 'resident' else grant
+            # A cap is the job's declared need. Without one the job reserves its estimate;
+            # the remaining capacity bounds its allocator without excluding jobs that fit beside it.
+            need = minimum if limit_bytes is None else grant
+            amount = need - resident if row['phase'] == 'resident' else need
             if probe is not None:
                 required = amount + other_reserved + headroom
                 details.update(required_available_bytes=required, headroom_bytes=headroom)
@@ -372,17 +375,13 @@ class MemoryRegistry:
                         'The job memory ceiling does not fit available system headroom.', details)
             details['controller_headroom_bytes'] = capacity - grant
             details['effective_grant_bytes'] = grant
+            details['reserved_execution_bytes'] = need
             if diagnostics is not None:
                 diagnostics.update(details)
-            row['execution_bytes'] = grant
+            # Observed growth consumes this reservation instead of adding to it.
+            row['execution_bytes'] = need
             row['reserved_bytes'] = amount
             return grant
-
-    def shared_execution_enabled(self):
-        """Sharing is opt-in through the existing host memory budget."""
-        from .memory_budget import read_policy
-        with self._locked():
-            return read_policy(self.root) is not None
 
     def inspect(self):
         """Inspect existing state without creating, pruning or rewriting it."""

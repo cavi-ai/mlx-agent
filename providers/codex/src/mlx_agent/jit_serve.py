@@ -125,8 +125,9 @@ class ModelWorker:
         if not isinstance(defaults, dict) or set(defaults) - {'system_prompt', 'temperature', 'top_p'}:
             raise ValueError('Invalid request defaults.')
         self.request_defaults = inference_defaults.validate(defaults.get('system_prompt'), defaults.get('temperature'), defaults.get('top_p'))
+        # Cold and resident memory admission decide whether this model runs beside others.
         self.execution = ExecutionAdmission("serve:" + config.get("model", config["local_path"]), config.get("compute_state_dir"),
-            shared=lambda: self.memory_registry.shared_execution_enabled())
+            shared=True)
         self.worker_group = None
         self.worker_identity = None
         self.worker_birth_identity = None
@@ -164,6 +165,8 @@ class ModelWorker:
         self.growth_bytes = 0
         self.memory_materialized = False
         self.memory_transition_blocked = False
+        # Only a job admitted under a route cap is stopped for exceeding its own reservation.
+        self.execution_capped = False
 
     def _persist(self):
         state_path = self.config.get("state_path")
@@ -872,7 +875,8 @@ class ModelWorker:
                     return False
                 self.model_state = "unloading"
         try:
-            with ComputeLease("idle-unload:" + self.config.get("model", self.config["local_path"]), self.config.get("compute_state_dir")):
+            with ComputeLease("idle-unload:" + self.config.get("model", self.config["local_path"]),
+                              self.config.get("compute_state_dir"), shared=True):
                 self._finish_unload(reason)
         except ComputeBusy:
             with self.condition:
@@ -897,7 +901,7 @@ class ModelWorker:
         if budget is None:
             return
         allocation = budget.get('allocations', {}).get(self.memory_token, {})
-        ceiling = allocation.get('execution_bytes')
+        ceiling = allocation.get('execution_bytes') if self.execution_capped else None
         job_breach = ceiling is not None and allocation.get('observed_bytes', 0) > ceiling
         if budget.get('status') == 'unavailable' or not budget.get('within_budget', False) or job_breach:
             with self.condition:

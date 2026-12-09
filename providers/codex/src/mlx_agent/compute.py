@@ -1,6 +1,12 @@
-"""Persisted host ownership: exclusive operations and shared served executions."""
+"""Persisted host ownership.
+
+Model jobs whose memory need is reserved in the host memory registry hold shared
+ownership: memory admission decides whether they run beside each other. Exclusive
+ownership is for operations without a memory reservation.
+"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -286,7 +292,54 @@ class ComputeLease:
                     self.host_descriptor = None
 
 
+def model_memory_need(model_path, argv=()):
+    """Estimated memory of one model job from its weights, or None when they cannot be measured."""
+    from .memory_policy import reservation, validate
+    if not isinstance(model_path, str) or not model_path:
+        return None
+    try:
+        return reservation(validate(None), {"local_path": model_path, "worker_argv": list(argv)})
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+@contextmanager
+def reserved_memory(root, model_path, need, argv=()):
+    """Hold one model job's estimated memory in the host registry until the job ends.
+
+    The reservation is charged at its estimate; it binds no worker, so a caller's
+    short-lived helper processes never enter process-family accounting.
+    """
+    from .jit_serve import available_memory_bytes
+    from .memory_policy import model_key
+    from .residency import MemoryAdmissionError, MemoryRegistry
+    registry = MemoryRegistry(root)
+    key = secrets.token_hex(16)
+    registry.reserve(key, model_key({"local_path": model_path, "worker_argv": list(argv)}), need["reserve_bytes"],
+                     need["workspace_bytes"], 0, available_memory_bytes, growth_bytes=need["growth_bytes"])
+    yield
+    # A failed job keeps its reservation; pruning removes it once its owner has exited.
+    try:
+        registry.release(key)
+    except MemoryAdmissionError:
+        pass  # Pruning also removes it after this process exits.
+
+
+def admitted_run(operation, launch, plan, **kwargs):
+    """Run one model job beside other jobs when its estimated memory fits beside theirs.
+
+    A job whose weights cannot be measured has no estimate and holds the host alone.
+    """
+    need = model_memory_need(plan.get("model"), plan.get("argv", ()))
+    with ComputeLease(operation, shared=need is not None) as lease:
+        if need is None:
+            return launch(plan, **kwargs)
+        with reserved_memory(lease.root, plan["model"], need, plan.get("argv", ())):
+            return launch(plan, **kwargs)
+
+
 def guarded_start(operation, launch, *args, **kwargs):
+    """Start a detached job without a memory reservation; it owns the host until it exits."""
     with ComputeLease(operation) as lease:
         observed_conversion = operation == "convert" and bool(args and args[0].get("require_completion"))
         if observed_conversion:
@@ -323,7 +376,7 @@ class ExecutionAdmission:
                     if self.users:
                         self.users += 1
                         return
-                    lease = ComputeLease(self.operation, self.root, shared=self.shared() if callable(self.shared) else self.shared)
+                    lease = ComputeLease(self.operation, self.root, shared=self.shared)
                     try:
                         lease.__enter__()
                     except ComputeBusy:

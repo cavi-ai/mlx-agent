@@ -184,8 +184,10 @@ python3 scripts/mlx-agent task verify-model --id TASK_UUID --json
 ```
 
 Replace `TASK_UUID` with the returned `data.task.id`. Start captures the request
-privately before returning. The task supervisor uses the existing host compute
-lease: busy compute becomes a retained, actionable failure; tasks do not queue.
+privately before returning. The task supervisor reserves the model's memory
+estimate and holds a shared host compute lease, so tasks run beside other model
+jobs that fit. An exclusive host owner or an estimate that does not fit becomes
+a retained, actionable failure; tasks do not queue.
 Status and history never launch inference. History is newest first, accepts a
 limit of 1–100, and reports `has_more` when additional records exceed the limit
 or response size bound. `list --active` applies both limits after filtering

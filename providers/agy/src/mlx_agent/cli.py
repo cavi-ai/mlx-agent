@@ -2390,7 +2390,7 @@ def _add_convert_arguments(parser):
 
 
 def _run_convert(arguments):
-    from .compute import ComputeBusy
+    from .compute import ComputeBusy, admitted_run
     from .convert import ConvertError, plan_convert, plan_gguf_convert, start_convert, status_convert
     from .decide import plan_decide, run_decide
     from .describe import plan_describe, run_describe
@@ -2405,6 +2405,7 @@ def _run_convert(arguments):
     from .transcribe import plan_transcribe, run_transcribe
     from .video import plan_video, run_video
     from .mesh import plan_mesh, run_mesh
+    from .residency import MemoryAdmissionError
     operation = "convert-{0}".format(arguments.convert_command)
 
     def served_or_local(verb, runner, plan, out):
@@ -2415,8 +2416,7 @@ def _run_convert(arguments):
         if service is not None:
             return served.run(service, kind, parameters, None if out is None else str(Path(out).expanduser()),
                               arguments.timeout)
-        from .compute import guarded_start
-        return guarded_start(verb, runner, plan, timeout=arguments.timeout)
+        return admitted_run(verb, runner, plan, timeout=arguments.timeout)
 
     try:
         if arguments.convert_command == "status":
@@ -2429,8 +2429,7 @@ def _run_convert(arguments):
             if not 1 <= arguments.timeout <= 3600:
                 raise ValueError("--timeout must be 1..3600 seconds")
             plan = plan_transcribe(arguments.path, arguments.audio, language=arguments.language, words=arguments.words)
-            from .compute import guarded_start
-            result = guarded_start("transcribe", run_transcribe, plan, timeout=arguments.timeout)
+            result = admitted_run("transcribe", run_transcribe, plan, timeout=arguments.timeout)
             human = result["text"]
             if arguments.words and not arguments.json:
                 lines = ["{start:.3f}s - {end:.3f}s  {word}".format(**word) for word in result["words"]]
@@ -2443,16 +2442,14 @@ def _run_convert(arguments):
                 raise ValueError("--timeout must be 1..7200 seconds")
             plan = plan_separate(arguments.path, arguments.audio, arguments.out, rest=arguments.rest,
                                  prompt=arguments.prompt)
-            from .compute import guarded_start
-            result = guarded_start("separate", run_separate, plan, timeout=arguments.timeout)
+            result = admitted_run("separate", run_separate, plan, timeout=arguments.timeout)
             return _emit_serve_result(
                 ResultEnvelope.ok(operation, result), arguments.json, human=result["path"],
             )
         if arguments.convert_command == "decide":
             if not 1 <= arguments.timeout <= 3600:
                 raise ValueError("--timeout must be 1..3600 seconds")
-            from .compute import guarded_start
-            result = guarded_start("decide", run_decide, plan_decide(arguments.path, arguments.request), timeout=arguments.timeout)
+            result = admitted_run("decide", run_decide, plan_decide(arguments.path, arguments.request), timeout=arguments.timeout)
             return _emit_serve_result(
                 ResultEnvelope.ok(operation, result), arguments.json, human=json.dumps(result["answers"], indent=2),
             )
@@ -2464,8 +2461,7 @@ def _run_convert(arguments):
                                  images=arguments.image)
             if arguments.image:
                 # Served endpoints take no reference images, so a referenced render runs in its own process.
-                from .compute import guarded_start
-                result = guarded_start("generate", run_generate, plan, timeout=arguments.timeout)
+                result = admitted_run("generate", run_generate, plan, timeout=arguments.timeout)
             else:
                 result = served_or_local("generate", run_generate, plan, arguments.out)
             return _emit_serve_result(ResultEnvelope.ok(operation, result), arguments.json, human=result["path"])
@@ -2481,8 +2477,7 @@ def _run_convert(arguments):
                               tracks=arguments.track)
             if arguments.task != "text2music":
                 # Served endpoints take text2music jobs only, so a cover, repaint or complete runs in its own process.
-                from .compute import guarded_start
-                result = guarded_start("music", run_music, plan, timeout=arguments.timeout)
+                result = admitted_run("music", run_music, plan, timeout=arguments.timeout)
             else:
                 result = served_or_local("music", run_music, plan, arguments.out)
             return _emit_serve_result(ResultEnvelope.ok(operation, result), arguments.json, human=result["path"])
@@ -2493,8 +2488,7 @@ def _run_convert(arguments):
                                 duration=arguments.duration, key=arguments.key,
                                 time_signature=arguments.time_signature, language=arguments.language,
                                 temperature=arguments.temperature)
-            from .compute import guarded_start
-            result = guarded_start("compose", run_compose, plan, timeout=arguments.timeout)
+            result = admitted_run("compose", run_compose, plan, timeout=arguments.timeout)
             return _emit_serve_result(ResultEnvelope.ok(operation, result), arguments.json, human=result["caption"])
         if arguments.convert_command == "speak":
             if not 1 <= arguments.timeout <= 7200:
@@ -2511,8 +2505,7 @@ def _run_convert(arguments):
                                  fps=arguments.fps, max_pixels=arguments.max_pixels)
             if plan["input"]["kind"] == "text":
                 # Served endpoints take image and video tasks; a text prompt runs locally.
-                from .compute import guarded_start
-                result = guarded_start("describe", run_describe, plan, timeout=arguments.timeout)
+                result = admitted_run("describe", run_describe, plan, timeout=arguments.timeout)
             else:
                 result = served_or_local("describe", run_describe, plan, None)
             return _emit_serve_result(ResultEnvelope.ok(operation, result), arguments.json, human=result["text"])
@@ -2597,6 +2590,10 @@ def _run_convert(arguments):
         )
     except ComputeBusy as error:
         result = ResultEnvelope.fail(operation, "compute_busy", str(error), "Stop the owning model operation before retrying.")
+    except MemoryAdmissionError as error:
+        result = ResultEnvelope.fail(operation, error.code, str(error),
+                                     "Retry after a running model job finishes or an idle model unloads.",
+                                     data={"memory": error.details})
     except (ConvertError, GGUFError, InferenceError) as error:
         result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation)
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:

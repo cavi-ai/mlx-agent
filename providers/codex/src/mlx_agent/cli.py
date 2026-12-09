@@ -1122,6 +1122,8 @@ def _add_serve_arguments(parser):
     discover = actions.add_parser("discover", help="find engine services across registered and live receipt locations")
     discover.add_argument("--receipts-dir", action="append", default=[])
     discover.add_argument("--json", action="store_true")
+    from .ssd_moe_cli import add_inspect_ssd_moe_subcommand
+    add_inspect_ssd_moe_subcommand(actions)
 
 
 def _splash_memory_or_off(value):
@@ -1265,6 +1267,9 @@ def _run_tailnet(arguments):
 def _run_serve(arguments):
     if arguments.serve_command == "tailnet":
         return _run_tailnet(arguments)
+    if arguments.serve_command == "inspect-ssd-moe":
+        from .ssd_moe_cli import run_inspect_ssd_moe
+        return run_inspect_ssd_moe(arguments)
     from .serve import (
         ServeError, configure_serve_memory, reclaim_serve_cache, default_model_present, load_recipes, plan_start, resolve_serve_runtime,
         start_serve, status_serve, stop_serve, unload_serve, wired_port_claim,

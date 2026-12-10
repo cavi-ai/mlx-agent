@@ -16,9 +16,12 @@ POLL_SECONDS = 0.5
 DEFAULT_QUEUE_TIMEOUT_SECONDS = 600
 # convert verb -> (task kind, CLI argument names that are task parameters)
 VERBS = {
-    "speak": ("speak", ("text", "voice", "speed", "lang_code")),
+    "speak": ("speak", ("text", "voice", "speed", "lang_code", "ref_audio", "ref_text",
+                        "instruct", "temperature", "top_p", "seed")),
     "music": ("music_generation", ("caption", "lyrics", "duration", "steps", "seed", "bpm", "time_signature",
-                                   "reference", "key", "keep_caption")),
+                                   "reference", "key", "keep_caption", "guidance", "shift", "planner_mode",
+                                   "planner_temp", "language", "lora", "task", "source", "cover_strength",
+                                   "repaint_start", "repaint_end", "tracks")),
     "generate": ("image_generation", ("prompt", "width", "height", "steps", "seed")),
     "video": ("video_generation", ("prompt", "width", "height", "frames", "steps", "seed", "fps", "denoiser_cache",
                                    "cache_memory_mib", "image", "audio", "audio_start")),
@@ -32,10 +35,10 @@ REMEDIATION = {
 
 def execution_limit(kind):
     """Seconds an endpoint lets one job of this kind run: its backend runner's default timeout."""
-    from . import describe, generate, mesh, music, speak, video
+    from . import describe, generate, mesh, music, separate, speak, transcribe, video
     modules = {"speak": speak, "music_generation": music, "image_generation": generate,
                "video_generation": video, "image_understanding": describe, "video_understanding": describe,
-               "mesh_generation": mesh}
+               "mesh_generation": mesh, "source_separation": separate, "transcribe": transcribe}
     return modules[kind].DEFAULT_TIMEOUT_SECONDS
 
 
@@ -59,9 +62,16 @@ def request(verb, arguments):
             parameters["bbox"] = list(arguments.bbox)
     else:
         kind, names = VERBS[verb]
-        parameters = {name: getattr(arguments, name) for name in names}
-        if verb == "music" and not parameters["keep_caption"]:
-            del parameters["keep_caption"]
+        parameters = {name: getattr(arguments, name, None) for name in names}
+        if verb == "music":
+            if not parameters.get("keep_caption"):
+                parameters.pop("keep_caption", None)
+            if parameters.get("task") == "text2music":
+                parameters.pop("task", None)
+            if parameters.get("tracks") is None:
+                cli_tracks = getattr(arguments, "track", None)
+                if cli_tracks:
+                    parameters["tracks"] = list(cli_tracks)
         if verb == "video":
             for name in ("image", "audio"):
                 if parameters[name] is not None:

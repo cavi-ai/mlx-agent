@@ -91,9 +91,55 @@ def _material_atlas(materials, faces):
     return uv, stream.getvalue()
 
 
-def write_glb(path, vertices, faces, colors=None, materials=None):
+def _apply_uv(vertices, faces, uv, colors=None, materials=None, *, per_corner=False):
+    """Preserve indexed vertices when no per-face UV seam split is needed; split only vertices with differing UVs."""
+    uv = np.ascontiguousarray(uv, dtype="<f4")
+    if uv.ndim != 2 or uv.shape[1] != 2 or not np.isfinite(uv).all():
+        raise ValueError("Texture coordinates must be finite two-dimensional UVs.")
+    if not per_corner and len(uv) == len(vertices) and len(uv) != faces.size:
+        return vertices, faces, colors, materials, uv
+    if len(uv) != faces.size:
+        if not per_corner and len(uv) == len(vertices):
+            return vertices, faces, colors, materials, uv
+        raise ValueError("Texture coordinates must have one UV per vertex or per face corner.")
+    references = faces.ravel()
+    if not per_corner and len(uv) == len(vertices) and np.array_equal(references, np.arange(len(vertices), dtype="<u4")):
+        return vertices, faces, colors, materials, uv
+    normalized = np.where(uv == 0, 0.0, uv).astype("<f4")
+    first_uv = np.zeros((len(vertices), 2), dtype="<f4")
+    first_uv[references] = normalized
+    if np.array_equal(first_uv[references], normalized):
+        return vertices, faces, colors, materials, first_uv
+    keys = np.empty((len(references), 3), dtype=np.uint32)
+    keys[:, 0] = references
+    keys[:, 1:] = normalized.view(np.uint32)
+    _, first_idx, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    if len(first_idx) == len(references):
+        return (
+            vertices[references],
+            np.arange(len(references), dtype="<u4").reshape(-1, 3),
+            None if colors is None else colors[references],
+            None if materials is None else materials[references],
+            uv,
+        )
+    order = np.argsort(first_idx, kind="stable")
+    remap = np.empty(len(order), dtype="<u4")
+    remap[order] = np.arange(len(order), dtype="<u4")
+    keep = first_idx[order]
+    kept_verts = references[keep]
+    return (
+        vertices[kept_verts],
+        remap[inverse].reshape(-1, 3),
+        None if colors is None else colors[kept_verts],
+        None if materials is None else materials[kept_verts],
+        uv[keep],
+    )
+
+
+def write_glb(path, vertices, faces, colors=None, materials=None, uv=None):
     """A binary glTF mesh; ``colors`` (V, 3), linear RGB in [0, 1], become the COLOR_0 vertex attribute and
-    ``materials`` (V, 3), linear occlusion, roughness and metallic in [0, 1], become COLOR_1 and a PBR texture."""
+    ``materials`` (V, 3), linear occlusion, roughness and metallic in [0, 1], become COLOR_1 and a PBR texture.
+    Indexed vertices are preserved whenever no per-face UV seam split is required."""
     vertices = np.ascontiguousarray(vertices, dtype="<f4")
     faces = np.ascontiguousarray(faces, dtype="<u4")
     if vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices) or not np.isfinite(vertices).all():
@@ -114,11 +160,15 @@ def write_glb(path, vertices, faces, colors=None, materials=None):
             raise ValueError("Vertex materials must be one occlusion, roughness and metallic value in [0, 1] "
                              "per vertex.")
     image = None
-    if materials is not None:
+    if materials is not None and uv is None:
         uv, image = _material_atlas(materials, faces)
-        references = faces.ravel()
-        vertices, colors, materials = vertices[references], colors[references], materials[references]
-        faces = np.arange(len(references), dtype="<u4").reshape(-1, 3)
+        vertices, faces, colors, materials, uv = _apply_uv(
+            vertices, faces, uv, colors, materials, per_corner=True
+        )
+    elif uv is not None:
+        vertices, faces, colors, materials, uv = _apply_uv(
+            vertices, faces, uv, colors, materials, per_corner=False
+        )
     positions, indices = vertices.tobytes(), faces.tobytes()
     binary = positions + indices
     document = _document(vertices, faces, len(positions), len(indices))
@@ -131,7 +181,7 @@ def write_glb(path, vertices, faces, colors=None, materials=None):
         document["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": values.nbytes,
                                         "target": 34962})
         binary += values.tobytes()
-    if image is not None:
+    if uv is not None:
         primitive = document["meshes"][0]["primitives"][0]
         primitive["attributes"]["TEXCOORD_0"] = len(document["accessors"])
         document["accessors"].append({"bufferView": len(document["bufferViews"]), "componentType": 5126,
@@ -139,6 +189,8 @@ def write_glb(path, vertices, faces, colors=None, materials=None):
         document["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": uv.nbytes,
                                         "target": 34962})
         binary += uv.tobytes()
+    if image is not None:
+        primitive = document["meshes"][0]["primitives"][0]
         image_view = len(document["bufferViews"])
         document["bufferViews"].append({"buffer": 0, "byteOffset": len(binary), "byteLength": len(image)})
         binary += image

@@ -11,7 +11,7 @@
   "registry": {"mesh_generation": {"model_types": [], "remapping": {}}},
   "ports": {"mesh_generation": ["triposg", "trellis2", "pixal3d"]},
   "port_convert": {"triposg": "convert", "trellis2": "convert", "pixal3d": "convert"},
-  "port_bits": {"triposg": [8, 32], "trellis2": [8, 32], "pixal3d": [8, 32]},
+  "port_bits": {"triposg": [4, 8, 16, 32], "trellis2": [4, 8, 16, 32], "pixal3d": [8, 32]},
   "port_pipelines": {"TripoSGPipeline": "triposg"},
   "port_signatures": {
     "pixal3d": [

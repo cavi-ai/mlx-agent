@@ -1,6 +1,7 @@
 """Offline image-to-mesh generation for TRELLIS.2; model evaluation runs entirely on MLX."""
 
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -106,9 +107,11 @@ class ComponentWeights(dict):
         self.loads, self.seconds, self.bytes = {}, {}, {}
 
     def statistics(self):
-        return {'schema': 'resident-components/1', 'resident': sorted(self),
-                'loads': dict(self.loads), 'load_seconds': dict(self.seconds),
-                'checkpoint_bytes': dict(self.bytes)}
+        resident = sorted(self)
+        return {'schema': 'resident-components/1', 'resident': resident,
+                'loads': {name: self.loads[name] for name in resident if name in self.loads},
+                'load_seconds': {name: self.seconds[name] for name in resident if name in self.seconds},
+                'checkpoint_bytes': {name: self.bytes[name] for name in resident if name in self.bytes}}
 
 
 def load(path):
@@ -119,9 +122,11 @@ def load(path):
     return Model(config, ComponentWeights(path, config))
 
 
-def prepare(model, resolution):
+def prepare(model, resolution, *, textured=None, evict_unused=False):
     config, weights = model
-    needed = components.required_components(config, resolution)
+    needed = list(components.required_components(config, resolution))
+    if textured is False:
+        needed = [name for name in needed if name not in TEXTURE_COMPONENTS]
     missing = [name for name in needed if name not in weights]
     sizes = components.checkpoint_bytes(weights.path, missing)
     pending, times = {}, {}
@@ -142,6 +147,13 @@ def prepare(model, resolution):
         weights.loads[name] = weights.loads.get(name, 0) + 1
         weights.seconds[name] = weights.seconds.get(name, 0) + times[name]
         weights.bytes[name] = sizes[name]
+    if evict_unused:
+        needed_set = set(needed)
+        evicted = [name for name in list(weights) if name not in needed_set]
+        for name in evicted:
+            del weights[name]
+        if evicted:
+            mx.clear_cache()
     return model
 
 
@@ -200,19 +212,36 @@ def _write_mesh(out, vertices, faces, colors, materials, bbox):
 
 
 def generate(model, image, out, steps=12, seed=42, resolution=1024, guidance=7.5, max_faces=500_000, views=(),
-             guide=None, bbox=None):
+             guide=None, bbox=None, ss_steps=None, slat_steps=None, tex_steps=None,
+             ss_guidance=None, slat_guidance=None, tex_guidance=None, textured=True, decimate_aggression=3):
     """``views`` are more images of the object, one per sampler step in turn; a ``guide`` GLB's surface voxels
     replace the sampled sparse structure. ``bbox`` sizes (x, y, z, z up) fit the sampled sparse structure to their
     proportions and the mesh bounds to those sizes, centered on the origin."""
     config, weights = model
     if resolution not in RESOLUTIONS:
         raise ValueError("TRELLIS.2 resolution must be 512, 1024 or 1536.")
+    if type(textured) is not bool:
+        raise ValueError("TRELLIS.2 textured must be a boolean.")
+    if type(decimate_aggression) is not int or not 1 <= decimate_aggression <= 10:
+        raise ValueError("TRELLIS.2 decimate_aggression must be an integer 1..10.")
+    for name, value in (("ss_steps", ss_steps), ("slat_steps", slat_steps), ("tex_steps", tex_steps)):
+        if value is not None and (type(value) is not int or not 1 <= value <= 100):
+            raise ValueError(f"TRELLIS.2 {name} must be an integer 1..100.")
+    for name, value in (("ss_guidance", ss_guidance), ("slat_guidance", slat_guidance), ("tex_guidance", tex_guidance)):
+        if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or not 1 <= value <= 20):
+            raise ValueError(f"TRELLIS.2 {name} must be finite and between 1 and 20.")
     if bbox is not None:
         if guide is not None:
             raise ValueError("TRELLIS.2 bbox takes three positive sizes and no guide.")
         bbox = fit_size(bbox).tolist()
-    prepare(model, resolution)
+    paint = textured and components.textured(config)
+    prepare(model, resolution, textured=paint, evict_unused=True)
     settings = config["pipeline"]
+    ss_steps_eff = steps if ss_steps is None else ss_steps
+    slat_steps_eff = steps if slat_steps is None else slat_steps
+    tex_steps_eff = steps if tex_steps is None else tex_steps
+    ss_guidance_eff = guidance if ss_guidance is None else ss_guidance
+    slat_guidance_eff = guidance if slat_guidance is None else slat_guidance
     started = time.perf_counter()
     stages = {}
     mx.reset_peak_memory()
@@ -238,7 +267,7 @@ def generate(model, image, out, steps=12, seed=42, resolution=1024, guidance=7.5
         noise = _noise(rng, (1, ss["in_channels"], grid ** 3)).transpose(0, 2, 1)
         rope = flow.rope_tables(flow.grid_positions(grid), ss["model_channels"] // ss["num_heads"])
         latent = flow.sample(weights["ss_flow"], ss, noise, cond_low, mx.zeros_like(cond_low[0]), rope,
-                             **_sampler(settings["sparse_structure_sampler"], steps, guidance))
+                             **_sampler(settings["sparse_structure_sampler"], ss_steps_eff, ss_guidance_eff))
         logits = structure.decode(weights["ss_decoder"], config["components"]["ss_decoder"],
                                   latent.reshape(1, grid, grid, grid, -1))
         coords = structure.occupied(logits, LOW_RESOLUTION // 16, box=bbox)
@@ -247,7 +276,7 @@ def generate(model, image, out, steps=12, seed=42, resolution=1024, guidance=7.5
     previous, cursor = cursor, time.perf_counter()
     stages["sparse_structure" if guide is None else "guide"] = cursor - previous
 
-    shape_params = _sampler(settings["shape_slat_sampler"], steps, guidance)
+    shape_params = _sampler(settings["shape_slat_sampler"], slat_steps_eff, slat_guidance_eff)
     normalization = settings["shape_slat_normalization"]
     low = config["components"]["shape_flow_512"]
     head_dim = low["model_channels"] // low["num_heads"]
@@ -267,7 +296,6 @@ def generate(model, image, out, steps=12, seed=42, resolution=1024, guidance=7.5
         slat = _denormalize(slat[0], normalization)
         previous, cursor = cursor, time.perf_counter()
         stages["shape_latent_high"] = cursor - previous
-    paint = textured(config)
     texture_latent = None
     if paint:
         name = "tex_flow_512" if resolution == LOW_RESOLUTION else "tex_flow_1024"
@@ -275,10 +303,11 @@ def generate(model, image, out, steps=12, seed=42, resolution=1024, guidance=7.5
         shape = (slat - mx.array(normalization["mean"], dtype=mx.float32)) / mx.array(normalization["std"],
                                                                                     dtype=mx.float32)
         params = settings["tex_slat_sampler"]
+        tex_guidance_eff = params["guidance_strength"] if tex_guidance is None else tex_guidance
         noise = _noise(rng, (1, len(coords), tex["in_channels"] - shape.shape[-1]))
         texture_latent = flow.sample(weights[name], tex, noise, cond, mx.zeros_like(cond[0]),
                                      flow.rope_tables(coords, head_dim), extra=shape[None],
-                                     **_sampler(params, steps, params["guidance_strength"]))
+                                     **_sampler(params, tex_steps_eff, tex_guidance_eff))
         texture_latent = _denormalize(texture_latent[0], settings["tex_slat_normalization"])
         previous, cursor = cursor, time.perf_counter()
         stages["texture_latent"] = cursor - previous
@@ -295,7 +324,7 @@ def generate(model, image, out, steps=12, seed=42, resolution=1024, guidance=7.5
     vertices, faces, seconds = surface(voxels, vertices, crossed, split, level_resolution, mesh=config.get("mesh"))
     stages.update(seconds)
     cursor = time.perf_counter()
-    vertices, faces = closed.without_fins(*decimate(vertices, faces, max_faces, aggression=3))
+    vertices, faces = closed.without_fins(*decimate(vertices, faces, max_faces, aggression=decimate_aggression))
     previous, cursor = cursor, time.perf_counter()
     stages["decimation"] = cursor - previous
     colors = materials = None

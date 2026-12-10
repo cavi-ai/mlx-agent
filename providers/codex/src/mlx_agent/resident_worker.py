@@ -16,7 +16,8 @@ if __package__ in (None, ""):
 from mlx_agent import runner_model_cache, worker_telemetry
 from mlx_agent.allocator_cache import AllocatorCache, CacheUnavailable
 
-RUNNERS = frozenset(("decide_runner", "music_runner", "transcribe_runner", "speak_runner",
+RUNNERS = frozenset(("decide_runner", "music_runner", "acestep_runner", "acestep_compose_runner",
+                     "transcribe_runner", "speak_runner", "separate_runner",
                      "generate_runner", "describe_runner", "video_runner", "mesh_runner", "embed_runner", "segment_runner"))
 MAX_MESSAGE = 16 * 1024 * 1024
 

@@ -18,8 +18,28 @@ def supports_adaptive_reuse(config, kind):
     return False
 
 
-def model_settings(model_path):
-    """Inspect only a bounded config file; never import or load a model runtime."""
+def supports_per_stage_controls(config):
+    """Whether a converted 3D model supports TRELLIS.2 per-stage steps/guidance, --no-texture, and decimate aggression."""
+    return config.get("model_type") == "trellis2"
+
+
+def mesh_stage_controls(config):
+    """Read-only descriptor of per-stage 3D mesh generation controls for a model config."""
+    supported = supports_per_stage_controls(config)
+    value = {
+        "supported": supported,
+        "stages": ["ss", "slat", "tex"],
+        "steps": {"minimum": 1, "maximum": 100, "fields": ["ss_steps", "slat_steps", "tex_steps"]},
+        "guidance": {"minimum": 1.0, "maximum": 20.0, "fields": ["ss_guidance", "slat_guidance", "tex_guidance"]},
+        "no_texture": {"default": False, "supported": supported},
+        "decimate_aggression": {"minimum": 1, "maximum": 10, "default": 3, "supported": supported},
+    }
+    if not supported:
+        value["unavailable_reason"] = "Per-stage controls require TRELLIS.2."
+    return value
+
+
+def _read_model_config(model_path):
     try:
         requested = Path(model_path)
         if not requested.is_absolute():
@@ -39,7 +59,18 @@ def model_settings(model_path):
     except (OSError, ValueError, RuntimeError) as error:
         raise TaskError("model_unreadable", "Cannot inspect the local model config.",
                         "Select a local model with a readable config.json.") from error
-    binding = {"path": str(model), "config_sha256": hashlib.sha256(data).hexdigest()}
+    return {"path": str(model), "config_sha256": hashlib.sha256(data).hexdigest()}, config
+
+
+def model_mesh_controls(model_path):
+    """Inspect bounded config.json and return (binding, per-stage mesh controls descriptor)."""
+    binding, config = _read_model_config(model_path)
+    return binding, mesh_stage_controls(config)
+
+
+def model_settings(model_path):
+    """Inspect only a bounded config file; never import or load a model runtime."""
+    binding, config = _read_model_config(model_path)
     descriptors = {}
     for kind, reason in (("mesh_generation", "Adaptive reuse requires TripoSG."),
                          ("video_generation", "Adaptive reuse requires single-model Wan2.1 text-to-video.")):

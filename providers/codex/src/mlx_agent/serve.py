@@ -218,7 +218,7 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
                splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
                splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
-               reuse_existing=False):
+               reuse_existing=False, *, prefix_cache_gib=None):
     """Render the start plan and local file identities without side effects."""
     splash_tuning = {key: value for key, value in (splash_tuning or {}).items() if value is not None}
     if runtime != "splash" and (splash_draft_model is not None or splash_max_memory_gb is not None
@@ -283,6 +283,10 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
     if splash_tuning.get("splash_project_cache") is not None and (not jit or api_key_sha256 is None):
         raise ServeError("invalid_arguments", "A Splash project cache requires a keyed JIT endpoint.",
                          "Use --jit and an API key file or digest.")
+    if prefix_cache_gib is not None and (type(prefix_cache_gib) is not int or not 1 <= prefix_cache_gib <= 64
+                                        or runtime != "mlx-vlm" or not jit):
+        raise ServeError("invalid_arguments", "Prefix caching requires a JIT MLX-VLM endpoint and a 1–64 GiB budget.",
+                         "Use --runtime auto or mlx-vlm with --jit, or omit --prefix-cache-gib.")
     if port is None and reuse_existing:
         port = _pick_ephemeral_port()
     if runtime == "tasks":
@@ -491,6 +495,8 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
         except (OSError, ValueError, subprocess.SubprocessError, KeyError) as error:
             raise ServeError('unsupported_runtime', 'Shared prefixes require the supported MLX-LM build.',
                              'Use the reviewed runtime or omit the shared prefix option.') from error
+    if prefix_cache_gib is not None:
+        plan["prefix_cache"] = {"gib": prefix_cache_gib}
     if contribution is not None:
         contribution.apply_fields(plan)
     elif has_path:

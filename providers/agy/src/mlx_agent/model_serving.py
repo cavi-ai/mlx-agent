@@ -866,7 +866,8 @@ def _verify_reusable_row(row, key, plan=None, model=None, *, hf_cache=None):
                 return None
             if jit_config.get('request_defaults') != plan.get('request_defaults'):
                 return None
-            if jit_config.get('shared_prefix_cache') != plan.get('shared_prefix_cache'):
+            if (jit_config.get('shared_prefix_cache') != plan.get('shared_prefix_cache')
+                    or jit_config.get('prefix_cache') != plan.get('prefix_cache')):
                 return None
             if 'max_tokens' in plan and 'max_tokens' in jit_config and jit_config.get('max_tokens') != plan.get('max_tokens'):
                 return None

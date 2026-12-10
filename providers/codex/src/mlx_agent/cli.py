@@ -980,6 +980,8 @@ def _add_serve_launch_arguments(subparser, *, max_tokens_default, include_launch
     subparser.add_argument("--prompt-lookup", action="store_true",
                            help="opt-in code-edit decoding; plain greedy requests run one at a time")
     subparser.add_argument("--shared-prefix-cache-mib", type=int, help="reuse instruction prefixes within a keyed project endpoint (16–2048 MiB)")
+    subparser.add_argument("--prefix-cache-gib", type=int,
+                           help="reuse prompt prefixes across requests on a JIT MLX-VLM endpoint (1–64 GiB resident)")
     subparser.add_argument("--vision-cache", action="store_true",
                            help="opt-in bounded Qwen2.5-VL and Qwen3-VL image feature reuse with MLX-VLM")
     subparser.add_argument("--ssd-moe-expert-memory-gb", type=float, default=None,
@@ -1524,6 +1526,7 @@ def _run_serve(arguments):
             m5_prefill=arguments.m5_prefill,
             prompt_lookup=arguments.prompt_lookup,
             shared_prefix_cache_mib=arguments.shared_prefix_cache_mib,
+            prefix_cache_gib=arguments.prefix_cache_gib,
             vision_cache=arguments.vision_cache,
             splash_draft_model=arguments.splash_draft_model,
             splash_max_memory_gb=arguments.splash_max_memory_gb,

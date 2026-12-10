@@ -818,6 +818,12 @@ class ModelWorker:
                 argv = worker_command(argv, self.config["local_path"], descriptor, self.config.get("shared_prefix_cache"))
                 extra["pass_fds"] = (descriptor,)
             environment = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+            if self.config.get("prefix_cache"):
+                # MLX-VLM prefix caching: resident only, bounded by the reviewed budget. Hybrid models
+                # resume from checkpoints; eight keep the last interval boundaries of a growing chat.
+                environment.update(APC_ENABLED="1", APC_DISK_ENABLED="0", APC_NUM_BLOCKS="16384",
+                                   APC_CHECKPOINT_ENTRIES="8",
+                                   APC_MEMORY_MAX_GB=str(self.config["prefix_cache"]["gib"]))
             splash = self.config.get("runtime") == "splash"
             if splash:
                 # Splash execs its server over this worker, so it watches the gateway itself.

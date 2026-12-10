@@ -6,6 +6,14 @@ A supervised MLX-LM endpoint can reuse a verified leading system instruction and
 
 The budget is included in memory admission. Prefixes stay in worker memory and are released when the worker unloads. Requests without a supported instruction boundary use ordinary generation. The supported runtime is MLX-LM 0.31.3 with MLX 0.32.0; the reviewed runtime files must match the serving preview.
 
+## Prompt prefix cache
+
+A JIT MLX-VLM endpoint can reuse the prompt prefix of an earlier request, so a growing agent
+conversation prefills only its new tokens. Set `--prefix-cache-gib` to 1–64 with `--jit` on both
+preview and confirmed launch. The worker starts with MLX-VLM automatic prefix caching resident in
+memory only, bounded by that budget; nothing is written to disk. The budget is included in memory
+admission. Responses report reused tokens as `cache_read_input_tokens`.
+
 ## Shared agent memory budget
 
 `serve budget --json` reports the engine's shared memory policy. Configure a

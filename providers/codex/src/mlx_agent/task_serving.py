@@ -18,8 +18,8 @@ from . import allocator_cache
 from .inference_runner import InferenceError
 from .identity_pass import recheck_bound_identity
 from .jit_serve import GatewayError, ModelWorker, model_fingerprint
-from .memory_policy import (PolicyRejected, TASK_CONTEXT, execution_wait_seconds, reject_task_context,
-                            releases_after_request, validate as validate_memory_policy)
+from .memory_policy import (PolicyRejected, RUNTIME_ALLOWANCE_GB, TASK_CONTEXT, execution_wait_seconds,
+                            reject_task_context, releases_after_request, validate as validate_memory_policy)
 from .resident_runner import ResidentRunner
 from .residency import MemoryAdmissionError
 from .task_contracts import TaskError, validate_request
@@ -157,6 +157,8 @@ def plan_start(repo, path, port, receipts_dir, hf_cache, memory_policy):
 
 
 class TaskModelWorker(ModelWorker):
+    MAX_WORKSPACE_BYTES = 16 * 1024**3
+
     def __init__(self, config):
         super().__init__(config)
         max_queued = config.get('max_queued_tasks', TASK_MAX_QUEUED)
@@ -321,7 +323,16 @@ class TaskModelWorker(ModelWorker):
         if memory['active_bytes'] is not None and memory['cache_bytes'] is not None:
             resident = memory['active_bytes'] + memory['cache_bytes']
             if memory['peak_bytes'] is not None:
-                self.workspace_bytes = max(self.workspace_bytes,memory['peak_bytes']-memory['active_bytes'])
+                observed = max(0, memory['peak_bytes'] - memory['active_bytes'])
+                baseline = math.ceil((self.memory_policy.get('runtime_allowance_gb') or RUNTIME_ALLOWANCE_GB) * 1e9)
+                budget_gb = self.memory_policy.get('model_memory_budget_gb')
+                ceiling = math.ceil(budget_gb * 1e9) if budget_gb is not None else max(baseline, self.MAX_WORKSPACE_BYTES)
+                bounded = min(max(baseline, observed), ceiling)
+                if bounded >= self.workspace_bytes:
+                    self.workspace_bytes = bounded
+                else:
+                    # Decay previous spike toward current bounded observation instead of pinning max() forever.
+                    self.workspace_bytes = max(bounded, (self.workspace_bytes + bounded) // 2)
         try:
             self.memory_reservation = self.memory_registry.settle(self.memory_token,resident_bytes=resident,telemetry=memory)
         except MemoryAdmissionError as error:
@@ -609,6 +620,13 @@ class TaskModelWorker(ModelWorker):
                     raise GatewayError(503, error.code, str(error)) from error
             except GatewayError as error:
                 if attempt or error.code not in ('insufficient_headroom', 'agent_memory_budget_exceeded', 'job_memory_cap_exceeded'):
+                    raise
+                if not self.resident.loaded and error.code in ('insufficient_headroom', 'agent_memory_budget_exceeded'):
+                    check_cancelled()
+                    if self._evict_one_idle_sibling():
+                        check_cancelled()
+                        self._confirm_identity()
+                        continue
                     raise
                 with self.condition:
                     desired = allocator_cache.from_memory(self.memory_policy)

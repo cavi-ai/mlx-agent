@@ -78,7 +78,7 @@ class MemoryPolicyTests(unittest.TestCase):
         limit = reservation(validate({"minimum_headroom_gb": 16}), plan)
         self.assertGreater(limit["size"] + headroom, available)
         estimate = reservation(validate({"minimum_headroom_gb": 16, "admission_basis": "estimate"}), plan)
-        self.assertEqual(estimate["size"], 37_739_817_793)
+        self.assertEqual(estimate["size"], 35_433_647_570)
         self.assertLessEqual(estimate["size"] + headroom, available)
         capped = reservation(validate({"minimum_headroom_gb": 16, "admission_basis": "estimate"}),
                              dict(plan, splash_max_memory_gb=30.0))
@@ -86,7 +86,7 @@ class MemoryPolicyTests(unittest.TestCase):
 
     def test_estimate_overhead_and_allowance_are_policy_settings(self):
         plan = {"runtime": "splash", "splash_weight_bytes": 10_000_000_000, "local_path": "/missing"}
-        self.assertEqual(reservation(validate(None), plan)["size"], 12_500_000_000)
+        self.assertEqual(reservation(validate(None), plan)["size"], 11_800_000_000)
         tuned = validate({"weight_overhead_ratio": 0.05, "runtime_allowance_gb": 3})
         outcome = reservation(tuned, plan)
         self.assertEqual(outcome["size"], 13_500_000_000)

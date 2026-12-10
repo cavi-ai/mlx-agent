@@ -321,8 +321,14 @@ class MemoryRegistry:
             if budget is not None:
                 current = budget['allocations'][key]
                 resident = current['resident_bytes']
-                minimum = max(minimum, resident + row['reserved_bytes'] + row['growth_bytes']
-                              if row['phase'] == 'resident' else current['pending_bytes'])
+                if row['phase'] == 'resident':
+                    base_resident = min(row['resident_bytes'], resident)
+                    minimum = max(
+                        base_resident + row['workspace_bytes'] + row['growth_bytes'],
+                        resident + row['reserved_bytes'] + row['growth_bytes'],
+                    )
+                else:
+                    minimum = max(minimum, current['pending_bytes'])
                 free = budget['admission_bytes'] - budget['accounted_bytes']
                 capacity = resident + current['pending_bytes'] + free
             else:

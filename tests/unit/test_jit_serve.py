@@ -722,7 +722,8 @@ class JITServingTests(unittest.TestCase):
         output = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages inactive: 20.\nPages speculative: 99.\n'
         with mock.patch('mlx_agent.jit_serve.sys.platform', 'darwin'), mock.patch('mlx_agent.jit_serve.subprocess.run') as run:
             run.return_value.stdout = output
-            self.assertEqual(available_memory_bytes(), 30 * 16384)
+            self.assertEqual(available_memory_bytes(), 129 * 16384)
+            self.assertEqual(available_memory_bytes(('free', 'inactive')), 30 * 16384)
             self.assertEqual(run.call_args.kwargs['timeout'], 2)
             run.side_effect = subprocess.TimeoutExpired('vm_stat', 2)
             self.assertIsNone(available_memory_bytes())
@@ -733,6 +734,9 @@ class JITServingTests(unittest.TestCase):
         output = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages inactive: 20.\nPages speculative: 99.\n'
         with mock.patch('mlx_agent.jit_serve.sys.platform', 'darwin'), mock.patch('mlx_agent.jit_serve.subprocess.run') as run:
             run.return_value.stdout = output
+            self.assertEqual(self.server.controller.memory_probe(), 129 * 16384)
+            self.assertEqual(self.configure({'minimum_headroom_gb': 2,
+                                             'available_pages': ['free', 'inactive']})[0], 200)
             self.assertEqual(self.server.controller.memory_probe(), 30 * 16384)
             self.assertEqual(self.configure({'minimum_headroom_gb': 2,
                                              'available_pages': ['free', 'inactive', 'speculative']})[0], 200)
@@ -819,8 +823,16 @@ class JITServingTests(unittest.TestCase):
         controller.release()
         pending=controller.memory_registry.snapshot()['reserved_bytes']
         self.assertGreater(pending,controller.workspace_bytes)
-        self.assertEqual(self.request('POST','/v1/chat/completions',{'messages':[]})[0],200)
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request('POST', '/v1/chat/completions', json.dumps({'stream': True, 'messages': []}))
+        response = connection.getresponse()
+        self.assertEqual(response.readline(), b'data: {"choices":[]}\n')
         self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'],controller.workspace_bytes)
+        self.assertIn(b'[DONE]', response.read())
+        with controller.condition:
+            self.assertTrue(controller.condition.wait_for(lambda: controller.active_requests == 0, timeout=2))
+        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'], 0)
         controller.unload()
         self.assertEqual(controller.memory_registry.snapshot()['entries'],0)
 
@@ -829,8 +841,16 @@ class JITServingTests(unittest.TestCase):
         controller.configure({'minimum_headroom_gb':0,'context_tokens':2048})
         controller.memory_probe=lambda:8_000_000_000
         with mock.patch('mlx_agent.memory_policy._kv_cache_bytes',return_value=500_000_000):
-            self.assertEqual(self.request('POST','/v1/chat/completions',{'messages':[]})[0],200)
-        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'],2_000_000_000)
+            connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request('POST', '/v1/chat/completions', json.dumps({'stream': True, 'messages': []}))
+            response = connection.getresponse()
+            self.assertEqual(response.readline(), b'data: {"choices":[]}\n')
+            self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'],2_000_000_000)
+            self.assertIn(b'[DONE]', response.read())
+        with controller.condition:
+            self.assertTrue(controller.condition.wait_for(lambda: controller.active_requests == 0, timeout=2))
+        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'], 0)
 
     def test_agent_budget_charges_kv_growth_once_after_first_output(self):
         controller=self.server.controller
@@ -838,15 +858,25 @@ class JITServingTests(unittest.TestCase):
         controller.memory_probe=lambda:20_000_000_000
         controller.memory_registry.configure_budget(9_000_000_000,0)
         with mock.patch('mlx_agent.memory_policy._kv_cache_bytes',return_value=5_000_000_000):
-            self.assertEqual(self.request('POST','/v1/chat/completions',{'messages':[]})[0],200)
-        controller.guard_agent_budget()
-        self.assertEqual(controller.model_state,'loaded',controller.last_error)
-        budget=controller.memory_registry.snapshot()['agent_budget']
-        allocation=budget['allocations'][controller.memory_token]
-        # The measured worker consumes its 5 GB KV allowance, so the loaded model is
-        # charged exactly the cold reservation: 8 B weights, 1.5 GB workspace, 5 GB KV.
-        self.assertEqual(allocation['resident_bytes']+allocation['pending_bytes'],6_500_000_008)
-        self.assertTrue(budget['within_budget'])
+            connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request('POST', '/v1/chat/completions', json.dumps({'stream': True, 'messages': []}))
+            response = connection.getresponse()
+            self.assertEqual(response.readline(), b'data: {"choices":[]}\n')
+            controller.guard_agent_budget()
+            self.assertEqual(controller.model_state,'loaded',controller.last_error)
+            budget=controller.memory_registry.snapshot()['agent_budget']
+            allocation=budget['allocations'][controller.memory_token]
+            # The measured worker consumes its 5 GB KV allowance while active, so the loaded model is
+            # charged exactly the cold reservation: 8 B weights, 1.5 GB workspace, 5 GB KV.
+            self.assertEqual(allocation['resident_bytes']+allocation['pending_bytes'],6_500_000_008)
+            self.assertTrue(budget['within_budget'])
+            self.assertIn(b'[DONE]', response.read())
+        with controller.condition:
+            self.assertTrue(controller.condition.wait_for(lambda: controller.active_requests == 0, timeout=2))
+        idle_budget = controller.memory_registry.snapshot()['agent_budget']
+        self.assertEqual(idle_budget['allocations'][controller.memory_token]['pending_bytes'], 0)
+        self.assertTrue(idle_budget['within_budget'])
 
     def test_settlement_contention_retains_coding_reservation_until_retry(self):
         from mlx_agent.residency import MemoryAdmissionError
@@ -858,7 +888,7 @@ class JITServingTests(unittest.TestCase):
         self.assertIn('reservation',controller.last_error)
         self.assertEqual(self.request('POST','/v1/chat/completions',{'messages':[]})[0],200)
         self.assertIs(controller.process,process)
-        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'],controller.workspace_bytes)
+        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'], 0)
         self.assertIsNone(controller.last_error)
 
     def test_policy_update_requires_auth_and_rejects_invalid_settings(self):
@@ -1149,7 +1179,8 @@ class JITServingTests(unittest.TestCase):
         self.use_adapter()
         base_bytes = (self.model / 'model.safetensors').stat().st_size
         adapter_bytes = self.config['adapter_identity']['adapters.safetensors']['bytes']
-        required = math.ceil((base_bytes + adapter_bytes) * 1.10 + 1.5e9)
+        from mlx_agent.memory_policy import WEIGHT_OVERHEAD_RATIO
+        required = math.ceil((base_bytes + adapter_bytes) * (1 + WEIGHT_OVERHEAD_RATIO) + 1.5e9)
         self.server.controller.memory_probe = lambda: required - 1
         self.assertEqual(self.configure({'minimum_headroom_gb': 0})[0], 200)
         status, body = self.request('POST', '/v1/chat/completions', {'messages': []})
@@ -1168,7 +1199,8 @@ class JITServingTests(unittest.TestCase):
         import math
         self.write_architecture()
         weights = (self.model / 'model.safetensors').stat().st_size
-        required = math.ceil(weights * 1.10 + 128 * 32768 + 1.5e9)
+        from mlx_agent.memory_policy import WEIGHT_OVERHEAD_RATIO
+        required = math.ceil(weights * (1 + WEIGHT_OVERHEAD_RATIO) + 128 * 32768 + 1.5e9)
         self.server.controller.memory_probe = lambda: required - 1
         self.assertEqual(self.configure({'minimum_headroom_gb': 0, 'context_tokens': 32768})[0], 200)
         status, body = self.request('POST', '/v1/chat/completions', {'messages': []})
@@ -1190,8 +1222,9 @@ class JITServingTests(unittest.TestCase):
         self.write_architecture(nested=True)
         self.assertEqual(self.request('POST', '/v1/chat/completions', {'messages': []})[0], 200)
         weights = (self.model / 'model.safetensors').stat().st_size
+        from mlx_agent.memory_policy import WEIGHT_OVERHEAD_RATIO
         self.assertEqual(self.server.controller.status()['memory_check']['required_available_bytes'],
-                         math.ceil(weights * 1.10 + 128 * 4096 + 1.5e9))
+                         math.ceil(weights * (1 + WEIGHT_OVERHEAD_RATIO) + 128 * 4096 + 1.5e9))
 
     def test_policy_context_is_optional_validated_and_cleared(self):
         self.assertNotIn('context_tokens', self.server.controller.status()['memory_policy'])

@@ -267,10 +267,16 @@ def account(policy, entries, rows, owner, replacement=None):
                 raise MemoryAdmissionError('memory_unknown', 'A managed worker identity changed.')
             pids = family(rows, {worker['pid']}, {worker['pgid']})
         uncounted = pids - counted
-        # Overlapping process roots cannot be charged twice. The model estimate
-        # is retained when the original process is absent or not yet observable.
-        estimate = 0 if pids and not uncounted else entry['resident_bytes']
-        charged = max(estimate, rss(uncounted))
+        observed_uncounted = rss(uncounted)
+        if uncounted and observed_uncounted > 0:
+            # Resident workers with observable live PIDs are charged by actual
+            # physical footprint rather than an inflated cold static estimate.
+            charged = observed_uncounted
+        else:
+            # Overlapping process roots cannot be charged twice. The model estimate
+            # is retained when the original process is absent or not yet observable.
+            estimate = 0 if pids and not uncounted else entry['resident_bytes']
+            charged = max(estimate, observed_uncounted)
         resident += charged
         counted.update(pids)
         if new_amount is None and 'execution_bytes' in entry:

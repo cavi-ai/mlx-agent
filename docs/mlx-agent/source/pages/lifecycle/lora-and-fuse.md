@@ -58,6 +58,7 @@ assistant answer.
 ```bash
 mlx-agent lora inspect --repo mlx-community/Qwen2.5-0.5B-Instruct-4bit --data ./labels --batch-size 1 --mask-prompt
 mlx-agent lora start --repo mlx-community/Qwen2.5-0.5B-Instruct-4bit --data ./labels --batch-size 1 --mask-prompt
+mlx-agent lora start --repo mlx-community/Qwen2.5-0.5B-Instruct-4bit --data ./labels --batch-size 1 --mask-prompt --confirm --preview-hash <hash>
 ```
 
 For a first comparison, try Qwen2.5 Instruct at
@@ -69,7 +70,8 @@ model. Include a majority-label baseline and report per-label recall, macro F1,
 and missing or out-of-label answers along with accuracy. Keep that held-out
 split out of training and validation.
 
-Serve the trained adapter through the chat API. The typed classification
+Use the completed receipt to [serve the trained adapter](serve.md#serve-a-trained-adapter)
+through the chat API. The typed classification
 endpoint serves supported classifiers such as Laya through `/v1/systemone`.
 Laya uses its own encoder and decision head and is outside the MLX-LM LoRA
 training path.

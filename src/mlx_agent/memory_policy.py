@@ -20,9 +20,9 @@ TASK_CONTEXT = "Task endpoints do not use text KV context settings."
 _DEFAULTS = {"idle_timeout_seconds": 0, "keep_loaded": False, "minimum_headroom_gb": None}
 
 ADMISSION_BASES = ("limit", "estimate")
-AVAILABLE_PAGES = ("free", "inactive", "speculative")
-DEFAULT_AVAILABLE_PAGES = ("free", "inactive")
-WEIGHT_OVERHEAD_RATIO = 0.10
+AVAILABLE_PAGES = ("free", "inactive", "speculative", "purgeable")
+DEFAULT_AVAILABLE_PAGES = ("free", "inactive", "speculative", "purgeable")
+WEIGHT_OVERHEAD_RATIO = 0.03
 RUNTIME_ALLOWANCE_GB = 1.5
 STRATA_RUNTIME_ALLOWANCE_GB = 5.0
 MODEL_BUDGET_HEADROOM_GB = 2

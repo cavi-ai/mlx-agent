@@ -18,6 +18,7 @@ import selectors
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -54,16 +55,24 @@ DRAIN_TIMEOUT_SECONDS = 30
 def available_memory_bytes(pages=None):
     """Fresh OS headroom, or unknown. Runs on the worker-loading thread.
 
-    On macOS ``pages`` names the vm_stat page classes counted as available;
-    Linux reports the kernel's MemAvailable.
+    On macOS ``pages`` names the vm_stat page classes counted as available
+    (defaulting missing optional labels to 0); Linux reports MemAvailable.
     """
     try:
         if sys.platform == "darwin":
             output = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=2, check=True).stdout
             page_size = int(re.search(r"page size of (\d+) bytes", output)[1])
-            pages = [int(re.search(r"^Pages {}:\s+(\d+)".format(name), output, re.M)[1])
-                     for name in (DEFAULT_AVAILABLE_PAGES if pages is None else pages)]
-            return sum(pages) * page_size
+            selected = DEFAULT_AVAILABLE_PAGES if pages is None else pages
+            total_pages = 0
+            matched = False
+            for name in selected:
+                found = re.search(r"^Pages {}:\s+(\d+)".format(re.escape(name)), output, re.M)
+                if found is not None:
+                    total_pages += int(found[1])
+                    matched = True
+            if not matched:
+                return None
+            return total_pages * page_size
         if sys.platform.startswith("linux"):
             return int(re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)[1]) * 1024
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
@@ -149,6 +158,7 @@ class ModelWorker:
         self.load_blocked_reason = None
         self.last_unload_reason = None
         self.last_activity = None
+        self.last_activity_at = None
         self.activity_revision = 0
         self.policy_revision = 0
         self.memory_budget_pending = False
@@ -266,6 +276,7 @@ class ModelWorker:
                     "resident_memory_check": self.resident_memory_check,
                     "request_blocked_reason": self.request_blocked_reason,
                     "last_unload_reason": self.last_unload_reason,
+                    "last_activity_at": self.last_activity_at,
                     "api_key_sha256": self.config.get("api_key_sha256", self.config.get("access_key_sha256"))}
             if self.config.get("runtime") == "splash":
                 result["splash_configured_context_tokens"] = self.config.get("splash_max_context_tokens")
@@ -367,6 +378,156 @@ class ModelWorker:
         except ServeError as error:
             raise GatewayError(503, error.code, str(error)) from error
 
+    def _observed_worker_bytes(self):
+        process = self.process
+        if process is None or process.poll() is not None or sys.platform != "darwin":
+            return None
+        try:
+            from mlx_agent.memory_budget import _physical_bytes
+            pgid = self.worker_group if self.worker_group is not None else process.pid
+            pids = set(group_members(pgid)) | {process.pid}
+            total = 0
+            for pid in pids:
+                try:
+                    value = _physical_bytes(pid)
+                except ProcessLookupError:
+                    continue
+                if type(value) is not int or value < 0:
+                    return None
+                total += value
+            return total if total > 0 else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def _discover_evictable_siblings(self):
+        """Return [(port, control_token)] for idle, non-pinned sibling gateways, LRU-first."""
+        from mlx_agent.compute import compute_root
+        from mlx_agent.service_registry import discover_services
+
+        self_memory_dir = Path(self.memory_registry.root).resolve()
+        default_memory_dir = compute_root().resolve()
+        own_roots = []
+        for item in self.config.get("receipts_dirs") or ():
+            if isinstance(item, str) and item not in own_roots:
+                own_roots.append(item)
+        config_path = self.config.get("config_path")
+        self_config_resolved = None
+        if isinstance(config_path, str) and config_path:
+            cfg = Path(config_path)
+            try:
+                self_config_resolved = cfg.resolve()
+            except OSError:
+                self_config_resolved = cfg
+            if cfg.parent.name == "serve" and cfg.parent.parent.name == ".mlx-agent-receipts":
+                root_dir = str(cfg.parent.parent.parent)
+                if root_dir not in own_roots:
+                    own_roots.append(root_dir)
+        try:
+            if self_memory_dir == default_memory_dir:
+                discovered = discover_services(receipts_dirs=own_roots)
+            elif own_roots:
+                discovered = discover_services(
+                    receipts_dirs=own_roots,
+                    registry=self_memory_dir / "_isolated_no_service_registry",
+                    process_roots=[],
+                )
+            else:
+                return []
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            return []
+
+        self_port = self.config.get("port")
+        candidates = []
+        seen_ports = set()
+        for service in discovered.get("services") or ():
+            if (not isinstance(service, dict) or not service.get("jit")
+                    or not service.get("alive") or not service.get("argv_match")
+                    or service.get("model_state") != "loaded"):
+                continue
+            port = service.get("port")
+            if type(port) is not int or not 1 <= port <= 65535 or port in seen_ports:
+                continue
+            if self_port is not None and port == self_port:
+                continue
+            if self_port is None and service.get("pid") == os.getpid():
+                continue
+            if (service.get("active_requests") or 0) > 0:
+                continue
+            execution = service.get("execution") or {}
+            if (execution.get("active_requests") or 0) > 0 or (execution.get("waiting_requests") or 0) > 0:
+                continue
+            policy = service.get("memory_policy") or {}
+            if policy.get("keep_loaded") is True:
+                continue
+            receipt = service.get("receipt")
+            if not isinstance(receipt, str) or not receipt:
+                continue
+            peer_config_path = Path(receipt).with_name(f"{port}.jit-config.json")
+            try:
+                if self_config_resolved is not None and peer_config_path.resolve() == self_config_resolved:
+                    continue
+                fd = os.open(peer_config_path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                            or info.st_mode & 0o077 or info.st_size > 65536):
+                        continue
+                    peer_config = json.loads(stream.read(65537))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(peer_config, dict):
+                continue
+            token = peer_config.get("control_token")
+            if not isinstance(token, str) or len(token) < 16:
+                continue
+            try:
+                peer_mem_raw = peer_config.get("memory_state_dir")
+                peer_memory_dir = Path(peer_mem_raw).resolve() if peer_mem_raw else default_memory_dir
+            except OSError:
+                continue
+            if peer_memory_dir != self_memory_dir:
+                continue
+            last_at = service.get("last_activity_at")
+            if not isinstance(last_at, (int, float)):
+                telemetry = service.get("inference_telemetry") or {}
+                last_at = telemetry.get("last_completed_at")
+            sort_time = float(last_at) if isinstance(last_at, (int, float)) else 0.0
+            seen_ports.add(port)
+            candidates.append((sort_time, port, token))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return [(port, token) for _, port, token in candidates]
+
+    @staticmethod
+    def _unload_sibling(port, token, timeout=5):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            body = b"{}"
+            connection.request(
+                "POST",
+                "/_mlx/unload",
+                body=body,
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Authorization": "Bearer " + token,
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body)),
+                    "Connection": "close",
+                },
+            )
+            response = connection.getresponse()
+            response.read(4096)
+            return response.status == 200
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            connection.close()
+
+    def _evict_one_idle_sibling(self):
+        for port, token in self._discover_evictable_siblings():
+            if self._unload_sibling(port, token):
+                return True
+        return False
+
     def _check_memory(self, *, weight_bytes=None):
         with self.condition:
             self.load_blocked_reason = None
@@ -381,13 +542,34 @@ class ModelWorker:
         self.growth_bytes = outcome["growth_bytes"]
         from mlx_agent.memory_policy import model_key
         registry_model_key = model_key(self.config)
-        try:
-            self.memory_reservation = self.memory_registry.reserve(self.memory_token, registry_model_key,
+
+        def reserve_once():
+            return self.memory_registry.reserve(
+                self.memory_token, registry_model_key,
                 outcome["reserve_bytes"], outcome["workspace_bytes"],
-                lambda: math.ceil((self.memory_policy["minimum_headroom_gb"] or 0) * 1e9), self.memory_probe,
-                growth_bytes=outcome["growth_bytes"])
+                lambda: math.ceil((self.memory_policy["minimum_headroom_gb"] or 0) * 1e9),
+                self.memory_probe,
+                growth_bytes=outcome["growth_bytes"],
+            )
+
+        try:
+            self.memory_reservation = reserve_once()
             self.memory_check = self.memory_reservation
-        except MemoryAdmissionError as error:
+            return
+        except MemoryAdmissionError as first_error:
+            error = first_error
+            if error.code in ("insufficient_headroom", "agent_memory_budget_exceeded"):
+                for peer_port, token in self._discover_evictable_siblings():
+                    if not self._unload_sibling(peer_port, token):
+                        continue
+                    try:
+                        self.memory_reservation = reserve_once()
+                        self.memory_check = self.memory_reservation
+                        return
+                    except MemoryAdmissionError as retry_error:
+                        error = retry_error
+                        if error.code not in ("insufficient_headroom", "agent_memory_budget_exceeded"):
+                            break
             self.memory_check = error.details
             self._record_memory_failure('cold_admission', error.code, dict(error.details,
                 workspace_bytes=outcome['workspace_bytes'], growth_bytes=outcome['growth_bytes']))
@@ -422,9 +604,15 @@ class ModelWorker:
         # Readiness alone does not prove that an asynchronous model loader has
         # allocated its weights. Keep cold allocations reserved until output.
         if self.memory_reservation is not None and not self.memory_materialized and not self.memory_transition_blocked:
+            observed = self._observed_worker_bytes()
+            existing = (self.memory_reservation.get("allocation") or {}).get("resident_bytes")
+            resident = observed if observed is not None and (existing is None or observed < existing) else None
             try:
-                self.memory_reservation = self.memory_registry.settle(self.memory_token,
-                    workspace_bytes=self.workspace_bytes + self.growth_bytes)
+                self.memory_reservation = self.memory_registry.settle(
+                    self.memory_token,
+                    resident_bytes=resident,
+                    workspace_bytes=self.workspace_bytes + self.growth_bytes,
+                )
             except MemoryAdmissionError as error:
                 if error.code != "memory_registry_busy":
                     raise GatewayError(503, error.code, str(error)) from error
@@ -433,6 +621,39 @@ class ModelWorker:
                 return
             self.memory_materialized = True
             self.last_error = None
+
+    def _activate_workspace(self):
+        """Re-reserve active workspace while a warm materialized worker serves a request."""
+        if not self.memory_materialized or self.memory_reservation is None:
+            return
+        needed = self.workspace_bytes + self.growth_bytes
+        allocation = self.memory_reservation.get("allocation") or {}
+        if needed > 0 and allocation.get("reserved_bytes", 0) < needed:
+            try:
+                self.memory_reservation = self.memory_registry.settle(
+                    self.memory_token, workspace_bytes=needed,
+                )
+            except MemoryAdmissionError as error:
+                if error.code != "memory_registry_busy":
+                    raise GatewayError(503, error.code, str(error)) from error
+
+    def _settle_idle_memory(self):
+        """Release idle workspace reservation and refresh settled resident_bytes when active_requests == 0."""
+        if not self.memory_materialized or self.memory_reservation is None:
+            return
+        allocation = self.memory_reservation.get("allocation") or {}
+        if allocation.get("reserved_bytes", 0) <= 0:
+            return
+        observed = self._observed_worker_bytes()
+        try:
+            self.memory_reservation = self.memory_registry.settle(
+                self.memory_token,
+                resident_bytes=observed,
+                workspace_bytes=0,
+            )
+        except MemoryAdmissionError as error:
+            if error.code != "memory_registry_busy":
+                raise
 
     def _reserve_workspace(self, extra_bytes=0):
         try:
@@ -519,6 +740,8 @@ class ModelWorker:
                 if self.closed or self.model_state != "loaded":
                     raise GatewayError(503, "model_load_failed", self.last_error or "Model is not ready.")
             self.execution.bind(self.process.pid)
+            if not starter:
+                self._activate_workspace()
             self._check_resident_memory(policy)
             with self.condition:
                 if self.closed or self.model_state != "loaded":
@@ -688,6 +911,7 @@ class ModelWorker:
                     raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.")
                 self.splash_context_tokens = splash_context_tokens
                 self.model_state = "loaded"
+                self.last_activity_at = time.time()
                 self._persist()
                 self.condition.notify_all()
         except BaseException as error:
@@ -739,14 +963,22 @@ class ModelWorker:
         with self.condition:
             self.active_requests -= 1
             self.activity_revision += 1
-            if self.active_requests == 0:
+            became_idle = self.active_requests == 0
+            if became_idle:
                 self.last_activity = self.clock()
-            release = self.active_requests == 0 and self.model_state == "loaded" and releases_after_request(self.memory_policy)
+                self.last_activity_at = time.time()
+            release = became_idle and self.model_state == "loaded" and releases_after_request(self.memory_policy)
+            settle_idle = became_idle and not release and self.model_state == "loaded"
             if release:
                 self.model_state = "unloading"
             self.condition.notify_all()
         if release:
             self._finish_unload("request_complete")
+        elif settle_idle:
+            try:
+                self._settle_idle_memory()
+            except MemoryAdmissionError:
+                pass
 
     def connection(self, timeout=120):
         if self.private_endpoint is not None:

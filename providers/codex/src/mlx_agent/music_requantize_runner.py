@@ -41,8 +41,15 @@ def main(argv=None):
     if destination.exists() or destination.is_symlink() or destination.resolve().is_relative_to(source):
         raise ValueError("Choose a new output directory outside the source checkpoint.")
     config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-    if config.get("model_type") != "minimax_music3" or not isinstance(config.get("quantization"), dict):
-        raise ValueError("Expected a quantized local MiniMax Music 3 MLX checkpoint.")
+    if config.get("model_type") != "minimax_music3":
+        raise ValueError("Expected a local MiniMax Music 3 MLX checkpoint.")
+    quantization = config.get("quantization")
+    quantization_config = config.get("quantization_config")
+    if quantization is not None and not isinstance(quantization, dict):
+        raise ValueError("Expected quantization metadata in config.json to be an object.")
+    if quantization_config is not None and not isinstance(quantization_config, dict):
+        raise ValueError("Expected quantization_config metadata in config.json to be an object.")
+    is_quantized = isinstance(quantization, dict) or isinstance(quantization_config, dict)
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -51,7 +58,9 @@ def main(argv=None):
     from mlx_audio.convert import build_quant_predicate
     from mlx_audio.lm.convert import dequantize_model, quantize_model, save_config, save_model
 
-    model = dequantize_model(load(str(source)))
+    model = load(str(source))
+    if is_quantized:
+        model = dequantize_model(model)
     mx.eval(model.parameters())
     mx.clear_cache()
     # Remove the source policy after dequantization. Keeping it makes the

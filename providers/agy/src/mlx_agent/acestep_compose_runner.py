@@ -4,6 +4,7 @@ The planner loads from a private folder of links to its files; the network is cl
 """
 
 import argparse
+import atexit
 import json
 import os
 from pathlib import Path
@@ -12,9 +13,49 @@ import tempfile
 import time
 
 if __package__:
+    from . import runner_model_cache
     from .acestep_runner import link_folder, offline, planned
 else:
+    import runner_model_cache
     from acestep_runner import link_folder, offline, planned
+
+
+class _ComposeBundle:
+    def __init__(self, planner, checkpoints, staging, persistent):
+        self.planner = planner
+        self.checkpoints = checkpoints
+        self.directory = staging.name
+        self._staging = staging
+        self.persistent = persistent
+
+    def cleanup(self):
+        if not self.persistent and self._staging is not None:
+            self._staging.cleanup()
+            self._staging = None
+
+
+def _load_compose_bundle(planner_path_str):
+    from acestep.llm_inference import LLMHandler
+
+    planner_path = Path(planner_path_str)
+    persistent = runner_model_cache.enabled()
+    staging = tempfile.TemporaryDirectory(prefix="mlx-agent-acestep-")
+    try:
+        checkpoints = Path(staging.name) / "checkpoints"
+        checkpoints.mkdir()
+        link_folder(planner_path, checkpoints / planner_path.name)
+        os.environ.update(ACESTEP_CHECKPOINTS_DIR=str(checkpoints), ACESTEP_PROJECT_ROOT=staging.name)
+        planner = LLMHandler()
+        status, ok = planner.initialize(checkpoint_dir=str(checkpoints), lm_model_path=planner_path.name,
+                                        backend="mlx", device="mps")
+        if not ok:
+            raise RuntimeError("The ACE-Step planner did not load: {0}".format(status))
+    except BaseException:
+        staging.cleanup()
+        raise
+    if persistent:
+        atexit.register(staging.cleanup)
+    return _ComposeBundle(planner, checkpoints, staging, persistent)
 
 
 def main(argv=None):
@@ -33,28 +74,22 @@ def main(argv=None):
     socket.create_connection = offline
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
     from acestep.inference import format_sample
-    from acestep.llm_inference import LLMHandler
 
     # The planner's decoding is bound to every value given; it chooses the rest.
     bound = {"bpm": args.bpm, "duration": args.duration, "keyscale": args.key,
              "timesignature": str(args.time_signature) if args.time_signature else None, "language": args.language}
-    with tempfile.TemporaryDirectory(prefix="mlx-agent-acestep-") as directory:
-        checkpoints = Path(directory) / "checkpoints"
-        checkpoints.mkdir()
-        link_folder(planner_path, checkpoints / planner_path.name)
-        os.environ.update(ACESTEP_CHECKPOINTS_DIR=str(checkpoints), ACESTEP_PROJECT_ROOT=directory)
-        started = time.perf_counter()
-        planner = LLMHandler()
-        status, ok = planner.initialize(checkpoint_dir=str(checkpoints), lm_model_path=planner_path.name,
-                                        backend="mlx", device="mps")
-        if not ok:
-            raise RuntimeError("The ACE-Step planner did not load: {0}".format(status))
+    started = time.perf_counter()
+    bundle = runner_model_cache.load_model(_load_compose_bundle, str(planner_path))
+    try:
+        os.environ.update(ACESTEP_CHECKPOINTS_DIR=str(bundle.checkpoints), ACESTEP_PROJECT_ROOT=bundle.directory)
         load_seconds = time.perf_counter() - started
         started = time.perf_counter()
-        result = format_sample(planner, args.caption, args.lyrics,
+        result = format_sample(bundle.planner, args.caption, args.lyrics,
                                user_metadata={name: value for name, value in bound.items() if value is not None} or None,
                                temperature=args.temperature)
         seconds = time.perf_counter() - started
+    finally:
+        bundle.cleanup()
     if not result.success:
         raise RuntimeError("The ACE-Step planner returned no plan: {0}".format(result.error or result.status_message))
     metadata = {"bpm": result.bpm, "keyscale": result.keyscale, "duration": result.duration,

@@ -212,6 +212,36 @@ class ServeEnsureTests(unittest.TestCase):
             self.assertIsNone(model_serving.find_reusable_claim(self.claim_root, plan_tokens))
             self.assertIsNone(model_serving.find_reusable_claim(self.claim_root, plan_thinking))
 
+    def test_vlm_reuse_requires_matching_prefix_cache_budget(self):
+        args = build_parser("serve").parse_args([
+            "serve", "ensure", "--path", str(self.model), "--runtime", "mlx-vlm", "--jit",
+            "--port", "8164", "--prefix-cache-gib", "8", "--receipts-dir", str(self.receipts_dir), "--json",
+        ])
+        preview = io.StringIO()
+        with patch("mlx_agent.service_registry.discover_services", return_value={"services": [], "errors": []}), \
+             redirect_stdout(preview):
+            self.assertEqual(_run_serve(args), 2)
+        plan = json.loads(preview.getvalue())["data"]["plan"]
+        self.assertEqual(plan["prefix_cache"], {"gib": 8})
+        receipt = self._start_ready_service(plan, pid=4110)
+
+        with patch("mlx_agent.compute.process_birth_identity", return_value=self.birth), \
+             patch("mlx_agent.compute.process_alive", return_value=True), \
+             patch("mlx_agent.serve._pid_command", return_value=_command_for_receipt(receipt)):
+            for budget in (None, 4):
+                with self.subTest(budget=budget):
+                    other = dict(plan)
+                    if budget is None:
+                        other.pop("prefix_cache")
+                    else:
+                        other["prefix_cache"] = {"gib": budget}
+                    self.assertIsNone(model_serving.find_reusable_claim(self.claim_root, other))
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(_run_serve(args), 0, output.getvalue())
+            self.assertEqual(json.loads(output.getvalue())["data"]["receipt"]["port"], 8164)
+
     def test_never_reuse_retiring_dead_or_argv_mismatched_claim(self):
         plan = plan_start(None, "mlx_lm", RECIPES, path=str(self.model), port=8161)
         receipt = self._start_ready_service(plan, pid=4105)

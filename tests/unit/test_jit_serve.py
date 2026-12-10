@@ -30,8 +30,11 @@ p.add_argument('--stream-release')
 p.add_argument('--usage', action='store_true')
 p.add_argument('--reported-context', type=int)
 p.add_argument('--vlm-preload', action='store_true')
+p.add_argument('--env-out')
 a = p.parse_args()
 with open(a.trace, 'a') as f: f.write('start\\n')
+if a.env_out:
+    Path(a.env_out).write_text(json.dumps({k: v for k, v in os.environ.items() if k.startswith('APC_')}))
 if a.mutate_adapter:
     from pathlib import Path
     (Path(a.adapter_path) / 'adapter_config.json').write_text('{"changed":true}')
@@ -351,6 +354,22 @@ class JITServingTests(unittest.TestCase):
         with self.assertRaises(ServeError): plan_start(**dict(arguments, jit=False))
         with self.assertRaises(ServeError): plan_start(**dict(arguments, runtime='tasks'))
         with self.assertRaises(ServeError): plan_start(**dict(arguments, default_top_p=2))
+
+    def test_prefix_cache_budget_is_reviewed_and_reserved(self):
+        from mlx_agent.memory_policy import reservation, validate
+        from mlx_agent.serving_plan import worker_config
+        arguments = dict(repo=None, runtime='mlx-vlm', recipes=load_recipes(), path=str(self.model),
+                         jit=True, receipts_dir=str(self.root), prefix_cache_gib=8)
+        plan = plan_start(**arguments)
+        self.assertEqual(plan['prefix_cache'], {'gib': 8})
+        config = worker_config(plan, control_token='token', state_path=str(self.root / 'state.json'))
+        self.assertEqual(config['prefix_cache'], {'gib': 8})
+        base = reservation(validate(None), {'runtime': 'mlx-vlm', 'local_path': '/unused'}, weight_bytes=1000000)
+        cached = reservation(validate(None), {'runtime': 'mlx-vlm', 'local_path': '/unused', 'prefix_cache': {'gib': 8}},
+                             weight_bytes=1000000)
+        self.assertEqual(cached['size'] - base['size'], 8 << 30)
+        for change in ({'runtime': 'mlx_lm'}, {'jit': False}, {'prefix_cache_gib': 0}, {'prefix_cache_gib': 65}):
+            with self.assertRaises(ServeError): plan_start(**dict(arguments, **change))
 
     def test_busy_memory_registry_does_not_terminate_the_loaded_worker(self):
         import fcntl
@@ -906,6 +925,17 @@ class JITServingTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.assertEqual(server.server_name, '127.0.0.1')
         self.assertEqual(server.server_port, server.socket.getsockname()[1])
+
+    def test_prefix_cache_reaches_the_worker_environment(self):
+        environment = self.root / 'worker-env.json'
+        config = dict(self.config, prefix_cache={'gib': 8},
+                      worker_argv=self.config['worker_argv'] + ['--env-out', str(environment)])
+        self.port = self.start_gateway(config).server_port
+        with mock.patch.dict(os.environ, {'APC_DISK_ENABLED': '1'}):
+            self.assertEqual(self.request('POST', '/v1/chat/completions', {'messages': []})[0], 200)
+        self.assertEqual(json.loads(environment.read_text()),
+                         {'APC_ENABLED': '1', 'APC_DISK_ENABLED': '0', 'APC_MEMORY_MAX_GB': '8',
+                          'APC_NUM_BLOCKS': '16384', 'APC_CHECKPOINT_ENTRIES': '8'})
 
     def test_endpoint_reachable_without_weights_then_reload_same_local_files(self):
         self.assertEqual(self.request('GET', '/v1/models')[0], 200)

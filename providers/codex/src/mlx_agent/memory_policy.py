@@ -362,7 +362,8 @@ def reservation(policy, config, *, weight_bytes=None):
             size = None
     if size is None:
         return None
-    extra = config.get("shared_prefix_cache", {}).get("mib", 0) * (1 << 20)
+    extra = (config.get("shared_prefix_cache", {}).get("mib", 0) * (1 << 20)
+             + config.get("prefix_cache", {}).get("gib", 0) * (1 << 30))
     size = math.ceil(size) + extra
     dynamic_bytes += extra
     workspace = min(size, runtime_bytes)

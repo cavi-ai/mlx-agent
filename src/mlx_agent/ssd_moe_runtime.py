@@ -17,8 +17,11 @@ import re
 import stat
 import struct
 import sys
+import threading
+from collections import deque
+from concurrent.futures import Future, wait as wait_futures
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Deque, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 
 if __package__:
     from .prefill_runtime import can_wrap_runtime
@@ -63,6 +66,7 @@ else:
 __all__ = [
     "SOURCE_FILES",
     "VERSION_PACKAGES",
+    "LayerPrefetchPredictor",
     "SsdMoeRuntimeError",
     "can_wrap_runtime",
     "identity",
@@ -91,6 +95,94 @@ _SUPPORTED_MLX_DTYPES: FrozenSet[str] = frozenset({
 
 class SsdMoeRuntimeError(RuntimeError):
     """Raised on SSD-MoE runtime invariant, shard verification, or pinned load errors."""
+
+
+class LayerPrefetchPredictor:
+    """Thread-safe sliding-window predictor of per-layer recent/hot experts.
+
+    Pure stdlib and deterministic: ranks candidates for *layer_idx* by recent
+    frequency (descending), most-recently-seen step (descending), and expert ID
+    (ascending). External cache-check predicates run outside the internal lock.
+    """
+
+    def __init__(self, *, window_size: int = 32) -> None:
+        if not _is_strict_int(window_size) or window_size < 1:
+            raise ValueError(
+                f"window_size must be a positive integer, got {window_size!r}"
+            )
+        self.window_size: int = window_size
+        self._lock = threading.Lock()
+        self._history: Dict[int, Deque[Tuple[int, ...]]] = {}
+        self._counts: Dict[int, Dict[int, int]] = {}
+        self._last_seen: Dict[int, Dict[int, int]] = {}
+        self._step: Dict[int, int] = {}
+
+    def record(self, layer_idx: int, expert_ids: Iterable[int]) -> None:
+        """Record observed unique expert IDs for *layer_idx*."""
+        unique = tuple(dict.fromkeys(int(eid) for eid in expert_ids))
+        if not unique:
+            return
+        lidx = int(layer_idx)
+        with self._lock:
+            history = self._history.setdefault(lidx, deque())
+            counts = self._counts.setdefault(lidx, {})
+            last_seen = self._last_seen.setdefault(lidx, {})
+            step = self._step.get(lidx, 0) + 1
+            self._step[lidx] = step
+
+            if len(history) >= self.window_size:
+                oldest = history.popleft()
+                for old_eid in oldest:
+                    rem = counts.get(old_eid, 0) - 1
+                    if rem <= 0:
+                        counts.pop(old_eid, None)
+                        last_seen.pop(old_eid, None)
+                    else:
+                        counts[old_eid] = rem
+
+            history.append(unique)
+            for eid in unique:
+                counts[eid] = counts.get(eid, 0) + 1
+                last_seen[eid] = step
+
+    def predict(
+        self,
+        layer_idx: int,
+        limit: int,
+        *,
+        is_cached: Optional[Callable[[int], bool]] = None,
+    ) -> List[int]:
+        """Predict up to *limit* experts (skipping cached ones if *is_cached* is given)."""
+        if not _is_strict_int(limit) or limit <= 0:
+            return []
+        lidx = int(layer_idx)
+        with self._lock:
+            counts = self._counts.get(lidx)
+            if not counts:
+                return []
+            last_seen = self._last_seen[lidx]
+            ranked = sorted(
+                counts.keys(),
+                key=lambda eid: (-counts[eid], -last_seen[eid], eid),
+            )
+        if is_cached is None:
+            return ranked[:limit]
+        selected: List[int] = []
+        for eid in ranked:
+            if is_cached(eid):
+                continue
+            selected.append(eid)
+            if len(selected) >= limit:
+                break
+        return selected
+
+    def reset(self) -> None:
+        """Clear all recorded per-layer routing history."""
+        with self._lock:
+            self._history.clear()
+            self._counts.clear()
+            self._last_seen.clear()
+            self._step.clear()
 
 VERSION_PACKAGES: Tuple[str, ...] = ("mlx", "mlx-metal", "mlx-lm")
 SOURCE_FILES: Tuple[str, ...] = (
@@ -196,11 +288,15 @@ def patch_mlx_lm_moe_model(
     group_size: Optional[int] = 64,
     mode: Optional[str] = "affine",
     quantization: Optional[Dict[str, Any]] = None,
+    prefetch_predictor: Optional[Any] = None,
 ) -> int:
     """Replace routed MoE switch_mlp modules with StreamedSwitchGLU.
 
     Preserves non-MoE dense layers, routers (gate), and shared_expert /
-    shared_experts modules untouched. Returns the number of patched layers.
+    shared_experts modules untouched. Wires a shared LayerPrefetchPredictor
+    across all patched MoE layers with next_layer_idx pointing to the next
+    patched MoE layer (and None on the final patched layer). Returns the
+    number of patched layers.
     """
     if not isinstance(streamer, ExpertStreamer):
         raise TypeError(
@@ -211,6 +307,11 @@ def patch_mlx_lm_moe_model(
         return 0
 
     indexed_layers = set(streamer.index.layer_indices)
+    predictor = (
+        prefetch_predictor
+        if prefetch_predictor is not None
+        else LayerPrefetchPredictor()
+    )
     named_modules = getattr(model, "named_modules", None)
     module_paths = (
         {id(module): name for name, module in named_modules()}
@@ -235,40 +336,44 @@ def patch_mlx_lm_moe_model(
             streamer, layer_idx, bits=bits, group_size=group_size, mode=mode,
             max_experts_per_batch=streamer.io_workers,
             projection_quantization=overrides,
+            prefetch_predictor=predictor,
         )
 
-    patched = 0
+    patched_switches: List[StreamedSwitchGLU] = []
 
     for layer_idx, layer in enumerate(layers):
         if layer_idx not in indexed_layers:
             continue
 
-        layer_patched = False
+        new_switch: Optional[StreamedSwitchGLU] = None
         for attr in ("mlp", "block_sparse_moe", "feed_forward"):
             container = getattr(layer, attr, None)
             if container is None:
                 continue
             switch = getattr(container, "switch_mlp", None)
             if switch is not None:
-                container.switch_mlp = replacement(switch, layer_idx)
-                layer_patched = True
+                new_switch = replacement(switch, layer_idx)
+                container.switch_mlp = new_switch
                 break
             experts = getattr(container, "experts", None)
             if _is_switch_glu_like(experts):
-                container.experts = replacement(experts, layer_idx)
-                layer_patched = True
+                new_switch = replacement(experts, layer_idx)
+                container.experts = new_switch
                 break
 
-        if not layer_patched:
+        if new_switch is None:
             switch = getattr(layer, "switch_mlp", None)
             if switch is not None:
-                layer.switch_mlp = replacement(switch, layer_idx)
-                layer_patched = True
+                new_switch = replacement(switch, layer_idx)
+                layer.switch_mlp = new_switch
 
-        if layer_patched:
-            patched += 1
+        if new_switch is not None:
+            patched_switches.append(new_switch)
 
-    return patched
+    for pos in range(len(patched_switches) - 1):
+        patched_switches[pos].next_layer_idx = patched_switches[pos + 1].layer_idx
+
+    return len(patched_switches)
 
 
 def _read_verified_safetensors_header(
@@ -325,17 +430,46 @@ def _read_verified_safetensors_header(
     return 8 + header_len, header
 
 
+def _drain_pending_futures(
+    pending: List[Optional[Tuple[TensorSlice, Future[bytes]]]],
+) -> None:
+    """Cancel queued shard reads and wait for all active worker reads to exit."""
+    active = [item[1] for item in pending if item is not None]
+    pending.clear()
+    if not active:
+        return
+    for fut in active:
+        fut.cancel()
+    wait_futures(active)
+
+
 def _load_pinned_weights(
     index: SafeTensorsExpertIndex,
     streamer: Optional[ExpertStreamer] = None,
 ) -> Dict[str, Any]:
     """Load only non-routed-expert tensors from TOCTOU-verified shards via pread.
 
+    When *streamer* provides a multi-worker executor, raw pread_exact reads run
+    in bounded batches on worker threads (pure bytes only) while
+    _bytes_to_mlx_tensor runs strictly on the calling thread. All shard futures
+    are drained/cancelled before post-load os.fstat(fd) TOCTOU verification and
+    before os.close(fd).
+
     Never falls back to mx.load(shard_path), which would materialize routed MoE
     expert weights into unified RAM. Fails closed on shard mismatch, non-regular
     files, corrupt headers/entries, or unsupported dtypes.
     """
-    del streamer
+    executor = None
+    max_workers = 1
+    if streamer is not None:
+        if getattr(streamer, "is_closed", False):
+            raise SsdMoeRuntimeError("ExpertStreamer is closed")
+        cand_executor = getattr(streamer, "_executor", None)
+        io_workers = getattr(streamer, "io_workers", 1)
+        if cand_executor is not None and _is_strict_int(io_workers) and io_workers > 1:
+            executor = cand_executor
+            max_workers = io_workers
+
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NONBLOCK", 0)
@@ -349,6 +483,7 @@ def _load_pinned_weights(
             raise SsdMoeIndexError(
                 f"Cannot open shard {shard_path!r}: {exc}"
             ) from exc
+        pending: List[Optional[Tuple[TensorSlice, Future[bytes]]]] = []
         try:
             shard_stat = os.fstat(fd)
             if not stat.S_ISREG(shard_stat.st_mode):
@@ -364,6 +499,7 @@ def _load_pinned_weights(
             data_base, header = _read_verified_safetensors_header(
                 fd, shard_path, file_size
             )
+            slices: List[TensorSlice] = []
             for name, meta in header.items():
                 if name == "__metadata__":
                     continue
@@ -381,32 +517,78 @@ def _load_pinned_weights(
                         f"Unsupported safetensors dtype {dtype!r} for pinned tensor "
                         f"{name!r} in {shard_path!r}"
                     )
-                tslice = TensorSlice(
-                    shard_path=shard_path,
-                    tensor_name=name,
-                    dtype=dtype,
-                    shape=shape,
-                    file_offset=data_base + start_off,
-                    nbytes=nbytes,
+                slices.append(
+                    TensorSlice(
+                        shard_path=shard_path,
+                        tensor_name=name,
+                        dtype=dtype,
+                        shape=shape,
+                        file_offset=data_base + start_off,
+                        nbytes=nbytes,
+                    )
                 )
-                try:
-                    raw = pread_exact(fd, tslice.nbytes, tslice.file_offset)
-                except (EOFError, OSError, ValueError) as exc:
-                    raise SsdMoeRuntimeError(
-                        f"Failed to read pinned tensor {name!r} from {shard_path!r}: {exc}"
-                    ) from exc
-                try:
-                    pinned_weights[name] = _bytes_to_mlx_tensor(raw, tslice)
-                except ValueError as exc:
-                    raise SsdMoeRuntimeError(
-                        f"Unsupported dtype or corrupt pinned tensor {name!r} "
-                        f"(dtype={dtype!r}, shape={shape!r}) in {shard_path!r}: {exc}"
-                    ) from exc
+
+            if executor is not None and len(slices) > 1:
+                for start in range(0, len(slices), max_workers):
+                    batch = slices[start : start + max_workers]
+                    for tslice in batch:
+                        fut = executor.submit(
+                            pread_exact, fd, tslice.nbytes, tslice.file_offset
+                        )
+                        pending.append((tslice, fut))
+                    for i in range(len(pending)):
+                        item = pending[i]
+                        assert item is not None
+                        tslice, fut = item
+                        try:
+                            raw = fut.result()
+                        except (EOFError, OSError, ValueError) as exc:
+                            raise SsdMoeRuntimeError(
+                                f"Failed to read pinned tensor {tslice.tensor_name!r} "
+                                f"from {shard_path!r}: {exc}"
+                            ) from exc
+                        pending[i] = None
+                        try:
+                            pinned_weights[tslice.tensor_name] = _bytes_to_mlx_tensor(
+                                raw, tslice
+                            )
+                        except ValueError as exc:
+                            raise SsdMoeRuntimeError(
+                                f"Unsupported dtype or corrupt pinned tensor {tslice.tensor_name!r} "
+                                f"(dtype={tslice.dtype!r}, shape={tslice.shape!r}) "
+                                f"in {shard_path!r}: {exc}"
+                            ) from exc
+                        del raw
+                    pending.clear()
+            else:
+                for tslice in slices:
+                    try:
+                        raw = pread_exact(fd, tslice.nbytes, tslice.file_offset)
+                    except (EOFError, OSError, ValueError) as exc:
+                        raise SsdMoeRuntimeError(
+                            f"Failed to read pinned tensor {tslice.tensor_name!r} "
+                            f"from {shard_path!r}: {exc}"
+                        ) from exc
+                    try:
+                        pinned_weights[tslice.tensor_name] = _bytes_to_mlx_tensor(
+                            raw, tslice
+                        )
+                    except ValueError as exc:
+                        raise SsdMoeRuntimeError(
+                            f"Unsupported dtype or corrupt pinned tensor {tslice.tensor_name!r} "
+                            f"(dtype={tslice.dtype!r}, shape={tslice.shape!r}) "
+                            f"in {shard_path!r}: {exc}"
+                        ) from exc
+                    del raw
+
+            # All shard futures are already completed before post-load TOCTOU fstat.
+            _drain_pending_futures(pending)
             if not index._shard_matches(shard_path, os.fstat(fd)):
                 raise SsdMoeRuntimeError(
                     f"Shard changed while loading pinned weights: {shard_path!r}"
                 )
         finally:
+            _drain_pending_futures(pending)
             os.close(fd)
     return pinned_weights
 

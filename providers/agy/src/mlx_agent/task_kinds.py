@@ -20,7 +20,7 @@ from .music import plan_music, run_music, validate_parameters as validate_music
 from .mesh import MeshError, plan_mesh, run_mesh, validate_bbox, validate_glb
 from .segment import plan_segment, run_segment
 from .separate import plan_separate, run_separate
-from .speak import plan_speak, run_speak
+from .speak import _safe_ref_audio, plan_speak, run_speak
 from .task_contracts import (MEDIA_REQUEST_SCHEMA, MEDIA_RUN_SCHEMA, REQUEST_SCHEMA, RUN_SCHEMA, TaskError,
                              absolute_path, encoded, finite_number)
 from .transcribe import plan_transcribe, run_transcribe
@@ -131,22 +131,43 @@ def _validate_classification(parameters):
 
 
 def _validate_music(parameters):
-    allowed = {"caption", "lyrics", "duration", "steps", "seed", "bpm", "time_signature", "reference", "key", "keep_caption"}
-    if "caption" not in parameters or set(parameters) - allowed:
+    allowed = {"caption", "lyrics", "duration", "steps", "seed", "bpm", "time_signature", "reference", "key",
+               "keep_caption", "guidance", "shift", "planner_mode", "planner_temp", "language", "lora",
+               "task", "source", "cover_strength", "repaint_start", "repaint_end", "tracks"}
+    if "caption" not in parameters or set(parameters) - allowed or any(value is None for value in parameters.values()):
         raise _invalid("Music parameters need a caption and supported generation settings.")
-    return validate_music(parameters["caption"], parameters.get("lyrics", "[instrumental]"),
-                          parameters.get("duration", 15.0), parameters.get("steps", 30), parameters.get("seed", 42),
-                          parameters.get("bpm"), parameters.get("time_signature"), parameters.get("reference"),
-                          parameters.get("key"), parameters.get("keep_caption", False))
+    return validate_music(
+        parameters["caption"], parameters.get("lyrics", "[instrumental]"),
+        parameters.get("duration", 15.0), parameters.get("steps", 30), parameters.get("seed", 42),
+        parameters.get("bpm"), parameters.get("time_signature"), parameters.get("reference"),
+        parameters.get("key"), parameters.get("keep_caption", False),
+        task=parameters.get("task", "text2music"), source=parameters.get("source"),
+        cover_strength=parameters.get("cover_strength"), repaint_start=parameters.get("repaint_start"),
+        repaint_end=parameters.get("repaint_end"), tracks=parameters.get("tracks"),
+        guidance=parameters.get("guidance"), shift=parameters.get("shift"),
+        planner_mode=parameters.get("planner_mode"), planner_temp=parameters.get("planner_temp"),
+        language=parameters.get("language"), lora=parameters.get("lora"),
+    )
 
 
 def _validate_transcribe(parameters):
-    _require_keys(parameters, ("audio_path",), ("language", "words"),
-                  "Transcription parameters need audio_path and optional language and words.")
+    _require_keys(parameters, ("audio_path",), ("language", "words", "prompt", "temperature", "delay_ms", "frame_len"),
+                  "Transcription parameters need audio_path and optional language, words, prompt, temperature, delay_ms and frame_len.")
     _require_absolute(parameters, "audio_path")
-    _require_string(parameters, "language")
+    _require_string(parameters, "language", "prompt")
+    if "prompt" in parameters and (not parameters["prompt"].strip() or len(parameters["prompt"]) > 2000
+                                   or any(ord(c) < 32 and c not in "\n\t" for c in parameters["prompt"])):
+        raise _invalid("prompt must be 1..2000 non-blank characters.")
     if "words" in parameters and not isinstance(parameters["words"], bool):
         raise _invalid("words must be true or false.")
+    _require_finite(parameters, "temperature", "frame_len")
+    if "temperature" in parameters and not 0.0 <= parameters["temperature"] <= 2.0:
+        raise _invalid("temperature must be 0..2.")
+    _require_integer(parameters, "delay_ms")
+    if "delay_ms" in parameters and not 0 <= parameters["delay_ms"] <= 10000:
+        raise _invalid("delay_ms must be 0..10000.")
+    if "frame_len" in parameters and not 0.01 <= parameters["frame_len"] <= 60.0:
+        raise _invalid("frame_len must be 0.01..60.0.")
     return parameters
 
 
@@ -161,12 +182,33 @@ def _validate_separation(parameters):
 
 
 def _validate_speak(parameters):
-    _require_keys(parameters, ("text",), ("voice", "speed", "lang_code"), "Speech parameters need text and supported synthesis settings.")
-    _require_string(parameters, "text", "voice")
+    _require_keys(parameters, ("text",),
+                  ("voice", "speed", "lang_code", "ref_audio", "ref_text", "instruct", "temperature", "top_p", "seed"),
+                  "Speech parameters need text and supported synthesis settings.")
+    _require_string(parameters, "text", "voice", "lang_code", "ref_text", "instruct")
     if "speed" in parameters and (isinstance(parameters["speed"], bool) or not isinstance(parameters["speed"], (int, float))
                                    or not math.isfinite(parameters["speed"])):
         raise _invalid("speed must be a finite number.")
-    _require_string(parameters, "lang_code")
+    if "ref_audio" in parameters:
+        _safe_ref_audio(parameters["ref_audio"])
+    if "ref_text" in parameters:
+        if "ref_audio" not in parameters:
+            raise _invalid("ref_text requires ref_audio.")
+        ref_text = parameters["ref_text"]
+        if not ref_text.strip() or len(ref_text) > 2000 or any(ord(c) < 32 and c not in "\n\t" for c in ref_text):
+            raise _invalid("ref_text must be 1..2000 non-blank characters.")
+    if "instruct" in parameters:
+        instruct = parameters["instruct"]
+        if not instruct.strip() or len(instruct) > 1000 or any(ord(c) < 32 and c not in "\n\t" for c in instruct):
+            raise _invalid("instruct must be 1..1000 non-blank characters.")
+    _require_finite(parameters, "temperature", "top_p")
+    if "temperature" in parameters and not 0.0 <= parameters["temperature"] <= 2.0:
+        raise _invalid("temperature must be 0..2.")
+    if "top_p" in parameters and not 0.0 < parameters["top_p"] <= 1.0:
+        raise _invalid("top_p must be greater than 0 and at most 1.")
+    _require_integer(parameters, "seed")
+    if "seed" in parameters and not 0 <= parameters["seed"] <= 2**32 - 1:
+        raise _invalid("seed must be a 32-bit unsigned integer.")
     return parameters
 
 
@@ -237,17 +279,31 @@ def _validate_video_understanding(parameters):
 
 
 def _validate_mesh(parameters):
-    _require_keys(parameters, ("image_path",), ("steps", "seed", "resolution", "guidance", "max_faces", "denoiser_cache", "cache_memory_mib", "views", "guide", "bbox"),
+    _require_keys(parameters, ("image_path",),
+                  ("steps", "seed", "resolution", "guidance", "max_faces", "denoiser_cache", "cache_memory_mib",
+                   "views", "guide", "bbox", "ss_steps", "slat_steps", "tex_steps",
+                   "ss_guidance", "slat_guidance", "tex_guidance", "no_texture", "decimate_aggression"),
                   "Mesh-generation parameters need image_path and supported generation settings.")
     _require_absolute(parameters, "image_path")
-    _require_integer(parameters, "steps", "seed", "resolution", "max_faces", "cache_memory_mib")
+    _require_integer(parameters, "steps", "seed", "resolution", "max_faces", "cache_memory_mib",
+                     "ss_steps", "slat_steps", "tex_steps", "decimate_aggression")
     if 'cache_memory_mib' in parameters and not 8 <= parameters['cache_memory_mib'] <= 4096:
         raise TaskError('invalid_parameters', 'cache_memory_mib must be 8..4096.')
     if 'denoiser_cache' in parameters:
         _require_string(parameters, 'denoiser_cache')
         if parameters['denoiser_cache'] not in ('off','adaptive'):
             raise TaskError('invalid_parameters', 'denoiser_cache must be off or adaptive.')
-    _require_finite(parameters, "guidance")
+    for key in ("ss_steps", "slat_steps", "tex_steps"):
+        if key in parameters and not 1 <= parameters[key] <= 100:
+            raise _invalid(key + " must be an integer 1..100.")
+    _require_finite(parameters, "guidance", "ss_guidance", "slat_guidance", "tex_guidance")
+    for key in ("ss_guidance", "slat_guidance", "tex_guidance"):
+        if key in parameters and not 1.0 <= parameters[key] <= 20.0:
+            raise _invalid(key + " must be finite and between 1 and 20.")
+    if "no_texture" in parameters and type(parameters["no_texture"]) is not bool:
+        raise _invalid("no_texture must be true or false.")
+    if "decimate_aggression" in parameters and not 1 <= parameters["decimate_aggression"] <= 10:
+        raise _invalid("decimate_aggression must be an integer 1..10.")
     if "guide" in parameters:
         _require_absolute(parameters, "guide")
     if "bbox" in parameters:
@@ -278,15 +334,23 @@ def _plan_classification(model, parameters, output, media, directory):
 
 
 def _plan_music(model, parameters, output, media, directory):
-    return plan_music(model, parameters["caption"], parameters["lyrics"], output,
-                      duration=parameters["duration"], steps=parameters["steps"], seed=parameters["seed"],
-                      bpm=parameters.get("bpm"), time_signature=parameters.get("time_signature"),
-                      reference=parameters.get("reference"), key=parameters.get("key"),
-                      keep_caption=parameters.get("keep_caption", False))
+    return plan_music(
+        model, parameters["caption"], parameters["lyrics"], output,
+        duration=parameters["duration"], steps=parameters["steps"], seed=parameters["seed"],
+        bpm=parameters.get("bpm"), time_signature=parameters.get("time_signature"),
+        reference=parameters.get("reference"), key=parameters.get("key"),
+        keep_caption=parameters.get("keep_caption", False),
+        task=parameters.get("task", "text2music"), source=parameters.get("source"),
+        cover_strength=parameters.get("cover_strength"), repaint_start=parameters.get("repaint_start"),
+        repaint_end=parameters.get("repaint_end"), tracks=parameters.get("tracks"),
+        guidance=parameters.get("guidance"), shift=parameters.get("shift"),
+        planner_mode=parameters.get("planner_mode"), planner_temp=parameters.get("planner_temp"),
+        language=parameters.get("language"), lora=parameters.get("lora"),
+    )
 
 
 def _plan_transcribe(model, parameters, output, media, directory):
-    return plan_transcribe(model, media, **_options(parameters, ("language", "words")))
+    return plan_transcribe(model, media, **_options(parameters, ("language", "words", "prompt", "temperature", "delay_ms", "frame_len")))
 
 
 def _plan_separation(model, parameters, output, media, directory):
@@ -294,8 +358,9 @@ def _plan_separation(model, parameters, output, media, directory):
     if part == "stem":
         plan = plan_separate(model, media, output, prompt=prompt)
     else:
-        # One run writes both parts; the rest is published and the stem is removed after the run.
+        # Skip writing stem.wav to disk when only the remainder is requested.
         plan = plan_separate(model, media, str(Path(directory) / "stem.wav"), rest=output, prompt=prompt)
+        plan["argv"] = [*plan["argv"], "--skip-stem"]
     return {**plan, "part": part}
 
 
@@ -310,7 +375,11 @@ def _run_separation(plan, **options):
 
 
 def _plan_speak(model, parameters, output, media, directory):
-    return plan_speak(model, parameters["text"], output, **_options(parameters, ("voice", "speed", "lang_code")))
+    return plan_speak(
+        model, parameters["text"], output,
+        **_options(parameters, ("voice", "speed", "lang_code", "ref_audio", "ref_text",
+                                "instruct", "temperature", "top_p", "seed")),
+    )
 
 
 def _plan_image_generation(model, parameters, output, media, directory):
@@ -334,7 +403,14 @@ def _plan_video_understanding(model, parameters, output, media, directory):
 
 
 def _plan_mesh(model, parameters, output, media, directory):
-    return plan_mesh(model, media, output, **_options(parameters, ("steps", "seed", "resolution", "guidance", "max_faces", "denoiser_cache", "cache_memory_mib", "views", "guide", "bbox")))
+    return plan_mesh(
+        model, media, output,
+        **_options(parameters, (
+            "steps", "seed", "resolution", "guidance", "max_faces", "denoiser_cache", "cache_memory_mib",
+            "views", "guide", "bbox", "ss_steps", "slat_steps", "tex_steps",
+            "ss_guidance", "slat_guidance", "tex_guidance", "no_texture", "decimate_aggression",
+        )),
+    )
 
 
 def _check_mesh_output(path, plan):

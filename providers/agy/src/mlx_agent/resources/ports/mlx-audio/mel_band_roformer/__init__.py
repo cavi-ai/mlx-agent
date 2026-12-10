@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 PCM_BLOCK_FRAMES = 65_536
+DEFAULT_BATCH_SIZE = 4
 
 
 def load(path):
@@ -21,7 +22,7 @@ def load(path):
     return model
 
 
-def separate(model, mixture):
+def separate(model, mixture, batch_size=1):
     """Vocals for a [channels, samples] float32 mix.
 
     The model sees `chunk_size` samples at a time, `num_overlap` chunks over each sample; the chunk
@@ -29,20 +30,24 @@ def separate(model, mixture):
     """
     import mlx.core as mx
 
+    batch_size = max(1, int(batch_size))
     chunk = int(model.config.chunk_size)
     step = chunk // int(model.config.num_overlap)
     border = chunk - step
     length = mixture.shape[1]
-    starts = range(0, border + length, step)
+    starts = list(range(0, border + length, step))
     padded = np.zeros((mixture.shape[0], starts[-1] + chunk), dtype=np.float32)
     padded[:, border:border + length] = mixture
     window = (np.hanning(chunk) if border else np.ones(chunk)).astype(np.float32)
     total = np.zeros_like(padded)
     weight = np.zeros(padded.shape[1], dtype=np.float32)
-    for start in starts:
-        vocals = model(mx.array(padded[None, :, start:start + chunk]))[0]
-        total[:, start:start + chunk] += np.array(vocals.astype(mx.float32)) * window
-        weight[start:start + chunk] += window
+    for index in range(0, len(starts), batch_size):
+        batch_starts = starts[index:index + batch_size]
+        batch = np.stack([padded[:, start:start + chunk] for start in batch_starts], axis=0)
+        vocals_batch = np.array(model(mx.array(batch)).astype(mx.float32))
+        for start, vocals in zip(batch_starts, vocals_batch):
+            total[:, start:start + chunk] += vocals * window
+            weight[start:start + chunk] += window
     return total[:, border:border + length] / weight[border:border + length]
 
 
@@ -91,22 +96,25 @@ def _publish_stem(staged, target):
     return identity
 
 
-def generate(model, audio, out, rest=None):
+def generate(model, audio, out, rest=None, skip_stem=False, batch_size=DEFAULT_BATCH_SIZE):
     from mlx_audio.audio_io import read
 
+    if skip_stem and not rest:
+        raise ValueError("skip_stem requires a rest output path.")
     rate = int(model.config.sample_rate)
     samples, _ = read(audio, always_2d=True, dtype="float32", sample_rate=rate, nchannels=2)
     mixture = np.ascontiguousarray(samples.T)
-    vocals = separate(model, mixture)
+    vocals = separate(model, mixture, batch_size=batch_size)
     with ExitStack() as stack:
-        staged_vocals = _stage_stem(stack, out, vocals, rate)
+        staged_vocals = _stage_stem(stack, out, vocals, rate) if not skip_stem else None
         staged_rest = _stage_stem(stack, rest, vocals, rate, mixture) if rest else None
-        vocal_identity = _publish_stem(staged_vocals, out)
+        vocal_identity = _publish_stem(staged_vocals, out) if staged_vocals is not None else None
         if staged_rest is not None:
             try:
                 _publish_stem(staged_rest, rest)
             except OSError:
-                _remove_owned_stem(out, vocal_identity)
+                if vocal_identity is not None:
+                    _remove_owned_stem(out, vocal_identity)
                 raise
     result = {"path": out, "sample_rate": rate, "audio_seconds": round(mixture.shape[1] / rate, 3)}
     if rest:

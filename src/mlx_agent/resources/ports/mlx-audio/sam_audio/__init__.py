@@ -95,28 +95,39 @@ def fit(samples, length):
     return np.pad(row, ((0, 0), (0, length - row.shape[1])))
 
 
-def generate(model, audio, out, rest=None, prompt=None):
+def generate(model, audio, out, rest=None, prompt=None, skip_stem=False):
     import mlx.core as mx
     from mlx_audio.audio_io import read
 
     if not prompt:
         raise ValueError("SAM-Audio separates the sound a prompt names; pass a prompt.")
+    if skip_stem and not rest:
+        raise ValueError("skip_stem requires a rest output path.")
     rate = int(model.sample_rate)
-    samples, _ = read(audio, always_2d=True, dtype="float32", sample_rate=rate, nchannels=1)
-    length = samples.shape[0]
-    result = model.separate_long(mx.array(np.ascontiguousarray(samples.T)[None]), [prompt])
-    target = fit(np.array(result.target[0].astype(mx.float32)), length)
-    residual = fit(np.array(result.residual[0].astype(mx.float32)), length) if rest else None
+    samples, _ = read(audio, always_2d=True, dtype="float32", sample_rate=rate)
+    length, channels = samples.shape
+    target_channels = []
+    residual_channels = []
+    for channel in range(channels):
+        mono = np.ascontiguousarray(samples[:, channel:channel + 1].T)[None]
+        result = model.separate_long(mx.array(mono), [prompt])
+        if not skip_stem:
+            target_channels.append(fit(np.array(result.target[0].astype(mx.float32)), length))
+        if rest:
+            residual_channels.append(fit(np.array(result.residual[0].astype(mx.float32)), length))
+    target = np.vstack(target_channels) if not skip_stem else None
+    residual = np.vstack(residual_channels) if rest else None
     stems = _stems()
     with ExitStack() as stack:
-        staged_target = stems._stage_stem(stack, out, target, rate)
+        staged_target = stems._stage_stem(stack, out, target, rate) if not skip_stem else None
         staged_rest = stems._stage_stem(stack, rest, residual, rate) if rest else None
-        identity = stems._publish_stem(staged_target, out)
+        identity = stems._publish_stem(staged_target, out) if staged_target is not None else None
         if staged_rest is not None:
             try:
                 stems._publish_stem(staged_rest, rest)
             except OSError:
-                stems._remove_owned_stem(out, identity)
+                if identity is not None:
+                    stems._remove_owned_stem(out, identity)
                 raise
     value = {"path": out, "prompt": prompt, "sample_rate": rate, "audio_seconds": round(length / rate, 3)}
     if rest:

@@ -24,6 +24,12 @@ REFRESH_WAIT_SECONDS = 12
 REFRESH_RETRY_SECONDS = 1
 MAX_STALE_SECONDS = 30
 OPERATION = "serve-front-door"
+FORWARDED_RESPONSE_HEADERS = {
+    "x-mlx-queue-position": "X-MLX-Queue-Position",
+    "x-mlx-estimated-wait-ms": "X-MLX-Estimated-Wait-Ms",
+    "x-mlx-active-requests": "X-MLX-Active-Requests",
+    "retry-after": "Retry-After",
+}
 
 
 class FrontDoorError(ValueError):
@@ -34,6 +40,36 @@ class FrontDoorError(ValueError):
         self.code, self.remediation = code, remediation
 
 
+def _safe_header_value(value):
+    if not isinstance(value, str):
+        return None
+    if "\r" in value or "\n" in value or "\x00" in value:
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
+def _claim_matches_retiring(row, pid, birth, port):
+    if not isinstance(row, dict) or row.get("kind") != "service" or row.get("retiring") is not True:
+        return False
+    if type(pid) is int and pid > 0 and isinstance(birth, str) and birth:
+        row_birth = row.get("birth")
+        if row.get("pid") != pid or not isinstance(row_birth, str):
+            return False
+        if " ".join(row_birth.split()) != " ".join(birth.split()):
+            return False
+        service = row.get("service")
+        if (type(port) is int and 1 <= port <= 65535
+                and isinstance(service, dict) and type(service.get("port")) is int):
+            return service["port"] == port
+        return True
+    if type(port) is int and 1 <= port <= 65535:
+        service = row.get("service")
+        if isinstance(service, dict) and service.get("port") == port:
+            return True
+    return False
+
+
 def _is_retiring(entry):
     if entry.get("retiring") is True or entry.get("state") == "retiring":
         return True
@@ -41,20 +77,53 @@ def _is_retiring(entry):
         nested = entry.get(nested_key)
         if isinstance(nested, dict) and (nested.get("retiring") is True or nested.get("state") == "retiring"):
             return True
-    pid, birth, path = entry.get("pid"), entry.get("process_started_at"), entry.get("path")
-    if type(pid) is int and pid > 0 and isinstance(birth, str) and birth and isinstance(path, str) and path:
-        try:
-            import hashlib
-            from .model_serving import _read_claims, resolve_model, state_root
-            root = state_root()
-            if root.is_dir():
-                key = hashlib.sha256(resolve_model(path).encode()).hexdigest()
-                for row in _read_claims(root, key):
-                    if (row.get("kind") == "service" and row.get("pid") == pid
-                            and row.get("birth") == birth and row.get("retiring") is True):
-                        return True
-        except Exception:
-            pass
+    pid, birth, port = entry.get("pid"), entry.get("process_started_at"), entry.get("port")
+    has_identity = type(pid) is int and pid > 0 and isinstance(birth, str) and bool(birth)
+    has_port = type(port) is int and 1 <= port <= 65535
+    if not (has_identity or has_port):
+        return False
+    try:
+        import hashlib
+        import re
+        from .model_serving import live_claims, resolve_model, state_root
+        root = state_root()
+        if not root.is_dir():
+            return False
+        keys = []
+        for field in ("model_artifact", "splash_model_dir", "path", "repo"):
+            selector = entry.get(field)
+            if not isinstance(selector, str) or not selector:
+                continue
+            resolved = None
+            try:
+                resolved = resolve_model(selector)
+            except (OSError, ValueError, TypeError, RuntimeError):
+                if (field == "model_artifact" and selector.startswith("/")
+                        and "\x00" not in selector and os.path.normpath(selector) == selector):
+                    resolved = selector
+            if resolved:
+                key = hashlib.sha256(resolved.encode()).hexdigest()
+                if key not in keys:
+                    keys.append(key)
+        if not keys and (has_identity or isinstance(entry.get("repo"), str)):
+            with os.scandir(root) as entries:
+                for item in entries:
+                    if re.fullmatch(r"[0-9a-f]{64}\.json", item.name):
+                        keys.append(item.name[:-5])
+                        if len(keys) >= 64:
+                            break
+        for key in keys:
+            if not os.path.lexists(root / (key + ".json")):
+                continue
+            try:
+                rows = live_claims(root, key)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                continue
+            for row in rows:
+                if _claim_matches_retiring(row, pid, birth, port):
+                    return True
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        pass
     return False
 
 
@@ -224,9 +293,24 @@ class FrontDoorHandler(GatewayHandler):
     def _forward(self, model, payload):
         # The guard admitted exactly one credential; the route verifies the same key digest.
         headers = {"Content-Type": "application/json"}
-        for name in ("Authorization", "x-api-key", "X-MLX-Agent-Id"):
-            if self.headers.get(name) is not None:
-                headers[name] = self.headers[name]
+        for name in ("Authorization", "x-api-key"):
+            value = self.headers.get(name)
+            if value is not None:
+                if "\r" in value or "\n" in value or "\x00" in value:
+                    raise GatewayError(400, "invalid_header", "Request header contains invalid control characters.")
+                headers[name] = value
+        agent_values = (self.headers.get_all("X-MLX-Agent-Id")
+                        if hasattr(self.headers, "get_all") else
+                        ([self.headers["X-MLX-Agent-Id"]] if self.headers.get("X-MLX-Agent-Id") is not None else None))
+        if agent_values:
+            if len(agent_values) > 1:
+                raise GatewayError(400, "invalid_header", "Multiple X-MLX-Agent-Id headers are not allowed.")
+            raw_agent = agent_values[0]
+            if not isinstance(raw_agent, str) or "\r" in raw_agent or "\n" in raw_agent or "\x00" in raw_agent:
+                raise GatewayError(400, "invalid_header", "X-MLX-Agent-Id contains invalid control characters.")
+            cleaned_agent = raw_agent.strip()
+            if cleaned_agent:
+                headers["X-MLX-Agent-Id"] = cleaned_agent[:128]
         connection = None
         response = None
         started = False
@@ -237,13 +321,20 @@ class FrontDoorHandler(GatewayHandler):
             connection.request("POST", self.path, payload, headers)
             response = Reply(connection, self.server.relay_limits, client=self.connection).getresponse()
             self.send_response(response.status)
-            self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
+            content_type = _safe_header_value(response.getheader("Content-Type", "application/json")) or "application/json"
+            self.send_header("Content-Type", content_type)
             if response.status == 401:
                 self.send_header("WWW-Authenticate", "Bearer")
+            forwarded = set()
             for header_name, header_value in response.getheaders():
                 lower = header_name.lower()
-                if lower.startswith("x-mlx-") or lower == "retry-after":
-                    self.send_header(header_name, header_value)
+                canonical = FORWARDED_RESPONSE_HEADERS.get(lower)
+                if canonical is None or lower in forwarded:
+                    continue
+                safe_value = _safe_header_value(header_value)
+                if safe_value is not None:
+                    self.send_header(canonical, safe_value)
+                    forwarded.add(lower)
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True

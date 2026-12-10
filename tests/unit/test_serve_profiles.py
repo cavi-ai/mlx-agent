@@ -125,6 +125,25 @@ class ServeProfileTests(unittest.TestCase):
             self.assertNotEqual(code, 0, output.getvalue())
         self.assertNotIn('bad-cli-moe', profiles.list_profiles(self.root))
 
+    def test_oversized_ssd_moe_profile_budget_returns_structured_error(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from mlx_agent.cli import main
+
+        settings = dict(min_headroom_gb=8, idle_timeout=300, keep_loaded=False,
+                        unload_under_pressure=True, ssd_moe_expert_memory_gb=12.5)
+        profiles.save_profile("moe", settings, self.root)
+        profile_path = next(self.root.rglob("moe.json"))
+        profile_path.write_text(json.dumps(dict(settings, ssd_moe_expert_memory_gb=10**400)))
+
+        output = StringIO()
+        with redirect_stdout(output):
+            code = main(["serve", "profile", "show", "moe", "--receipts-dir", str(self.root), "--json"])
+        self.assertEqual(code, 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["error"]["code"], "serve_failed")
+        self.assertIn("between 0.1 and 4096 GB", result["error"]["message"])
+
     def test_ssd_moe_profile_flows_through_serve_start_with_override_and_runtime_gate(self):
         import io
         from contextlib import redirect_stdout

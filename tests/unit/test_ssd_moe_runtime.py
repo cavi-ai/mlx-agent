@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -24,6 +25,7 @@ from mlx_agent.ssd_moe_runtime import (
     SOURCE_FILES,
     LayerPrefetchPredictor,
     SsdMoeRuntimeError,
+    _drain_pending_futures,
     _load_pinned_weights,
     can_wrap_runtime,
     identity,
@@ -535,6 +537,27 @@ class TestPinnedWeightsSecurityAndInvariants(unittest.TestCase):
             self.assertEqual(len(pread_indices), 4)
             self.assertLess(max(pread_indices), fstat_indices[-1])
             self.assertLess(fstat_indices[-1], close_idx)
+
+    def test_pinned_read_cleanup_returns_after_executor_cancels_queued_read(self) -> None:
+        release_worker = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(release_worker.wait, 5)
+            queued = executor.submit(bytes)
+            executor.shutdown(wait=False, cancel_futures=True)
+            release_worker.set()
+        self.assertTrue(queued.cancelled())
+
+        pending = [(None, queued)]
+        cleanup = threading.Thread(target=_drain_pending_futures, args=(pending,), daemon=True)
+        cleanup.start()
+        cleanup.join(timeout=1)
+        stalled = cleanup.is_alive()
+        if stalled:
+            # Release a regressed wait() so it doesn't leave a test thread behind.
+            queued.set_running_or_notify_cancel()
+            cleanup.join(timeout=1)
+        self.assertFalse(stalled, "Cleanup waited for an already cancelled read")
+        self.assertEqual(pending, [])
 
     def test_parallel_pinned_weights_post_load_toctou_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

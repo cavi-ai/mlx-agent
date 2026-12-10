@@ -436,11 +436,8 @@ def _drain_pending_futures(
     """Cancel queued shard reads and wait for all active worker reads to exit."""
     active = [item[1] for item in pending if item is not None]
     pending.clear()
-    if not active:
-        return
-    for fut in active:
-        fut.cancel()
-    wait_futures(active)
+    # An executor can remove a cancelled job from its queue without notifying wait().
+    wait_futures([future for future in active if not future.cancel()])
 
 
 def _load_pinned_weights(

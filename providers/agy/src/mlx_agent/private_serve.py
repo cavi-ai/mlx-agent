@@ -14,6 +14,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 from http.server import ThreadingHTTPServer
 from socketserver import BaseServer
 
@@ -126,7 +127,28 @@ def private_server_class(descriptor):
     return PrivateServer
 
 
-def guarded_handler(upstream, model, max_tokens=8192, aliases=()):
+def _reclaim_idle_cache():
+    """Clear idle MLX Metal allocator free buffers when mlx.core is already loaded."""
+    core = sys.modules.get("mlx.core")
+    if core is None:
+        return False
+    clear = getattr(core, "clear_cache", None)
+    if not callable(clear):
+        return False
+    sync = getattr(core, "synchronize", None)
+    try:
+        if callable(sync):
+            sync()
+        clear()
+        return True
+    except (RuntimeError, ValueError, OSError, NotImplementedError):
+        return False
+
+
+def guarded_handler(upstream, model, max_tokens=8192, aliases=(), *, clear_cache_on_idle=True):
+    idle_lock = threading.Lock()
+    active_requests = [0]
+
     class PrivateHandler(upstream):
         def setup(self):
             self.request.settimeout(120)
@@ -222,10 +244,17 @@ def guarded_handler(upstream, model, max_tokens=8192, aliases=()):
             self.rfile = io.BytesIO(encoded)
             del self.headers["Content-Length"]
             self.headers["Content-Length"] = str(len(encoded))
+            with idle_lock:
+                active_requests[0] += 1
             try:
                 super().do_POST()
             finally:
                 self.rfile = original
+                with idle_lock:
+                    active_requests[0] -= 1
+                    if (active_requests[0] == 0 and clear_cache_on_idle
+                            and os.environ.get("MLX_AGENT_IDLE_CLEAR_CACHE", "1") != "0"):
+                        _reclaim_idle_cache()
 
     return PrivateHandler
 

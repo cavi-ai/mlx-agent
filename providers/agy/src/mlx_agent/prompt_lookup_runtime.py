@@ -8,9 +8,21 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from .prefill_runtime import VERSIONS, can_wrap_runtime, identity as prefill_identity
+    from .prefill_runtime import (
+        SUPPORTED_VERSIONS,
+        VERSIONS,
+        can_wrap_runtime,
+        identity as prefill_identity,
+        versions_supported,
+    )
 else:
-    from prefill_runtime import VERSIONS, can_wrap_runtime, identity as prefill_identity
+    from prefill_runtime import (
+        SUPPORTED_VERSIONS,
+        VERSIONS,
+        can_wrap_runtime,
+        identity as prefill_identity,
+        versions_supported,
+    )
 
 SOURCE_FILES = ("prompt_lookup_runtime.py", "_prompt_lookup.py", "_decode_policy.py", "prefill_runtime.py")
 
@@ -24,6 +36,10 @@ def identity():
     return facts
 
 
+def runtime_supported(system, versions):
+    return system == "darwin" and versions_supported(versions)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--expected-decode-fingerprint", required=True)
@@ -35,7 +51,7 @@ def main(argv=None):
     from mlx_lm import server
 
     restore = lambda: None
-    if sys.platform == "darwin" and evidence["versions"] == VERSIONS:
+    if runtime_supported(sys.platform, evidence["versions"]):
         if __package__:
             from ._prompt_lookup import install
         else:

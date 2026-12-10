@@ -1094,6 +1094,8 @@ def _add_serve_arguments(parser):
             action.add_argument("--splash-max-memory-gb", type=float, default=None)
             action.add_argument("--splash-max-context", dest="splash_max_context_tokens", type=int, default=None)
             _add_splash_tuning_arguments(action)
+            action.add_argument("--ssd-moe-expert-memory-gb", type=float, default=None,
+                                help="SSD-tiered MLX-LM MoE expert cache budget in GB (0.1–4096)")
             action.add_argument("--idle-timeout", type=int, default=300)
             action.add_argument("--keep-loaded", action="store_true")
             action.add_argument("--unload-under-pressure", action=argparse.BooleanOptionalAction, default=True)
@@ -1337,7 +1339,7 @@ def _run_serve(arguments):
             command = arguments.profile_command
             if command == "save":
                 keys = ("memory_budget_gb", "min_headroom_gb", "strata_context_tokens", "strata_decoding",
-                        "splash_max_memory_gb", "splash_max_context_tokens",
+                        "splash_max_memory_gb", "splash_max_context_tokens", "ssd_moe_expert_memory_gb",
                         "idle_timeout", "keep_loaded", "unload_under_pressure")
                 settings = {key: getattr(arguments, key) for key in keys if getattr(arguments, key) is not None}
                 settings.update(_splash_tuning(arguments))
@@ -1466,6 +1468,9 @@ def _run_serve(arguments):
         if arguments.profile and SPLASH_FIELDS & set(settings) and runtime != "splash":
             raise ServeError("invalid_arguments", "Profiles with Splash settings require the Splash runtime.",
                              "Select the Splash runtime or a profile containing only common settings.")
+        if arguments.profile and "ssd_moe_expert_memory_gb" in settings and runtime != "mlx_lm":
+            raise ServeError("invalid_arguments", "Profiles with SSD-MoE settings require the MLX-LM runtime.",
+                             "Select the MLX-LM runtime or a profile containing only common settings.")
         if arguments.strata_speculation is not None and runtime != "strata":
             raise ServeError("invalid_arguments", "--strata-speculation requires the Strata runtime.", "Select a prepared local Strata profile.")
         plan = plan_start(

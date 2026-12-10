@@ -37,6 +37,9 @@ from mlx_agent.messages_api import (MessagesRequestError, StreamTranslator, Work
 from mlx_agent.transactions import _atomic_in_directory
 from mlx_agent.residency import MemoryRegistry, MemoryAdmissionError
 from mlx_agent import allocator_cache
+from mlx_agent.admission_queue import (
+    FairAdmissionQueue, QueueCancelledError, QueueClosedError, QueueFullError, caller_key,
+)
 from mlx_agent.inference_telemetry import InferenceTelemetry
 from mlx_agent import inference_defaults
 from mlx_agent.compute import ComputeBusy, ComputeLease, ExecutionAdmission, group_members, process_identity, process_birth_identity
@@ -48,6 +51,9 @@ from mlx_agent.memory_policy import (DEFAULT_AVAILABLE_PAGES, RUNTIME_ALLOWANCE_
 
 MAX_BODY = 16 * 1024 * 1024
 MAX_REQUESTS = 32
+DEFAULT_MAX_ACTIVE = 4
+DEFAULT_MAX_QUEUED = 64
+DEFAULT_QUEUE_KEEPALIVE_SECONDS = 1.0
 STORED_RESPONSES = 64
 DRAIN_TIMEOUT_SECONDS = 30
 
@@ -81,9 +87,10 @@ def available_memory_bytes(pages=None):
 
 
 class GatewayError(RuntimeError):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, headers=None):
         super().__init__(message)
         self.status, self.code = status, code
+        self.headers = dict(headers) if headers else None
 
 
 def public_model_name(local_path):
@@ -130,6 +137,14 @@ class ModelWorker:
         self.splash_context_tokens = None
         self.active_requests = 0
         self.inference_telemetry = InferenceTelemetry()
+        max_active = config.get("max_active_requests", DEFAULT_MAX_ACTIVE)
+        max_queued = config.get("max_queued_requests", DEFAULT_MAX_QUEUED)
+        self.queue_keepalive_seconds = float(config.get("queue_keepalive_seconds", DEFAULT_QUEUE_KEEPALIVE_SECONDS))
+        self.admission_queue = FairAdmissionQueue(
+            max_active=DEFAULT_MAX_ACTIVE if max_active is None else max_active,
+            max_queued=DEFAULT_MAX_QUEUED if max_queued is None else max_queued,
+            estimator=self._estimate_queue_wait_ms,
+        )
         defaults = config.get('request_defaults', {})
         if not isinstance(defaults, dict) or set(defaults) - {'system_prompt', 'temperature', 'top_p'}:
             raise ValueError('Invalid request defaults.')
@@ -266,6 +281,8 @@ class ModelWorker:
             result = {"model_state": self.model_state, "active_requests": self.active_requests,
                     "worker_pid": self.process.pid if self.process and self.process.poll() is None else None,
                     "inference_telemetry": self.inference_telemetry.snapshot(),
+                    "queue": self.admission_queue.snapshot(),
+                    "ewma": self.inference_telemetry.ewma_snapshot(),
                     "request_defaults": inference_defaults.summary(self.request_defaults),
                     "worker_port": self.worker_port if self.model_state == "loaded" else None,
                     "last_error": self.last_error, "memory_policy": dict(self.memory_policy),
@@ -288,6 +305,15 @@ class ModelWorker:
                               strata_decoding=self.config.get("strata_decoding"),
                               memory_budget_pending=self.memory_budget_pending)
             return result
+
+    def _estimate_queue_wait_ms(self, *, position=0, active_requests=0, max_active=1):
+        cold = self.model_state != "loaded"
+        return self.inference_telemetry.estimate_wait_ms(
+            position=position,
+            active_requests=active_requests,
+            max_active=max_active,
+            cold_load=cold,
+        )
 
     def _allocator_cache_status(self):
         return {'supported': False, 'available': False, 'pending': False,
@@ -759,6 +785,7 @@ class ModelWorker:
             raise
 
     def _start(self):
+        load_started = time.monotonic()
         try:
             if self.strata_children:
                 from mlx_agent.process_tree import remaining
@@ -907,6 +934,7 @@ class ModelWorker:
             if self.config.get("runtime") == "strata":
                 from mlx_agent.process_tree import descendants
                 self.strata_children.update(descendants(process.pid))
+            self.inference_telemetry.record_cold_load(time.monotonic() - load_started)
             with self.condition:
                 if self.closed:
                     raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.")
@@ -969,8 +997,10 @@ class ModelWorker:
             if became_idle:
                 self.last_activity = self.clock()
                 self.last_activity_at = time.time()
-            release = became_idle and self.model_state == "loaded" and releases_after_request(self.memory_policy)
-            settle_idle = became_idle and not release and self.model_state == "loaded"
+            idle_loaded = became_idle and self.model_state == "loaded"
+            queue_busy = self.admission_queue.queued_count > 0 or self.admission_queue.active_count > 0
+            release = idle_loaded and not queue_busy and releases_after_request(self.memory_policy)
+            settle_idle = idle_loaded and not release
             if release:
                 self.model_state = "unloading"
             self.condition.notify_all()
@@ -1085,7 +1115,9 @@ class ModelWorker:
             self._refresh()
             policy = dict(self.memory_policy)
             budget_reload = self.memory_budget_pending
-            busy = self.closed or self.model_state != "loaded" or self.active_requests or self.cache_control_active
+            busy = (self.closed or self.model_state != "loaded" or self.active_requests
+                    or self.cache_control_active
+                    or self.admission_queue.active_count > 0 or self.admission_queue.queued_count > 0)
             idle_seconds = None if self.last_activity is None else self.clock() - self.last_activity
             reason = release_reason(policy, busy=busy, idle_seconds=idle_seconds,
                                      budget_reload=budget_reload)
@@ -1099,6 +1131,8 @@ class ModelWorker:
             available = self.memory_probe()
             with self.condition:
                 if (self.closed or self.model_state != "loaded" or self.active_requests
+                        or self.cache_control_active
+                        or self.admission_queue.active_count > 0 or self.admission_queue.queued_count > 0
                         or self.process is not worker or self.memory_policy != policy
                         or revisions != (self.activity_revision, self.policy_revision)):
                     return False
@@ -1171,7 +1205,9 @@ class ModelWorker:
             if (self.active_requests or self.cache_control_active or self.execution_unresolved
                     or self.memory_budget_pending or self.worker_launch_pending
                     or self.model_state in ("loading", "unloading")
-                    or self.execution.users or self.execution.waiting):
+                    or self.execution.users or self.execution.waiting
+                    or self.admission_queue.active_count > 0
+                    or self.admission_queue.queued_count > 0):
                 raise GatewayError(409, "model_busy", "Finish active requests before stopping.")
             self.closed = True
             self.shutdown_requested = True
@@ -1181,7 +1217,9 @@ class ModelWorker:
         with self.condition:
             if self.closed:
                 raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.")
-            if self.active_requests or self.cache_control_active or self.model_state == "unloading":
+            if (self.active_requests or self.cache_control_active or self.model_state == "unloading"
+                    or self.admission_queue.active_count > 0
+                    or self.admission_queue.queued_count > 0):
                 raise GatewayError(409, "model_busy", "Finish active requests before unloading.")
             self.model_state = "unloading"
         self._finish_unload("manual")
@@ -1207,6 +1245,7 @@ class ModelWorker:
     def close(self):
         with self.condition:
             self.shutdown_requested = True
+        self.admission_queue.close()
         self._halt()
         self.execution.close()
         with self.condition:
@@ -1224,6 +1263,7 @@ class ModelWorker:
 class GatewayServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
+    request_queue_size = 64
 
     def __init__(self, address, config):
         self.relay_limits = RelayLimits.from_environment()
@@ -1232,7 +1272,8 @@ class GatewayServer(ThreadingHTTPServer):
             validate_digest(config["api_key_sha256"])
         self.controller = ModelWorker(config)
         self.config = config
-        self.slots = threading.BoundedSemaphore(MAX_REQUESTS + 4)
+        slot_budget = max(MAX_REQUESTS, self.controller.admission_queue.max_active + self.controller.admission_queue.max_queued) + 16
+        self.slots = threading.BoundedSemaphore(slot_budget)
         self.responses = collections.OrderedDict()
         self.responses_lock = threading.Lock()
         self.end_text = chat_completions.end_of_sequence(config["local_path"])
@@ -1332,25 +1373,29 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if not authorized_headers(self.headers, digest):
                 raise GatewayError(401, "access_denied", "Inference authorization required.")
 
-    def _json(self, status, value):
+    def _json(self, status, value, headers=None):
         encoded = json.dumps(value).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
+        if headers:
+            for header_name, header_value in headers.items():
+                self.send_header(header_name, str(header_value))
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
         self.wfile.write(encoded)
 
     def _error(self, error):
+        headers = getattr(error, "headers", None)
         if self.path == "/v1/messages":
-            self._json(error.status, error_body(error.status, str(error)))
+            self._json(error.status, error_body(error.status, str(error)), headers=headers)
         elif self.path.startswith("/v1/responses"):
-            self._json(error.status, responses_api.error_body(error.status, error.code, str(error)))
+            self._json(error.status, responses_api.error_body(error.status, error.code, str(error)), headers=headers)
         else:
-            self._json(error.status, {"error": {"code": error.code, "message": str(error)}})
+            self._json(error.status, {"error": {"code": error.code, "message": str(error)}}, headers=headers)
 
     @staticmethod
     def _worker_failure(response):
@@ -1386,7 +1431,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if isinstance(value,dict):
             controller._materialized_memory()
 
-    def _relay(self, response, translate):
+    def _relay(self, response, translate, extra_headers=None):
         """Answer a non-streamed request from the worker's translated chat completion."""
         if response.status != 200:
             raise self._worker_failure(response)
@@ -1403,20 +1448,29 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             raise GatewayError(502, "invalid_worker_response", "Model worker returned an invalid response.")
         self.server.controller._materialized_memory()
-        self._json(200, value)
+        self._json(200, value, headers=extra_headers)
         self._inference_success = True
         return value
 
-    def _stream(self, response, translator):
+    def _stream(self, response, translator, extra_headers=None, headers_sent=False):
         """Translate the worker's chat-completion chunks into client events as they arrive."""
         if response.status != 200:
+            if headers_sent:
+                failure = self._worker_failure(response)
+                self.wfile.write(b"".join(translator.fail(str(failure))))
+                self.wfile.flush()
+                return
             raise self._worker_failure(response)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
+        if not headers_sent:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            if extra_headers:
+                for header_name, header_value in extra_headers.items():
+                    self.send_header(header_name, str(header_value))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
         self.wfile.write(b"".join(translator.start()))
         finished = False
         try:
@@ -1499,7 +1553,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._inference_success = False
         connection = None
         leased = False
+        ticket = None
         response_started = False
+        sse_headers_sent = False
         response = reply = None
         submitted = False
         reply_failed = False
@@ -1563,6 +1619,64 @@ class GatewayHandler(BaseHTTPRequestHandler):
             elif runtime == "mlx-vlm" and self.server.tool_parser and body.get("tools"):
                 body.setdefault("tool_parser", self.server.tool_parser)
             body = inference_defaults.apply(body, self.server.controller.request_defaults)
+            queue = self.server.controller.admission_queue
+            try:
+                ticket = queue.enqueue(caller_key(self.headers))
+            except QueueFullError as error:
+                raise GatewayError(
+                    429,
+                    "queue_full",
+                    str(error),
+                    headers={
+                        "Retry-After": str(error.retry_after_seconds),
+                        "X-MLX-Queue-Position": str(error.depth),
+                        "X-MLX-Estimated-Wait-Ms": str(error.estimated_wait_ms),
+                        "X-MLX-Active-Requests": str(error.active),
+                    },
+                ) from None
+            except QueueClosedError:
+                raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.") from None
+            queue_headers = {
+                "X-MLX-Queue-Position": str(ticket.initial_position),
+                "X-MLX-Estimated-Wait-Ms": str(ticket.initial_estimated_wait_ms),
+                "X-MLX-Active-Requests": str(queue.active_count),
+            }
+            if ticket.state == "queued":
+                if body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    for header_name, header_value in queue_headers.items():
+                        self.send_header(header_name, header_value)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    response_started = True
+                    sse_headers_sent = True
+
+                    def emit_keepalive(pos, _depth, eta_ms, _active):
+                        self.wfile.write(f": mlx-queue pos={pos} eta_ms={eta_ms}\n\n".encode("ascii"))
+                        self.wfile.flush()
+
+                    try:
+                        ticket.wait(
+                            poll_interval=0.05,
+                            cancelled=self._client_gone,
+                            on_wait=emit_keepalive,
+                            keepalive_interval=self.server.controller.queue_keepalive_seconds,
+                        )
+                    except QueueCancelledError:
+                        raise ClientDisconnected() from None
+                    except QueueClosedError:
+                        raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.") from None
+                else:
+                    try:
+                        ticket.wait(poll_interval=0.05, cancelled=self._client_gone)
+                    except QueueCancelledError:
+                        raise ClientDisconnected() from None
+                    except QueueClosedError:
+                        raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.") from None
+            queue_headers["X-MLX-Active-Requests"] = str(queue.active_count)
             self._measurement = self.server.controller.inference_telemetry.begin()
             port = self.server.controller.acquire(cancelled=self._client_gone)
             self._measurement.mark_ready()
@@ -1581,7 +1695,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 from mlx_agent.private_serve import PRIVATE_PROTOCOL
                 if response.getheader("X-MLX-Agent-Transport") != PRIVATE_PROTOCOL:
                     raise GatewayError(503, "private_protocol_missing", "The private model worker protocol is unavailable.")
-            if translated and response.status != 200:
+            if translated and response.status != 200 and not sse_headers_sent:
                 raise self._worker_failure(response)
 
             def trimmed(value):
@@ -1590,28 +1704,36 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
             if self.path == "/v1/messages" and body.get("stream"):
                 response_started = True
-                self._stream(response, StreamTranslator(requested))
+                self._stream(response, StreamTranslator(requested), extra_headers=queue_headers, headers_sent=sse_headers_sent)
                 return
             if self.path == "/v1/messages":
-                self._relay(response, lambda value: from_chat_response(trimmed(value), requested))
+                self._relay(response, lambda value: from_chat_response(trimmed(value), requested), extra_headers=queue_headers)
                 return
             if self.path == "/v1/responses":
                 if body.get("stream"):
                     response_started = True
                     stream = responses_api.ResponseStream(requested, fields, aliases)
-                    self._stream(response, stream)
+                    self._stream(response, stream, extra_headers=queue_headers, headers_sent=sse_headers_sent)
                     result = stream.response
                 else:
-                    result = self._relay(response, lambda value: responses_api.from_chat_response(trimmed(value), requested, fields, aliases))
+                    result = self._relay(response, lambda value: responses_api.from_chat_response(trimmed(value), requested, fields, aliases), extra_headers=queue_headers)
                 if fields["store"]:
                     self.server.remember(result)
                 return
-            self.send_response(response.status)
-            self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            response_started = True
-            self.close_connection = True
+            if not sse_headers_sent:
+                self.send_response(response.status)
+                self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
+                for header_name, header_value in queue_headers.items():
+                    self.send_header(header_name, header_value)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                response_started = True
+                self.close_connection = True
+            elif response.status != 200:
+                failure = self._worker_failure(response)
+                self.wfile.write(b"data: " + json.dumps({"error": {"code": failure.code, "message": str(failure)}}).encode() + b"\n\n")
+                self.wfile.flush()
+                return
             if response.status == 200 and body.get("stream") and self.path == "/v1/chat/completions":
                 stream = chat_completions.ChunkStream()
                 finished = False
@@ -1638,7 +1760,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._inference_success = response.status == 200 and (not body.get('stream') or self._measurement.stream_done)
         except GatewayError as error:
             if not self._client_gone():
-                self._error(error)
+                if sse_headers_sent:
+                    try:
+                        self.wfile.write(b"data: " + json.dumps({"error": {"code": error.code, "message": str(error)}}).encode() + b"\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                elif not response_started:
+                    self._error(error)
         except ClientDisconnected:
             pass
         except TimeoutError:
@@ -1675,8 +1804,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     response.close()
                 if connection:
                     connection.close()
-                if leased:
-                    self.server.controller.release()
+                try:
+                    if ticket is not None:
+                        if ticket.state == "queued":
+                            ticket.cancel()
+                        else:
+                            ticket.release()
+                finally:
+                    if leased:
+                        self.server.controller.release()
 
 
 

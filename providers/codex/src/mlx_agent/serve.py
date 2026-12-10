@@ -217,7 +217,8 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                m5_prefill=False, prompt_lookup=False, vision_cache=False, api_key_file=None, api_key_sha256=None,
                system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
                splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
-               splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None):
+               splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
+               reuse_existing=False):
     """Render the start plan and local file identities without side effects."""
     splash_tuning = {key: value for key, value in (splash_tuning or {}).items() if value is not None}
     if runtime != "splash" and (splash_draft_model is not None or splash_max_memory_gb is not None
@@ -282,6 +283,8 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
     if splash_tuning.get("splash_project_cache") is not None and (not jit or api_key_sha256 is None):
         raise ServeError("invalid_arguments", "A Splash project cache requires a keyed JIT endpoint.",
                          "Use --jit and an API key file or digest.")
+    if port is None and reuse_existing:
+        port = _pick_ephemeral_port()
     if runtime == "tasks":
         if adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None or strata_context_tokens is not None or thinking != "default" or system_prompt is not None or default_temperature is not None or default_top_p is not None:
             raise ServeError("invalid_arguments", "Task endpoints accept local models and their memory policy.", "Remove chat, adapter and Strata options.")
@@ -655,6 +658,14 @@ def _default_port_free(port):
         probe.close()
 
 
+def _pick_ephemeral_port():
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
 def _default_spawn(argv, log_path):
     with open(log_path, "ab", buffering=0) as handle:
         process = subprocess.Popen(
@@ -752,7 +763,8 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
                 which=None, model_present=None, path_present=None, port_free=None,
                 wired_claims=None, spawn=None, readiness=None,
                 readiness_deadline=READINESS_DEADLINE_DEFAULT, now=_utc_now,
-                pid_alive=None, hf_cache=None):
+                pid_alive=None, hf_cache=None, reuse_existing=False,
+                wait_timeout=None, claim_root=None):
     """Execute a reviewed start plan; the only mutating serve entry point."""
     which = which or _default_which
     port_free = port_free or _default_port_free
@@ -778,13 +790,20 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
         )
     recheck_bound_identity(plan)
 
-    from .model_serving import acquire, resolve_model, ModelServingError
+    from .model_serving import acquire, ensure_service, resolve_model, ModelServingError
     try:
         selector = plan.get("local_path") or plan.get("splash_model_dir") or plan.get("path") or plan.get("repo")
         model = resolve_model(selector, hf_cache)
-        service = {"port": plan["port"], "runtime": plan["runtime"],
-                   "auth_required": bool(plan.get("api_key_sha256") or plan.get("access_key_file"))}
-        claim = acquire(model, kind="service", service=service)
+        if reuse_existing:
+            timeout = readiness_deadline if wait_timeout is None else wait_timeout
+            ensured = ensure_service(plan, root=claim_root, timeout_seconds=timeout, hf_cache=hf_cache)
+            if ensured["status"] == "reused":
+                return {"status": "reused", "receipt": ensured["receipt"], "endpoint": ensured["endpoint"]}
+            claim = ensured["claim"]
+        else:
+            service = {"port": plan["port"], "runtime": plan["runtime"],
+                       "auth_required": bool(plan.get("api_key_sha256") or plan.get("access_key_file"))}
+            claim = acquire(model, kind="service", service=service, root=claim_root)
     except ModelServingError as error:
         raise ServeError(error.code, str(error), error.remediation, error.data) from error
     except (OSError, ValueError, TypeError, RuntimeError):
@@ -933,6 +952,60 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
         if isinstance(failure, ModelServingError):
             raise ServeError(failure.code, str(failure), failure.remediation, failure.data) from failure
         raise
+
+
+def ensure_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
+                 which=None, model_present=None, path_present=None, port_free=None,
+                 wired_claims=None, spawn=None, readiness=None,
+                 readiness_deadline=READINESS_DEADLINE_DEFAULT, now=_utc_now,
+                 pid_alive=None, hf_cache=None, wait_timeout=None, claim_root=None):
+    """Idempotently reuse a compatible live service or start one under single-flight coordination."""
+    if not confirm:
+        from .model_serving import (
+            ModelServingError,
+            find_reusable_claim,
+            live_claims,
+            resolve_model,
+            wait_for_claim_ready,
+        )
+        selector = plan.get("local_path") or plan.get("splash_model_dir") or plan.get("path") or plan.get("repo")
+        try:
+            model = resolve_model(selector, hf_cache)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return {"status": "preview", "plan": plan, "requires_confirmation": True}
+        try:
+            reusable = find_reusable_claim(claim_root, plan, hf_cache=hf_cache)
+            if reusable is not None:
+                return {"status": "reused", "receipt": reusable["receipt"], "endpoint": reusable["endpoint"]}
+            key = hashlib.sha256(model.encode()).hexdigest()
+            if live_claims(claim_root, key):
+                timeout = readiness_deadline if wait_timeout is None else wait_timeout
+                matched = wait_for_claim_ready(claim_root, key, timeout_seconds=timeout, plan=plan, hf_cache=hf_cache)
+                if matched is not None:
+                    return {"status": "reused", "receipt": matched["receipt"], "endpoint": matched["endpoint"]}
+        except ModelServingError as error:
+            raise ServeError(error.code, str(error), error.remediation, error.data) from error
+        return {"status": "preview", "plan": plan, "requires_confirmation": True}
+    return start_serve(
+        plan,
+        receipts_dir=receipts_dir,
+        confirm=confirm,
+        preview_hash=preview_hash,
+        which=which,
+        model_present=model_present,
+        path_present=path_present,
+        port_free=port_free,
+        wired_claims=wired_claims,
+        spawn=spawn,
+        readiness=readiness,
+        readiness_deadline=readiness_deadline,
+        now=now,
+        pid_alive=pid_alive,
+        hf_cache=hf_cache,
+        reuse_existing=True,
+        wait_timeout=wait_timeout,
+        claim_root=claim_root,
+    )
 
 
 def _read_receipt(path):

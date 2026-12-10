@@ -164,20 +164,8 @@ def _hash(value):
 
 
 def _private_json(path):
-    _, directory = _walk_directory(path.parent)
-    try:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        with os.fdopen(fd, 'rb') as stream:
-            info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-                    or info.st_nlink != 1 or info.st_size > 1024 * 1024):
-                raise ValueError('Unsafe service sidecar.')
-            value = json.loads(stream.read(1024 * 1024 + 1))
-            if not isinstance(value, dict):
-                raise ValueError('Invalid service sidecar.')
-            return value
-    finally:
-        os.close(directory)
+    from .model_serving import _private_json_file
+    return _private_json_file(path)
 
 
 def _reuse_candidate(root, plan):
@@ -210,19 +198,13 @@ def _reuse_candidate(root, plan):
 
 def _existing_claim_candidate(plan):
     """Resolve a compatible claimed generation without attaching to it."""
-    from .model_serving import resolve_model, state_root, _read_claims, _live, _service_info, _legacy_matches
+    from .model_serving import resolve_model, state_root, live_claims, _service_info, _legacy_matches
     from .service_registry import discover_services
-    from .transactions import _assert_safe_directory
     from .worker_transport import gateway_config
     artifact = resolve_model(plan.get('local_path') or plan.get('path') or plan.get('repo'))
     key = hashlib.sha256(artifact.encode()).hexdigest()
     claim_root = state_root()
-    if os.path.lexists(claim_root):
-        _assert_safe_directory(claim_root)
-        info = claim_root.stat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError('Model ownership directory is unsafe.')
-    claims = [row for row in _read_claims(claim_root, key) if _live(row)]
+    claims = live_claims(claim_root, key)
     if not claims:
         found = discover_services()
         if found.get('errors'):

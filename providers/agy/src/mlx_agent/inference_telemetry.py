@@ -7,6 +7,9 @@ import time
 
 MAX_LINE = 65536
 MAX_TOKENS = 2**53 - 1
+EWMA_ALPHA = 0.2
+DEFAULT_ESTIMATED_DURATION_SECONDS = 5.0
+DEFAULT_COLD_LOAD_SECONDS = 3.0
 
 
 def _timestamp():
@@ -24,20 +27,90 @@ def _rate(count, seconds):
     return count / seconds if count is not None and seconds else None
 
 
+def _ewma(current, sample, alpha):
+    if sample is None or not math.isfinite(sample) or sample < 0:
+        return current
+    value = float(sample)
+    if current is None:
+        return value
+    return alpha * value + (1.0 - alpha) * current
+
+
 class InferenceTelemetry:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, ewma_alpha=EWMA_ALPHA):
+        if not math.isfinite(ewma_alpha) or not 0 < ewma_alpha <= 1:
+            raise ValueError('ewma_alpha must be in (0, 1].')
         self.clock = clock
+        self.ewma_alpha = float(ewma_alpha)
         self.started_at = _timestamp()
         self.lock = threading.Lock()
         self.requests = self.completed = self.failed = self.measured = 0
         self.input_tokens = self.output_tokens = 0
         self.last = None
+        self.ewma_prefill_tps = None
+        self.ewma_decode_tps = None
+        self.ewma_cold_load_seconds = None
+        self.ewma_request_duration_seconds = None
+        self._ewma_samples = {'prefill_tps': 0, 'decode_tps': 0, 'cold_load_seconds': 0, 'request_duration_seconds': 0}
 
     def begin(self):
         request = RequestMeasurement(self, self.clock())
         with self.lock:
             self.requests += 1
         return request
+
+    def record_cold_load(self, seconds):
+        if seconds is None or not math.isfinite(seconds) or seconds < 0:
+            return
+        with self.lock:
+            self.ewma_cold_load_seconds = _ewma(self.ewma_cold_load_seconds, seconds, self.ewma_alpha)
+            self._ewma_samples['cold_load_seconds'] += 1
+
+    def record_duration(self, seconds):
+        if seconds is None or not math.isfinite(seconds) or seconds < 0:
+            return
+        with self.lock:
+            self.ewma_request_duration_seconds = _ewma(self.ewma_request_duration_seconds, seconds, self.ewma_alpha)
+            self._ewma_samples['request_duration_seconds'] += 1
+
+    def _ewma_snapshot_locked(self):
+        return {
+            'alpha': self.ewma_alpha,
+            'prefill_tps': self.ewma_prefill_tps,
+            'decode_tps': self.ewma_decode_tps,
+            'cold_load_seconds': self.ewma_cold_load_seconds,
+            'request_duration_seconds': self.ewma_request_duration_seconds,
+            'samples': dict(self._ewma_samples),
+        }
+
+    def ewma_snapshot(self):
+        with self.lock:
+            return self._ewma_snapshot_locked()
+
+    def estimate_wait_ms(self, position=0, *, active_requests=0, max_active=1,
+                         prompt_tokens=None, max_tokens=None, cold_load=False,
+                         default_duration_seconds=DEFAULT_ESTIMATED_DURATION_SECONDS,
+                         default_cold_load_seconds=DEFAULT_COLD_LOAD_SECONDS):
+        if position <= 0 and not cold_load:
+            return 0
+        with self.lock:
+            duration = self.ewma_request_duration_seconds
+            prefill = self.ewma_prefill_tps
+            decode = self.ewma_decode_tps
+            cold = self.ewma_cold_load_seconds
+        prefill_part = (prompt_tokens / prefill) if (prompt_tokens and prompt_tokens > 0 and prefill and prefill > 0) else 0.0
+        decode_part = (max_tokens / decode) if (max_tokens and max_tokens > 0 and decode and decode > 0) else 0.0
+        if prefill_part + decode_part > 0:
+            per_request = prefill_part + decode_part
+        elif duration is not None and duration > 0:
+            per_request = duration
+        else:
+            per_request = float(default_duration_seconds)
+        concurrency = max(1, int(max_active))
+        wait_seconds = (max(0, int(position)) / float(concurrency)) * per_request
+        if cold_load:
+            wait_seconds += cold if (cold is not None and cold > 0) else float(default_cold_load_seconds)
+        return max(0, int(round(wait_seconds * 1000.0)))
 
     def snapshot(self):
         with self.lock:
@@ -47,7 +120,8 @@ class InferenceTelemetry:
                     'measured_requests': self.measured,
                     'input_tokens': self.input_tokens if self.measured else None,
                     'output_tokens': self.output_tokens if self.measured else None,
-                    'last_request': dict(self.last) if self.last else None}
+                    'last_request': dict(self.last) if self.last else None,
+                    'ewma': self._ewma_snapshot_locked()}
 
     def finish(self, request, success):
         with self.lock:
@@ -68,6 +142,19 @@ class InferenceTelemetry:
                 self.measured += 1
                 self.input_tokens += request.tokens[0]
                 self.output_tokens += request.tokens[1]
+            prompt_tps = _rate(request.tokens[0] if measured else None, prompt_seconds)
+            decode_tps = _rate(decoded, decode_seconds)
+            service_seconds = _span(request.ready_at, ended) if request.ready_at is not None else elapsed
+            if success:
+                if service_seconds is not None:
+                    self.ewma_request_duration_seconds = _ewma(self.ewma_request_duration_seconds, service_seconds, self.ewma_alpha)
+                    self._ewma_samples['request_duration_seconds'] += 1
+                if prompt_tps is not None and prompt_tps > 0:
+                    self.ewma_prefill_tps = _ewma(self.ewma_prefill_tps, prompt_tps, self.ewma_alpha)
+                    self._ewma_samples['prefill_tps'] += 1
+                if decode_tps is not None and decode_tps > 0:
+                    self.ewma_decode_tps = _ewma(self.ewma_decode_tps, decode_tps, self.ewma_alpha)
+                    self._ewma_samples['decode_tps'] += 1
             self.last = {'completed_at': _timestamp(), 'outcome': 'completed' if success else 'failed',
                          'input_tokens': request.tokens[0] if measured else None,
                          'output_tokens': request.tokens[1] if measured else None,
@@ -75,8 +162,8 @@ class InferenceTelemetry:
                          'output_tokens_per_second': request.tokens[1] / elapsed if measured and elapsed else None,
                          'wait_seconds': _span(request.started, request.ready_at),
                          'first_token_seconds': _span(request.started, request.first_token_at),
-                         'prompt_tokens_per_second': _rate(request.tokens[0] if measured else None, prompt_seconds),
-                         'decode_tokens_per_second': _rate(decoded, decode_seconds)}
+                         'prompt_tokens_per_second': prompt_tps,
+                         'decode_tokens_per_second': decode_tps}
             request.buffer.clear()
 
 

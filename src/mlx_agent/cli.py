@@ -951,6 +951,60 @@ def _run_coding_bench(arguments):
     return 0 if data["quality_passed"] else 1
 
 
+def _add_serve_launch_arguments(subparser, *, max_tokens_default, include_launchd=True, include_reuse_flag=False):
+    subparser.add_argument("--repo", default=None, help="publisher/model present in the local Hugging Face cache")
+    subparser.add_argument("--path", default=None, help="local model directory to serve instead of a cache repo id")
+    subparser.add_argument("--profile", help="saved serving settings; explicit options override the profile")
+    subparser.add_argument("--runtime", required=True, choices=["auto", "mlx_lm", "mlx-vlm", "strata", "splash", "tasks"])
+    subparser.add_argument("--splash-draft-model", help="local DFlash2 draft directory (default: the family's draft in the Hugging Face cache)")
+    subparser.add_argument("--splash-max-memory-gb", type=float, help="Splash Metal memory ceiling in decimal GB (1–1024); it can only lower Splash's own plan")
+    subparser.add_argument("--splash-max-context", dest="splash_max_context_tokens", type=int, help="Splash context limit in tokens (512–1010000)")
+    _add_splash_tuning_arguments(subparser)
+    subparser.add_argument("--splash-chat-template", help="local Jinja chat template file that replaces the model's own")
+    decoding = subparser.add_mutually_exclusive_group()
+    decoding.add_argument("--strata-speculation", choices=["on", "off"], help="legacy Strata draft-and-verify switch (default: off)")
+    decoding.add_argument("--strata-decoding", choices=["plain", "lookup", "mtp"], help="Strata verified decoding mode; lookup needs no draft weights")
+    subparser.add_argument("--strata-expert-memory-gb", type=float, help="Strata resident expert budget in decimal GB (0.5–64); other experts remain on disk")
+    subparser.add_argument("--strata-context-tokens", type=int, help="Strata context capacity (512–131072 tokens)")
+    subparser.add_argument("--port", type=int, default=None, help="loopback port (defaults per runtime recipe; ephemeral when reusing)")
+    subparser.add_argument("--max-tokens", type=int, default=max_tokens_default)
+    subparser.add_argument("--adapter-path", default=None, help="LoRA adapter directory (mlx_lm only)")
+    subparser.add_argument("--training-receipt", default=None, help="completed LoRA receipt selecting its pinned base and adapter")
+    subparser.add_argument("--thinking", choices=["default", "off"], default="default",
+                           help="off asks the chat template to skip reasoning (mlx_lm, splash); other runtimes report unsupported")
+    subparser.add_argument('--system-prompt', help='default chat system prompt when the client supplies none (--jit)')
+    subparser.add_argument('--default-temperature', type=float, help='temperature when the client omits it (--jit, 0–2)')
+    subparser.add_argument('--default-top-p', type=float, help='top-p when the client omits it (--jit, 0–1)')
+    subparser.add_argument("--m5-prefill", action="store_true",
+                           help="opt-in M5 affine Q4 prompt kernel; unsupported hardware/models use native MLX")
+    subparser.add_argument("--prompt-lookup", action="store_true",
+                           help="opt-in code-edit decoding; plain greedy requests run one at a time")
+    subparser.add_argument("--shared-prefix-cache-mib", type=int, help="reuse instruction prefixes within a keyed project endpoint (16–2048 MiB)")
+    subparser.add_argument("--vision-cache", action="store_true",
+                           help="opt-in bounded Qwen2.5-VL and Qwen3-VL image feature reuse with MLX-VLM")
+    subparser.add_argument("--ssd-moe-expert-memory-gb", type=float, default=None,
+                           help="SSD-tiered MLX-LM MoE expert cache budget in GB (0.1–4096; requires --runtime mlx_lm and --jit)")
+    subparser.add_argument("--jit", action="store_true", help="keep endpoint reachable; load local weights on inference requests")
+    authentication = subparser.add_mutually_exclusive_group()
+    authentication.add_argument("--api-key-file", help="private API key file for a supervised inference endpoint")
+    authentication.add_argument("--api-key-sha256", help="verification digest for an API key held in a secure credential store")
+    _add_memory_arguments(subparser)
+    if include_reuse_flag:
+        subparser.add_argument(
+            "--reuse-existing",
+            action="store_true",
+            help="reuse a compatible live endpoint or wait for an in-flight launch instead of failing",
+        )
+    if include_launchd:
+        subparser.add_argument("--launchd", action="store_true", help="install a launchd agent plist instead of spawning now")
+        subparser.add_argument("--launchd-dir", default=None, help="launchd target directory (defaults to ~/Library/LaunchAgents)")
+    subparser.add_argument("--confirm", action="store_true", help="authorize this reviewed server launch")
+    subparser.add_argument("--preview-hash", help="hash returned by the separately reviewed serve start preview")
+    subparser.add_argument("--receipts-dir", default=None, help="receipt root (defaults to the current directory)")
+    subparser.add_argument("--hf-cache", default=None, help="Hugging Face cache root for the local-model gate")
+    subparser.add_argument("--json", action="store_true")
+
+
 def _add_serve_arguments(parser):
     from .serve import MAX_TOKENS_DEFAULT
     actions = parser.add_subparsers(dest="serve_command", required=True)
@@ -994,50 +1048,13 @@ def _add_serve_arguments(parser):
         "start",
         help="preview, then confirmation-gated launch of a local MLX server",
     )
-    start.add_argument("--repo", default=None, help="publisher/model present in the local Hugging Face cache")
-    start.add_argument("--path", default=None, help="local model directory to serve instead of a cache repo id")
-    start.add_argument("--profile", help="saved serving settings; explicit options override the profile")
-    start.add_argument("--runtime", required=True, choices=["auto", "mlx_lm", "mlx-vlm", "strata", "splash", "tasks"])
-    start.add_argument("--splash-draft-model", help="local DFlash2 draft directory (default: the family's draft in the Hugging Face cache)")
-    start.add_argument("--splash-max-memory-gb", type=float, help="Splash Metal memory ceiling in decimal GB (1–1024); it can only lower Splash's own plan")
-    start.add_argument("--splash-max-context", dest="splash_max_context_tokens", type=int, help="Splash context limit in tokens (512–1010000)")
-    _add_splash_tuning_arguments(start)
-    start.add_argument("--splash-chat-template", help="local Jinja chat template file that replaces the model's own")
-    decoding = start.add_mutually_exclusive_group()
-    decoding.add_argument("--strata-speculation", choices=["on", "off"], help="legacy Strata draft-and-verify switch (default: off)")
-    decoding.add_argument("--strata-decoding", choices=["plain", "lookup", "mtp"], help="Strata verified decoding mode; lookup needs no draft weights")
-    start.add_argument("--strata-expert-memory-gb", type=float, help="Strata resident expert budget in decimal GB (0.5–64); other experts remain on disk")
-    start.add_argument("--strata-context-tokens", type=int, help="Strata context capacity (512–131072 tokens)")
-    start.add_argument("--port", type=int, default=None, help="loopback port (defaults per runtime recipe)")
-    start.add_argument("--max-tokens", type=int, default=MAX_TOKENS_DEFAULT)
-    start.add_argument("--adapter-path", default=None, help="LoRA adapter directory (mlx_lm only)")
-    start.add_argument("--training-receipt", default=None, help="completed LoRA receipt selecting its pinned base and adapter")
-    start.add_argument("--thinking", choices=["default", "off"], default="default",
-                       help="off asks the chat template to skip reasoning (mlx_lm, splash); other runtimes report unsupported")
-    start.add_argument('--system-prompt', help='default chat system prompt when the client supplies none (--jit)')
-    start.add_argument('--default-temperature', type=float, help='temperature when the client omits it (--jit, 0–2)')
-    start.add_argument('--default-top-p', type=float, help='top-p when the client omits it (--jit, 0–1)')
-    start.add_argument("--m5-prefill", action="store_true",
-                       help="opt-in M5 affine Q4 prompt kernel; unsupported hardware/models use native MLX")
-    start.add_argument("--prompt-lookup", action="store_true",
-                       help="opt-in code-edit decoding; plain greedy requests run one at a time")
-    start.add_argument("--shared-prefix-cache-mib", type=int, help="reuse instruction prefixes within a keyed project endpoint (16–2048 MiB)")
-    start.add_argument("--vision-cache", action="store_true",
-                       help="opt-in bounded Qwen2.5-VL and Qwen3-VL image feature reuse with MLX-VLM")
-    start.add_argument("--ssd-moe-expert-memory-gb", type=float, default=None,
-                       help="SSD-tiered MLX-LM MoE expert cache budget in GB (0.1–4096; requires --runtime mlx_lm and --jit)")
-    start.add_argument("--jit", action="store_true", help="keep endpoint reachable; load local weights on inference requests")
-    authentication = start.add_mutually_exclusive_group()
-    authentication.add_argument("--api-key-file", help="private API key file for a supervised inference endpoint")
-    authentication.add_argument("--api-key-sha256", help="verification digest for an API key held in a secure credential store")
-    _add_memory_arguments(start)
-    start.add_argument("--launchd", action="store_true", help="install a launchd agent plist instead of spawning now")
-    start.add_argument("--launchd-dir", default=None, help="launchd target directory (defaults to ~/Library/LaunchAgents)")
-    start.add_argument("--confirm", action="store_true", help="authorize this reviewed server launch")
-    start.add_argument("--preview-hash", help="hash returned by the separately reviewed serve start preview")
-    start.add_argument("--receipts-dir", default=None, help="receipt root (defaults to the current directory)")
-    start.add_argument("--hf-cache", default=None, help="Hugging Face cache root for the local-model gate")
-    start.add_argument("--json", action="store_true")
+    _add_serve_launch_arguments(start, max_tokens_default=MAX_TOKENS_DEFAULT, include_launchd=True, include_reuse_flag=True)
+    ensure = actions.add_parser(
+        "ensure",
+        help="idempotently reuse a compatible live MLX server or launch one on a free port",
+    )
+    _add_serve_launch_arguments(ensure, max_tokens_default=MAX_TOKENS_DEFAULT, include_launchd=False, include_reuse_flag=False)
+    ensure.set_defaults(launchd=False, launchd_dir=None, reuse_existing=True)
     stop = actions.add_parser("stop", help="stop exactly the server a serve receipt owns")
     stop.add_argument("--port", type=int, required=True)
     stop.add_argument("--receipts-dir", default=None)
@@ -1298,7 +1315,7 @@ def _run_serve(arguments):
         from .ssd_moe_cli import run_inspect_ssd_moe
         return run_inspect_ssd_moe(arguments)
     from .serve import (
-        ServeError, configure_serve_memory, reclaim_serve_cache, default_model_present, load_recipes, plan_start, resolve_serve_runtime,
+        ServeError, configure_serve_memory, ensure_serve, reclaim_serve_cache, default_model_present, load_recipes, plan_start, resolve_serve_runtime,
         start_serve, status_serve, stop_serve, unload_serve, wired_port_claim,
     )
     from .model_serving import ModelServingError
@@ -1473,6 +1490,13 @@ def _run_serve(arguments):
                              "Select the MLX-LM runtime or a profile containing only common settings.")
         if arguments.strata_speculation is not None and runtime != "strata":
             raise ServeError("invalid_arguments", "--strata-speculation requires the Strata runtime.", "Select a prepared local Strata profile.")
+        reuse_existing = arguments.serve_command == "ensure" or bool(getattr(arguments, "reuse_existing", False))
+        if arguments.launchd and reuse_existing:
+            raise ServeError(
+                "invalid_arguments",
+                "--reuse-existing cannot be combined with --launchd.",
+                "Use serve start --reuse-existing or serve ensure without --launchd.",
+            )
         plan = plan_start(
             arguments.repo,
             runtime,
@@ -1507,6 +1531,7 @@ def _run_serve(arguments):
             splash_tuning=_splash_tuning(arguments),
             splash_chat_template=arguments.splash_chat_template,
             ssd_moe_expert_memory_gb=arguments.ssd_moe_expert_memory_gb,
+            reuse_existing=reuse_existing,
         )
         if arguments.launchd:
             if plan.get("jit"):
@@ -1514,6 +1539,22 @@ def _run_serve(arguments):
                                  "Use the app's endpoint supervisor instead of --launchd.")
             return _run_serve_launchd(arguments, plan, operation)
         if not arguments.confirm:
+            if reuse_existing:
+                outcome = ensure_serve(
+                    plan,
+                    receipts_dir=arguments.receipts_dir,
+                    confirm=False,
+                    hf_cache=arguments.hf_cache,
+                )
+                if outcome["status"] == "reused":
+                    receipt = outcome["receipt"]
+                    served_model = receipt["repo"] or receipt.get("path")
+                    return _emit_serve_result(
+                        ResultEnvelope.ok(operation, outcome), arguments.json,
+                        human="serve reused: {0} on 127.0.0.1:{1} (pid {2})\n  log: {3}".format(
+                            served_model, receipt["port"], receipt["pid"], receipt.get("log_path", "")
+                        ),
+                    )
             result = ResultEnvelope.ok(
                 operation, {"plan": plan, "requires_confirmation": True}
             )
@@ -1524,26 +1565,41 @@ def _run_serve(arguments):
                 print("  argv: {0}".format(" ".join(plan["argv"])))
                 print("  readiness: {0}".format(plan["readiness"]))
                 print("  preview_hash: {0}".format(plan["preview_hash"]))
-                print("Confirmation required: rerun with --confirm --preview-hash PREVIEW_HASH.")
+                if reuse_existing and arguments.port is None:
+                    print("Confirmation required: rerun with --port {0} --confirm --preview-hash PREVIEW_HASH.".format(plan["port"]))
+                else:
+                    print("Confirmation required: rerun with --confirm --preview-hash PREVIEW_HASH.")
             return 2
         wired_claims = wired_port_claim([
             arguments.receipts_dir or str(Path.cwd())
         ])
-        outcome = start_serve(
-            plan,
-            receipts_dir=arguments.receipts_dir,
-            confirm=True,
-            preview_hash=arguments.preview_hash,
-            model_present=default_model_present(arguments.hf_cache),
-            wired_claims=wired_claims,
-            hf_cache=arguments.hf_cache,
-        )
+        if arguments.serve_command == "ensure":
+            outcome = ensure_serve(
+                plan,
+                receipts_dir=arguments.receipts_dir,
+                confirm=True,
+                preview_hash=arguments.preview_hash,
+                model_present=default_model_present(arguments.hf_cache),
+                wired_claims=wired_claims,
+                hf_cache=arguments.hf_cache,
+            )
+        else:
+            outcome = start_serve(
+                plan,
+                receipts_dir=arguments.receipts_dir,
+                confirm=True,
+                preview_hash=arguments.preview_hash,
+                model_present=default_model_present(arguments.hf_cache),
+                wired_claims=wired_claims,
+                hf_cache=arguments.hf_cache,
+                reuse_existing=reuse_existing,
+            )
         receipt = outcome["receipt"]
         served_model = receipt["repo"] or receipt.get("path")
         return _emit_serve_result(
             ResultEnvelope.ok(operation, outcome), arguments.json,
-            human="serve started: {0} on 127.0.0.1:{1} (pid {2})\n  log: {3}".format(
-                served_model, receipt["port"], receipt["pid"], receipt["log_path"]
+            human="serve {0}: {1} on 127.0.0.1:{2} (pid {3})\n  log: {4}".format(
+                outcome["status"], served_model, receipt["port"], receipt["pid"], receipt.get("log_path", "")
             ),
         )
     except (ServeError, ModelServingError) as error:

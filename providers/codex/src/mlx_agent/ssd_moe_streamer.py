@@ -1318,6 +1318,8 @@ class StreamedSwitchGLU:
         parallel_io: bool = True,
         max_experts_per_batch: Optional[int] = None,
         projection_quantization: Optional[Mapping[str, Quantization]] = None,
+        prefetch_predictor: Optional[Any] = None,
+        next_layer_idx: Optional[int] = None,
     ) -> None:
         if not isinstance(streamer, ExpertStreamer):
             raise TypeError(
@@ -1335,8 +1337,48 @@ class StreamedSwitchGLU:
             not _is_strict_int(max_experts_per_batch) or max_experts_per_batch < 1
         ):
             raise ValueError("max_experts_per_batch must be a positive integer")
+        if next_layer_idx is not None and (
+            not _is_strict_int(next_layer_idx) or next_layer_idx < 0
+        ):
+            raise ValueError("next_layer_idx must be a non-negative integer")
         self.max_experts_per_batch = max_experts_per_batch
         self.projection_quantization = dict(projection_quantization or {})
+        self.prefetch_predictor: Optional[Any] = prefetch_predictor
+        self.next_layer_idx: Optional[int] = next_layer_idx
+
+    def _predict_next_layer_experts(
+        self, next_layer_idx: int, limit: int
+    ) -> List[int]:
+        predictor = self.prefetch_predictor
+        if predictor is None or limit <= 0:
+            return []
+        is_cached = lambda eid: self.streamer.cache.contains(
+            (next_layer_idx, int(eid), False)
+        )
+        predict_fn = getattr(predictor, "predict", None)
+        if callable(predict_fn):
+            try:
+                candidates = predict_fn(next_layer_idx, limit, is_cached=is_cached)
+            except TypeError:
+                candidates = predict_fn(next_layer_idx, limit)
+        elif callable(predictor):
+            try:
+                candidates = predictor(next_layer_idx, limit, is_cached=is_cached)
+            except TypeError:
+                candidates = predictor(next_layer_idx, limit)
+        else:
+            return []
+        uncached: List[int] = []
+        seen: set[int] = set()
+        for raw_eid in candidates:
+            eid = int(raw_eid)
+            if eid in seen or is_cached(eid):
+                continue
+            seen.add(eid)
+            uncached.append(eid)
+            if len(uncached) >= limit:
+                break
+        return uncached
 
     def __call__(
         self,
@@ -1373,6 +1415,7 @@ class StreamedSwitchGLU:
 
         unique_eids = list(expert_slots.keys())
         batch_size = self.max_experts_per_batch or len(unique_eids)
+        prefetch_limit = min(batch_size, self.streamer.io_workers)
         comp_ms = 0.0
         grid: List[List[Optional[Any]]] = [[None] * top_k for _ in range(k_tokens)]
         for start in range(0, len(unique_eids), batch_size):
@@ -1380,9 +1423,28 @@ class StreamedSwitchGLU:
             loaded = self.streamer.get_experts(
                 self.layer_idx, batch_ids, parallel_io=self.parallel_io,
             )
-            if start == 0 and next_layer_prefetch is not None:
-                nl_idx, nl_eids = next_layer_prefetch
-                self.streamer.prefetch_layer(nl_idx, nl_eids)
+            next_batch_ids = unique_eids[start + batch_size : start + 2 * batch_size]
+            if next_batch_ids:
+                # Overlap NVMe/SSD reads for strictly the next batch with GPU compute
+                # on the current batch (staging <= 2 * batch_size * max_expert_bytes).
+                self.streamer.prefetch_layer(self.layer_idx, next_batch_ids)
+            else:
+                if self.prefetch_predictor is not None:
+                    record_fn = getattr(self.prefetch_predictor, "record", None)
+                    if callable(record_fn):
+                        record_fn(self.layer_idx, unique_eids)
+                if next_layer_prefetch is not None:
+                    nl_idx, nl_eids = next_layer_prefetch
+                    self.streamer.prefetch_layer(nl_idx, nl_eids)
+                elif (
+                    self.prefetch_predictor is not None
+                    and self.next_layer_idx is not None
+                ):
+                    predicted = self._predict_next_layer_experts(
+                        self.next_layer_idx, prefetch_limit
+                    )
+                    if predicted:
+                        self.streamer.prefetch_layer(self.next_layer_idx, predicted)
 
             t_comp0 = time.perf_counter()
             batch_outputs = []

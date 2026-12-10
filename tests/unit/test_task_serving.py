@@ -449,6 +449,39 @@ def predict(model, tokenizer, state, questions):
         path.write_text('{}')
         self.assertEqual(self.request('GET', '/v1/tasks/' + identifier + '/artifacts/result')[0], 404)
 
+    def test_cli_model_job_runs_beside_a_running_served_job(self):
+        import io
+        from contextlib import redirect_stdout
+        from mlx_agent.cli import main
+        compute = self.root / 'compute'
+        # Production keeps memory reservations beside compute ownership.
+        self.server.controller.memory_registry.root = compute
+        second = self.root / 'second'
+        second.mkdir()
+        (second / 'config.json').write_text('{"model_type":"laya"}')
+        (second / 'model.safetensors').write_bytes(b'fixture')
+        runner = self.root / 'cli_runner.py'
+        runner.write_text('import json\nprint(json.dumps({"answers": {"route": "beside"}}))\n')
+        plan = {'backend': 'mlx-embeddings', 'model': str(second), 'request': str(self.root / 'request.json'),
+                'argv': [sys.executable, str(runner)]}
+        identifier = self.start('wait')
+        deadline = time.monotonic() + 5
+        while self.server.controller.store.get(identifier)['state'] != 'running' and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(self.server.controller.store.get(identifier)['state'], 'running')
+        output = io.StringIO()
+        with patch('mlx_agent.compute.compute_root', return_value=compute), \
+                patch('mlx_agent.decide.plan_decide', return_value=plan), redirect_stdout(output):
+            code = main(['convert', 'decide', '--path', str(second), '--request', plan['request'], '--json'])
+        envelope = json.loads(output.getvalue())
+        self.assertEqual(code, 0, envelope)
+        self.assertEqual(envelope['data']['answers'], {'route': 'beside'})
+        self.assertEqual(self.server.controller.store.get(identifier)['state'], 'running')
+        self.assertEqual(json.loads((compute / 'memory.json').read_text())['entries'].keys(),
+                         {self.server.controller.memory_token})
+        self.server.controller.store.request_cancel(identifier)
+        self.assertEqual(self.wait(identifier)['state'], 'cancelled')
+
     def test_endpoint_stop_records_failure_without_inventing_user_cancellation(self):
         identifier = self.start('wait')
         deadline = time.monotonic() + 5
@@ -826,15 +859,14 @@ def predict(*args):
                 control.assert_not_called()
 
     def test_policy_cap_change_during_reclaim_applies_only_to_next_job(self):
-        from mlx_agent.compute import ComputeLease
         self.fake_allocator()
         self.assertEqual(self.wait(self.start())['state'], 'succeeded')
         controller = self.server.controller
         controller.configure({'cache_reclaim':'pressure', 'minimum_headroom_gb':1, 'model_memory_budget_gb':2})
         controller.memory_probe = lambda: 100_000_000_000
         original_admit, original_control = controller._reserve_workspace, controller.resident.control_cache
-        original_execution, original_enter = controller.memory_registry.reserve_execution, ComputeLease.__enter__
-        attempts, caps, modes = [], [], []
+        original_execution = controller.memory_registry.reserve_execution
+        attempts, caps = [], []
         def admit(extra_bytes=0):
             attempts.append(extra_bytes)
             if len(attempts)==1:raise task_serving.GatewayError(503, 'insufficient_headroom', 'first')
@@ -845,19 +877,13 @@ def predict(*args):
         def reserve(key, limit=None, probe=None, *args, **kwargs):
             caps.append(limit)
             return original_execution(key, limit, probe, *args, **kwargs)
-        def enter(lease):
-            modes.append(lease.shared)
-            return original_enter(lease)
         with patch.object(controller, 'unload_if_idle', return_value=False), \
-             patch.object(controller.memory_registry, 'shared_execution_enabled', return_value=True), \
              patch.object(controller, '_reserve_workspace', side_effect=admit), \
              patch.object(controller.resident, 'control_cache', side_effect=reclaim), \
-             patch.object(controller.memory_registry, 'reserve_execution', side_effect=reserve), \
-             patch.object(ComputeLease, '__enter__', enter):
+             patch.object(controller.memory_registry, 'reserve_execution', side_effect=reserve):
             self.assertEqual(self.wait(self.start())['state'], 'succeeded')
             self.assertEqual(self.wait(self.start())['state'], 'succeeded')
         self.assertEqual(caps, [2_000_000_000, None])
-        self.assertEqual(modes, [True, False])
 
     def test_pressure_reclaim_retains_pinned_worker_and_busy_host_defers(self):
         from mlx_agent.compute import ComputeLease

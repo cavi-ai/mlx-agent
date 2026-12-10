@@ -185,6 +185,7 @@ class JITServingTests(unittest.TestCase):
         controller.memory_probe = lambda: 100_000_000_000
         self.assertEqual(self.request('POST', '/v1/chat/completions', {'messages': []})[0], 200)
         worker = controller.process
+        controller.execution_capped = True  # The active job was admitted under a route cap.
         allocation = {'resident_bytes': 30, 'pending_bytes': 4, 'observed_bytes': 40, 'execution_bytes': 20}
         budget = {'within_budget': False, 'limit_bytes': 100, 'admission_bytes': 80,
                   'accounted_bytes': 90, 'external_bytes': 3, 'overhead_bytes': 2,

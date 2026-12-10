@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import subprocess
@@ -167,6 +168,26 @@ class ServiceRegistryTests(unittest.TestCase):
             self.assertEqual(set(registered_roots(registry)), {str(item.resolve()) for item in roots})
             register_receipts(roots[0], registry)
             self.assertEqual(len(registered_roots(registry)), len(roots))
+
+    def test_registration_reopens_lock_after_concurrent_creation(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = root / 'registry'
+            open_file = os.open
+            raced_locks = []
+
+            def peer_creates_lock(path, flags, mode=0o777, *, dir_fd=None):
+                if isinstance(path, str) and path.startswith('.mlx-agent-wire-') and flags & os.O_CREAT:
+                    os.close(open_file(path, flags | os.O_EXCL, mode, dir_fd=dir_fd))
+                    raced_locks.append(path)
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+                return open_file(path, flags, mode, dir_fd=dir_fd)
+
+            with patch.object(os, 'open', side_effect=peer_creates_lock):
+                register_receipts(root, registry)
+
+            self.assertEqual(len(raced_locks), 1)
+            self.assertEqual(registered_roots(registry), [str(root.resolve())])
 
     def test_corrupt_and_symlinked_records_are_reported_without_becoming_roots(self):
         with TemporaryDirectory() as folder:

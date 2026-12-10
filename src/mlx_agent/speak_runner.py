@@ -2,7 +2,9 @@
 
 import argparse
 from contextlib import ExitStack
+import inspect
 import json
+import re
 import sys
 import time
 import wave
@@ -11,6 +13,41 @@ if __package__:
     from .runner_model_cache import load_model
 else:
     from runner_model_cache import load_model
+
+DEFAULT_MAX_CHUNK_CHARS = 2000
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?。！？])\s+")
+
+
+def chunk_sentences(text, max_chars=DEFAULT_MAX_CHUNK_CHARS):
+    """Group paragraphs and sentences into chunks of at most max_chars characters."""
+    if len(text) <= max_chars:
+        return [text]
+    sentences = []
+    for paragraph in re.split(r"\n+", text.strip()):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        for sentence in _SENTENCE_SPLIT.split(paragraph):
+            sentence = sentence.strip()
+            if sentence:
+                sentences.append(sentence)
+    if not sentences:
+        return [text]
+    chunks = []
+    current = ""
+    for sentence in sentences:
+        if len(sentence) > max_chars:
+            raise ValueError("A single sentence exceeds the {0}-character chunk limit.".format(max_chars))
+        candidate = sentence if not current else current + " " + sentence
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = sentence
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def main(argv=None):
@@ -22,6 +59,13 @@ def main(argv=None):
     parser.add_argument("--speed", type=float, required=True)
     parser.add_argument("--voice", default=None)
     parser.add_argument("--lang-code", default=None)
+    parser.add_argument("--ref-audio", default=None)
+    parser.add_argument("--ref-text", default=None)
+    parser.add_argument("--instruct", default=None)
+    parser.add_argument("--temperature", type=float, default=None)
+    parser.add_argument("--top-p", type=float, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--max-chunk-chars", type=int, default=DEFAULT_MAX_CHUNK_CHARS)
     arguments = parser.parse_args(argv)
 
     with ExitStack() as stack:
@@ -44,19 +88,38 @@ def _synthesize(arguments):
     model = load_model(load, arguments.model, model_type=arguments.model_type)
     load_seconds = time.time() - started
 
-    kwargs = {"text": arguments.text, "speed": arguments.speed, "verbose": False}
+    base_kwargs = {"speed": arguments.speed, "verbose": False}
     if arguments.voice is not None:
-        kwargs["voice"] = arguments.voice
+        base_kwargs["voice"] = arguments.voice
     if arguments.lang_code is not None:
-        kwargs["lang_code"] = arguments.lang_code
+        base_kwargs["lang_code"] = arguments.lang_code
 
+    params = inspect.signature(model.generate).parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    optional = (
+        ("ref_audio", arguments.ref_audio),
+        ("ref_text", arguments.ref_text),
+        ("instruct", arguments.instruct),
+        ("temperature", arguments.temperature),
+        ("top_p", arguments.top_p),
+        ("seed", arguments.seed),
+    )
+    for name, value in optional:
+        if value is not None and (accepts_kwargs or name in params):
+            base_kwargs[name] = value
+
+    if arguments.seed is not None and hasattr(mx, "random") and callable(getattr(mx.random, "seed", None)):
+        mx.random.seed(arguments.seed)
+
+    text_chunks = chunk_sentences(arguments.text, max_chars=arguments.max_chunk_chars)
     mx.reset_peak_memory()
     started = time.time()
     chunks = []
     sample_rate = getattr(model, "sample_rate", None)
-    for result in model.generate(**kwargs):
-        chunks.append(np.asarray(result.audio, dtype=np.float32).reshape(-1))
-        sample_rate = getattr(result, "sample_rate", None) or sample_rate
+    for segment_text in text_chunks:
+        for result in model.generate(text=segment_text, **base_kwargs):
+            chunks.append(np.asarray(result.audio, dtype=np.float32).reshape(-1))
+            sample_rate = getattr(result, "sample_rate", None) or sample_rate
     seconds = time.time() - started
     peak_memory_gb = mx.get_peak_memory() / 1e9
 

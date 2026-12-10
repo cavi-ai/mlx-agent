@@ -637,23 +637,24 @@ class ModelWorker:
                 if error.code != "memory_registry_busy":
                     raise GatewayError(503, error.code, str(error)) from error
 
-    def _settle_idle_memory(self):
+    def _settle_idle_memory(self, activity_revision):
         """Release idle workspace reservation and refresh settled resident_bytes when active_requests == 0."""
-        if not self.memory_materialized or self.memory_reservation is None:
+        if not self.memory_materialized:
             return
-        allocation = self.memory_reservation.get("allocation") or {}
+        allocation = (self.memory_reservation or {}).get("allocation") or {}
         if allocation.get("reserved_bytes", 0) <= 0:
             return
         observed = self._observed_worker_bytes()
-        try:
+        with self.condition:
+            if (self.activity_revision != activity_revision or self.active_requests
+                    or self.closed or self.model_state != "loaded"):
+                return
             self.memory_reservation = self.memory_registry.settle(
                 self.memory_token,
                 resident_bytes=observed,
                 workspace_bytes=0,
             )
-        except MemoryAdmissionError as error:
-            if error.code != "memory_registry_busy":
-                raise
+            self.condition.notify_all()
 
     def _reserve_workspace(self, extra_bytes=0):
         try:
@@ -963,6 +964,7 @@ class ModelWorker:
         with self.condition:
             self.active_requests -= 1
             self.activity_revision += 1
+            activity_revision = self.activity_revision
             became_idle = self.active_requests == 0
             if became_idle:
                 self.last_activity = self.clock()
@@ -976,7 +978,7 @@ class ModelWorker:
             self._finish_unload("request_complete")
         elif settle_idle:
             try:
-                self._settle_idle_memory()
+                self._settle_idle_memory(activity_revision)
             except MemoryAdmissionError:
                 pass
 

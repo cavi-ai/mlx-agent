@@ -196,7 +196,7 @@ class MemoryDietM2Tests(unittest.TestCase):
         outcome = memory_policy.reservation(memory_policy.validate(None), plan)
         self.assertEqual(outcome["size"], math.ceil(10_000_000_000 * 1.03 + 1_500_000_000))
 
-    def test_m2_idle_chat_worker_clears_workspace_and_re_reserves_while_active(self):
+    def _start_chat_worker(self):
         model = self.root / "model"
         model.mkdir()
         (model / "config.json").write_text("{}")
@@ -227,36 +227,81 @@ class MemoryDietM2Tests(unittest.TestCase):
         self.addCleanup(server.controller.close)
         self.addCleanup(server.shutdown)
         server.controller.memory_probe = lambda: 50_000_000_000
+        return server, release_flag
 
-        # Complete one non-streaming request; once idle, reserved_bytes must be cleared to 0.
+    def _open_chat(self, server, *, stream=False):
         conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
-        try:
-            conn.request("POST", "/v1/chat/completions", json.dumps({"messages": []}),
-                         {"Content-Type": "application/json"})
-            resp = conn.getresponse()
-            self.assertEqual(resp.status, 200)
-            resp.read()
-        finally:
-            conn.close()
-        with server.controller.condition:
-            self.assertTrue(server.controller.condition.wait_for(lambda: server.controller.active_requests == 0, timeout=2))
-        self.assertEqual(server.controller.memory_registry.snapshot()["reserved_bytes"], 0)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"messages": [], "stream": stream}),
+                     {"Content-Type": "application/json"})
+        return conn.getresponse()
 
-        # Now start a warm streaming request; while active, workspace must be re-reserved!
-        conn2 = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
-        self.addCleanup(conn2.close)
-        conn2.request("POST", "/v1/chat/completions", json.dumps({"messages": [], "stream": True}),
-                      {"Content-Type": "application/json"})
-        resp2 = conn2.getresponse()
-        self.assertEqual(resp2.status, 200)
-        first_line = resp2.readline()
-        self.assertIn(b"hi", first_line)
-        self.assertEqual(server.controller.memory_registry.snapshot()["reserved_bytes"], server.controller.workspace_bytes)
-        release_flag.write_text("go")
-        resp2.read()
-        with server.controller.condition:
-            self.assertTrue(server.controller.condition.wait_for(lambda: server.controller.active_requests == 0, timeout=2))
-        self.assertEqual(server.controller.memory_registry.snapshot()["reserved_bytes"], 0)
+    def _wait_for_idle_workspace_release(self, worker):
+        with worker.condition:
+            self.assertTrue(worker.condition.wait_for(
+                lambda: worker.active_requests == 0 and worker.memory_registry.snapshot()["reserved_bytes"] == 0,
+                timeout=2,
+            ))
+
+    def test_m2_idle_chat_worker_clears_workspace_and_re_reserves_while_active(self):
+        server, release_flag = self._start_chat_worker()
+        worker = server.controller
+        response = self._open_chat(server)
+        self.assertEqual(response.status, 200)
+        response.read()
+        self._wait_for_idle_workspace_release(worker)
+
+        response = self._open_chat(server, stream=True)
+        try:
+            self.assertEqual(response.status, 200)
+            self.assertIn(b"hi", response.readline())
+            self.assertEqual(worker.memory_registry.snapshot()["reserved_bytes"], worker.workspace_bytes)
+        finally:
+            release_flag.touch()
+        response.read()
+        self._wait_for_idle_workspace_release(worker)
+
+    def test_m2_idle_workspace_release_cannot_clear_a_new_request_reservation(self):
+        server, release_flag = self._start_chat_worker()
+        worker = server.controller
+        first = self._open_chat(server, stream=True)
+        self.assertEqual(first.status, 200)
+        self.assertIn(b"hi", first.readline())
+        sampling = threading.Event()
+        allow_settlement = threading.Event()
+        settlement_finished = threading.Event()
+        observe = worker._observed_worker_bytes
+        settle = worker._settle_idle_memory
+
+        def observe_after_wait():
+            sampling.set()
+            allow_settlement.wait(5)
+            return observe()
+
+        def signal_settlement(*args):
+            try:
+                return settle(*args)
+            finally:
+                settlement_finished.set()
+
+        with (mock.patch.object(worker, "_observed_worker_bytes", side_effect=observe_after_wait),
+              mock.patch.object(worker, "_settle_idle_memory", side_effect=signal_settlement)):
+            try:
+                release_flag.touch()
+                while line := first.readline():
+                    if line.strip() == b"data: [DONE]":
+                        break
+                self.assertTrue(sampling.wait(5))
+                release_flag.unlink()
+                second = self._open_chat(server, stream=True)
+                self.assertEqual(second.status, 200)
+                self.assertIn(b"hi", second.readline())
+                allow_settlement.set()
+                self.assertTrue(settlement_finished.wait(5))
+                self.assertEqual(worker.memory_registry.snapshot()["reserved_bytes"], worker.workspace_bytes)
+            finally:
+                allow_settlement.set()
+                release_flag.touch()
 
     def test_m2_task_serving_workspace_bytes_bounds_and_decays_after_spike(self):
         model = self.root / "task-model"

@@ -1024,6 +1024,8 @@ def _add_serve_arguments(parser):
     start.add_argument("--shared-prefix-cache-mib", type=int, help="reuse instruction prefixes within a keyed project endpoint (16–2048 MiB)")
     start.add_argument("--vision-cache", action="store_true",
                        help="opt-in bounded Qwen2.5-VL and Qwen3-VL image feature reuse with MLX-VLM")
+    start.add_argument("--ssd-moe-expert-memory-gb", type=float, default=None,
+                       help="SSD-tiered MLX-LM MoE expert cache budget in GB (0.1–4096; requires --runtime mlx_lm and --jit)")
     start.add_argument("--jit", action="store_true", help="keep endpoint reachable; load local weights on inference requests")
     authentication = start.add_mutually_exclusive_group()
     authentication.add_argument("--api-key-file", help="private API key file for a supervised inference endpoint")
@@ -1499,6 +1501,7 @@ def _run_serve(arguments):
             splash_max_context_tokens=arguments.splash_max_context_tokens,
             splash_tuning=_splash_tuning(arguments),
             splash_chat_template=arguments.splash_chat_template,
+            ssd_moe_expert_memory_gb=arguments.ssd_moe_expert_memory_gb,
         )
         if arguments.launchd:
             if plan.get("jit"):

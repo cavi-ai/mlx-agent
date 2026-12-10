@@ -336,7 +336,7 @@ def reservation(policy, config, *, weight_bytes=None):
     ratio = policy.get("weight_overhead_ratio", WEIGHT_OVERHEAD_RATIO)
     weights = 0
     kv = 0
-    if basis.kind == "splash":
+    if basis.kind in ("splash", "ssd_moe"):
         weights = basis.weights
     elif basis.kind != "strata":
         weights = _weight_bytes(config["local_path"]) if weight_bytes is None else weight_bytes

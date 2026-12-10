@@ -14,6 +14,7 @@ import time
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from mlx_agent.admission_queue import caller_key
 from mlx_agent.http_relay import BodyFramingError, read_bounded_body
 from mlx_agent.jit_serve import GatewayError, GatewayHandler, GatewayServer, MAX_BODY, model_aliases
 from mlx_agent.task_contracts import TaskError
@@ -28,11 +29,9 @@ SYSTEMONE_FIELDS = frozenset(('model', 'state', 'questions'))
 
 class TaskHandler(GatewayHandler):
     def _settled(self, identifier, failure, message):
-        """The result of a submitted job once it has settled; the caller holds the job lock."""
+        """The result of a submitted job once it has settled."""
         controller = self.server.controller
-        # The job settles its record before releasing the model.
-        with controller.condition:
-            controller.condition.wait_for(lambda: controller.active_requests == 0)
+        controller.wait_task(identifier)
         record = controller.record(identifier)
         if record['state'] != 'succeeded':
             error = record.get('error') or {}
@@ -53,10 +52,9 @@ class TaskHandler(GatewayHandler):
         if not isinstance(body.get('model'), str) or body['model'] not in model_aliases(config):
             raise GatewayError(404, 'model_not_found', 'This endpoint serves a different model.')
         started = time.monotonic()
-        with self.server.job_lock:
-            identifier = self.server.controller.submit({'kind': 'classification', 'parameters': {
-                'state': body.get('state'), 'questions': body.get('questions')}})['id']
-            result = self._settled(identifier, 'decision_failed', 'The decision job did not finish.')
+        identifier = self.server.controller.submit({'kind': 'classification', 'parameters': {
+            'state': body.get('state'), 'questions': body.get('questions')}}, caller=caller_key(self.headers))['id']
+        result = self._settled(identifier, 'decision_failed', 'The decision job did not finish.')
         return {'model': body['model'], 'answers': result['answers'], 'usage': result.get('usage'),
                 'latency_ms': round((time.monotonic() - started) * 1000, 1)}
 
@@ -74,12 +72,12 @@ class TaskHandler(GatewayHandler):
         if not isinstance(body.get('model'), str) or body['model'] not in model_aliases(config):
             raise GatewayError(404, 'model_not_found', 'This endpoint serves a different model.')
         vectors = []
-        with self.server.job_lock:
-            for start in range(0, len(texts), EMBEDDING_BATCH):
-                identifier = controller.submit({'kind': 'embedding', 'parameters': {
-                    'input': texts[start:start + EMBEDDING_BATCH], 'max_length': 8192}})['id']
-                result = self._settled(identifier, 'embedding_failed', 'The embedding job did not finish.')
-                vectors.extend(result['embeddings'])
+        caller = caller_key(self.headers)
+        for start in range(0, len(texts), EMBEDDING_BATCH):
+            identifier = controller.submit({'kind': 'embedding', 'parameters': {
+                'input': texts[start:start + EMBEDDING_BATCH], 'max_length': 8192}}, caller=caller)['id']
+            result = self._settled(identifier, 'embedding_failed', 'The embedding job did not finish.')
+            vectors.extend(result['embeddings'])
         if dimensions is not None and dimensions != len(vectors[0]):
             raise GatewayError(400, 'unsupported_dimensions',
                                'This model returns {0}-dimensional embeddings.'.format(len(vectors[0])))
@@ -136,7 +134,8 @@ class TaskHandler(GatewayHandler):
                 identifier = parts[3]
                 controller.record(identifier)
                 if len(parts) == 4:
-                    self._json(200, controller.record(identifier))
+                    record, headers = controller.record_with_queue(identifier)
+                    self._json(200, record, headers=headers)
                 elif len(parts) == 6 and parts[4] == 'artifacts':
                     self._artifact(identifier, parts[5])
                 elif len(parts) == 5 and parts[4] == 'result':
@@ -165,7 +164,9 @@ class TaskHandler(GatewayHandler):
                 return
             controller = self.server.controller
             if self.path == '/v1/tasks':
-                self._json(202, controller.submit(body))
+                record = controller.submit(body, caller=caller_key(self.headers))
+                enriched = dict(record, queue=controller.queue_metadata(record['id']))
+                self._json(202, enriched, headers=controller.queue_headers(record['id']))
             elif self.path == '/v1/embeddings':
                 self._json(200, self._embeddings(body))
             elif self.path == '/v1/systemone':
@@ -174,8 +175,7 @@ class TaskHandler(GatewayHandler):
                 parts = self.path.split('/')
                 if len(parts) != 5 or body:
                     raise GatewayError(400, 'invalid_request', 'Cancel requires an empty object and a task ID.')
-                controller.record(parts[3])
-                self._json(200, controller.store.request_cancel(parts[3]))
+                self._json(200, controller.cancel_task(parts[3]))
             else:
                 raise GatewayError(404, 'not_found', 'Unknown inference endpoint.')
         except (GatewayError, TaskError) as error:

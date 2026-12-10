@@ -13,6 +13,7 @@ from .inference_runner import InferenceError
 
 TERMINAL = ("succeeded", "failed", "cancelled")
 POLL_SECONDS = 0.5
+DEFAULT_QUEUE_TIMEOUT_SECONDS = 600
 # convert verb -> (task kind, CLI argument names that are task parameters)
 VERBS = {
     "speak": ("speak", ("text", "voice", "speed", "lang_code")),
@@ -25,6 +26,7 @@ VERBS = {
 }
 REMEDIATION = {
     "model_busy": "The served model is running another job; wait for it to finish and retry.",
+    "queue_full": "The served model queue is full; wait for queued jobs to drain and retry.",
 }
 
 
@@ -164,8 +166,21 @@ def _download(port, key, identifier, out, reference):
             raise
 
 
-def run(service, kind, parameters, out, timeout, clock=time.monotonic, sleep=time.sleep):
-    """Submit one job to the endpoint, wait for it, and write its output artifact to out."""
+def _is_queued(record):
+    if record.get("state") != "starting":
+        return False
+    queue = record.get("queue")
+    if not isinstance(queue, dict):
+        return False
+    position = queue.get("position")
+    return type(position) is int and position > 0
+
+
+def run(service, kind, parameters, out, timeout, clock=time.monotonic, sleep=time.sleep, queue_timeout=None):
+    """Submit one job to the endpoint, wait for it, and write its output artifact to out.
+
+    Queue wait time is tracked separately so waiting behind other callers does not
+    consume active execution_limit(kind) timeout budget."""
     port = service["port"]
     limit = execution_limit(kind)
     if timeout > limit:
@@ -176,16 +191,28 @@ def run(service, kind, parameters, out, timeout, clock=time.monotonic, sleep=tim
             "Use --timeout {0} or less, or stop that endpoint before running the model locally.".format(limit),
         )
     key = _key(service)
-    deadline = clock() + timeout
+    queue_budget = max(timeout, DEFAULT_QUEUE_TIMEOUT_SECONDS) if queue_timeout is None else queue_timeout
+    queue_deadline = clock() + queue_budget
     record = _json(port, key, "POST", "/v1/tasks", {"kind": kind, "parameters": parameters})
     identifier = record["id"]
+    active_deadline = None if _is_queued(record) else clock() + timeout
     while record["state"] not in TERMINAL:
-        if clock() >= deadline:
+        if active_deadline is None:
+            if not _is_queued(record):
+                active_deadline = clock() + timeout
+            elif clock() >= queue_deadline:
+                _json(port, key, "POST", "/v1/tasks/{0}/cancel".format(identifier), {})
+                raise InferenceError("served_queue_timeout",
+                                     "The served job waited in queue more than {0} s and was cancelled.".format(queue_budget),
+                                     "Wait for the endpoint queue to drain and retry.")
+        if active_deadline is not None and clock() >= active_deadline:
             _json(port, key, "POST", "/v1/tasks/{0}/cancel".format(identifier), {})
             raise InferenceError("served_timeout", "The served job exceeded {0} s and was cancelled.".format(timeout),
                                  "Raise --timeout or lower the job size.")
         sleep(POLL_SECONDS)
         record = _json(port, key, "GET", "/v1/tasks/{0}".format(identifier))
+        if active_deadline is None and record["state"] not in TERMINAL and not _is_queued(record):
+            active_deadline = clock() + timeout
     if record["state"] != "succeeded":
         error = record.get("error") if isinstance(record.get("error"), dict) else {}
         raise InferenceError(str(error.get("code", "task_" + record["state"])),

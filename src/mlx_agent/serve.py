@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
-import math
 import os
 import re
 import shutil
@@ -205,6 +204,12 @@ def _adapter_evidence(path):
     return str(local), identity
 
 
+def valid_ssd_moe_expert_memory_gb(value):
+    return (not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and SSD_MOE_EXPERT_MEMORY_GB_MIN <= value <= SSD_MOE_EXPERT_MEMORY_GB_MAX)
+
+
 def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                adapter_path=None, path=None, jit=False, receipts_dir=None, hf_cache=None, memory_policy=None,
                runtime_executable=None, strata_speculation=False, strata_decoding=None,
@@ -223,10 +228,7 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
         raise ServeError("invalid_arguments", "Splash refuses a reasoning effort together with --thinking off.",
                          "Use --splash-reasoning-effort none instead of --thinking off.")
     if ssd_moe_expert_memory_gb is not None:
-        if (isinstance(ssd_moe_expert_memory_gb, bool)
-                or not isinstance(ssd_moe_expert_memory_gb, (int, float))
-                or not math.isfinite(ssd_moe_expert_memory_gb)
-                or not SSD_MOE_EXPERT_MEMORY_GB_MIN <= float(ssd_moe_expert_memory_gb) <= SSD_MOE_EXPERT_MEMORY_GB_MAX):
+        if not valid_ssd_moe_expert_memory_gb(ssd_moe_expert_memory_gb):
             raise ServeError(
                 "invalid_arguments",
                 "SSD-MoE expert memory budget must be a finite number between 0.1 and 4096 GB.",

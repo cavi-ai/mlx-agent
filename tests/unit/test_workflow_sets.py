@@ -340,6 +340,31 @@ class WorkflowTests(unittest.TestCase):
                 code = main(['serve', 'workflow', *args, '--receipts-dir', str(self.root), '--json'])
             self.assertEqual(code, 0, output.getvalue())
 
+    def test_ssd_moe_profile_passes_budget_to_plan_start_and_requires_mlx_lm(self):
+        from mlx_agent.serve_profiles import save_profile
+        model = self.root / 'moe-model'
+        model.mkdir()
+        (model / 'config.json').write_text('{"model_type":"qwen3_moe"}')
+        profile = {'min_headroom_gb': 2, 'idle_timeout': 300, 'keep_loaded': False,
+                   'unload_under_pressure': False, 'ssd_moe_expert_memory_gb': 12.5}
+        save_profile('moe-tiered', profile, self.root)
+        member = {'path': str(model), 'runtime': 'mlx_lm', 'port': 8086, 'profile': 'moe-tiered'}
+        captured = {}
+        def fake_plan_start(*args, **kwargs):
+            captured.update(kwargs)
+            return {'preview_hash': 'c' * 64, 'runtime': args[1], 'port': kwargs['port']}
+        with patch('mlx_agent.workflow_sets.resolve_serve_runtime', return_value=('mlx_lm', '/usr/bin/mlx_lm')), \
+             patch('mlx_agent.workflow_sets.plan_start', side_effect=fake_plan_start):
+            plan = workflows._member_plan(member, self.root)
+        self.assertEqual(plan['preview_hash'], 'c' * 64)
+        self.assertEqual(captured.get('ssd_moe_expert_memory_gb'), 12.5)
+        for bad_runtime in ('tasks', 'splash', 'strata', 'mlx-vlm'):
+            bad_member = {'path': str(model), 'runtime': bad_runtime, 'port': 8087, 'profile': 'moe-tiered'}
+            with self.subTest(runtime=bad_runtime), \
+                 patch('mlx_agent.workflow_sets.resolve_serve_runtime', return_value=(bad_runtime, '/usr/bin/rt')), \
+                 self.assertRaises(ValueError):
+                workflows._member_plan(bad_member, self.root)
+
     def test_missing_repo_is_blocked_offline(self):
         value = copy.deepcopy(self.definition)
         value['members']['coder'] = {'repo': 'absent/model', 'runtime': 'mlx_lm', 'port': 8086, 'profile': 'small'}

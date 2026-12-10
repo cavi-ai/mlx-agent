@@ -6,19 +6,41 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from mlx_agent.prefill_runtime import can_wrap_runtime, identity, main, runtime_supported
+from mlx_agent.prefill_runtime import (
+    SUPPORTED_VERSIONS,
+    VERSIONS,
+    can_wrap_runtime,
+    identity,
+    main,
+    runtime_supported,
+    versions_supported,
+)
 from mlx_agent.serve import ServeError, load_recipes, plan_start, start_serve, status_serve
 
 
 class PrefillRuntimeTests(unittest.TestCase):
     def test_compatibility_requires_tested_runtime_and_m5(self):
-        versions = {"mlx": "0.31.1", "mlx-metal": "0.31.1", "mlx-lm": "0.29.1"}
-        self.assertTrue(runtime_supported("darwin", "26.6.2", versions, "applegpu_g17s"))
+        legacy = {"mlx": "0.31.1", "mlx-metal": "0.31.1", "mlx-lm": "0.29.1"}
+        modern = {"mlx": "0.32.0", "mlx-metal": "0.32.0", "mlx-lm": "0.31.3"}
+        self.assertEqual(VERSIONS, legacy)
+        self.assertEqual(SUPPORTED_VERSIONS, (legacy, modern))
+        for versions in (legacy, modern):
+            with self.subTest(accepted=versions):
+                self.assertTrue(versions_supported(versions))
+                self.assertTrue(runtime_supported("darwin", "26.6.2", versions, "applegpu_g17s"))
         for system, os_version, deps, architecture in (
-            ("linux", "26.6.2", versions, "applegpu_g17s"),
-            ("darwin", "25.0", versions, "applegpu_g17s"),
-            ("darwin", "26.6.2", dict(versions, mlx="0.32.4"), "applegpu_g17s"),
-            ("darwin", "26.6.2", versions, "applegpu_g16s"),
+            ("linux", "26.6.2", legacy, "applegpu_g17s"),
+            ("linux", "26.6.2", modern, "applegpu_g17s"),
+            ("darwin", "25.0", legacy, "applegpu_g17s"),
+            ("darwin", "25.0", modern, "applegpu_g17s"),
+            ("darwin", "26.6.2", dict(legacy, mlx="0.32.4"), "applegpu_g17s"),
+            ("darwin", "26.6.2", dict(modern, mlx="0.32.1"), "applegpu_g17s"),
+            ("darwin", "26.6.2", dict(modern, **{"mlx-lm": "0.29.1"}), "applegpu_g17s"),
+            ("darwin", "26.6.2", dict(legacy, **{"mlx-lm": "0.31.3"}), "applegpu_g17s"),
+            ("darwin", "26.6.2", dict(modern, **{"mlx-metal": "0.31.1"}), "applegpu_g17s"),
+            ("darwin", "26.6.2", {"mlx": None, "mlx-metal": None, "mlx-lm": None}, "applegpu_g17s"),
+            ("darwin", "26.6.2", legacy, "applegpu_g16s"),
+            ("darwin", "26.6.2", modern, "applegpu_g16s"),
         ):
             with self.subTest(system=system, os_version=os_version, deps=deps, architecture=architecture):
                 self.assertFalse(runtime_supported(system, os_version, deps, architecture))

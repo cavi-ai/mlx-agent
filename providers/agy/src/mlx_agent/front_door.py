@@ -34,6 +34,30 @@ class FrontDoorError(ValueError):
         self.code, self.remediation = code, remediation
 
 
+def _is_retiring(entry):
+    if entry.get("retiring") is True or entry.get("state") == "retiring":
+        return True
+    for nested_key in ("claim", "endpoint"):
+        nested = entry.get(nested_key)
+        if isinstance(nested, dict) and (nested.get("retiring") is True or nested.get("state") == "retiring"):
+            return True
+    pid, birth, path = entry.get("pid"), entry.get("process_started_at"), entry.get("path")
+    if type(pid) is int and pid > 0 and isinstance(birth, str) and birth and isinstance(path, str) and path:
+        try:
+            import hashlib
+            from .model_serving import _read_claims, resolve_model, state_root
+            root = state_root()
+            if root.is_dir():
+                key = hashlib.sha256(resolve_model(path).encode()).hexdigest()
+                for row in _read_claims(root, key):
+                    if (row.get("kind") == "service" and row.get("pid") == pid
+                            and row.get("birth") == birth and row.get("retiring") is True):
+                        return True
+        except Exception:
+            pass
+    return False
+
+
 def route_table(services, digest):
     """Stable name to route for live routes verifying `digest`; a name served twice maps to None."""
     table = {}
@@ -41,6 +65,8 @@ def route_table(services, digest):
         port = entry.get("port")
         if not (entry.get("alive") and entry.get("argv_match") and entry.get("api_key_sha256") == digest
                 and (entry.get("jit") or entry.get("runtime") == "tasks") and type(port) is int and 1 <= port <= 65535):
+            continue
+        if _is_retiring(entry):
             continue
         name = public_model_name(entry["path"]) if entry.get("path") else entry.get("repo")
         if isinstance(name, str) and name:
@@ -51,13 +77,14 @@ def route_table(services, digest):
 class FrontDoorServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
+    request_queue_size = 64
 
     def __init__(self, address, config, discover):
         self.relay_limits = RelayLimits.from_environment()
         super().__init__(address, FrontDoorHandler)
         self.config, self.discover = config, discover
         self.digest = config.get("api_key_sha256") or config["access_key_sha256"]
-        self.slots = threading.BoundedSemaphore(MAX_REQUESTS + 4)
+        self.slots = threading.BoundedSemaphore(MAX_REQUESTS + 80)
         self.condition = threading.Condition()
         self.table, self.loaded_at = None, None
         self.attempted_at = float("-inf")
@@ -197,7 +224,7 @@ class FrontDoorHandler(GatewayHandler):
     def _forward(self, model, payload):
         # The guard admitted exactly one credential; the route verifies the same key digest.
         headers = {"Content-Type": "application/json"}
-        for name in ("Authorization", "x-api-key"):
+        for name in ("Authorization", "x-api-key", "X-MLX-Agent-Id"):
             if self.headers.get(name) is not None:
                 headers[name] = self.headers[name]
         connection = None
@@ -213,6 +240,10 @@ class FrontDoorHandler(GatewayHandler):
             self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
             if response.status == 401:
                 self.send_header("WWW-Authenticate", "Bearer")
+            for header_name, header_value in response.getheaders():
+                lower = header_name.lower()
+                if lower.startswith("x-mlx-") or lower == "retry-after":
+                    self.send_header(header_name, header_value)
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True

@@ -1,7 +1,6 @@
 """Named local serving settings; profiles contain no model paths or commands."""
 
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -9,7 +8,7 @@ import stat
 
 from .allocator_cache import FIELDS as CACHE_FIELDS
 from .memory_policy import ADMISSION_FIELDS, policy_from_profile, validate
-from .serve import SSD_MOE_EXPERT_MEMORY_GB_MAX, SSD_MOE_EXPERT_MEMORY_GB_MIN, receipts_root
+from .serve import receipts_root, valid_ssd_moe_expert_memory_gb
 from .splash_runtime import TUNING as SPLASH_TUNING
 from .strata_runtime import StrataError, _validate_context
 from .transactions import _atomic_in_directory, _target_locks, _walk_directory
@@ -36,13 +35,8 @@ def _validate(settings):
     if settings["min_headroom_gb"] is None or (strata and settings["memory_budget_gb"] is None):
         raise ValueError("Serving profiles require an explicit headroom reserve and any selected model budget.")
     validate(policy_from_profile(settings))
-    if ssd_moe:
-        budget = settings["ssd_moe_expert_memory_gb"]
-        if (isinstance(budget, bool)
-                or not isinstance(budget, (int, float))
-                or not math.isfinite(budget)
-                or not SSD_MOE_EXPERT_MEMORY_GB_MIN <= float(budget) <= SSD_MOE_EXPERT_MEMORY_GB_MAX):
-            raise ValueError("SSD-MoE expert memory budget must be a finite number between 0.1 and 4096 GB.")
+    if ssd_moe and not valid_ssd_moe_expert_memory_gb(settings["ssd_moe_expert_memory_gb"]):
+        raise ValueError("SSD-MoE expert memory budget must be a finite number between 0.1 and 4096 GB.")
     if splash:
         from .splash_runtime import SplashError, serve_arguments
         if any(settings[key] is None for key in SPLASH_FIELDS if key in settings):

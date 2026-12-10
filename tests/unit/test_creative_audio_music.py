@@ -331,7 +331,7 @@ class ResidentUnificationTests(unittest.TestCase):
                 save_model=fake_save_model,
             ),
         }
-        with mock.patch.dict(sys.modules, modules):
+        with mock.patch.dict(sys.modules, modules), mock.patch.dict(os.environ):
             music_requantize_runner.main(["--hf-path", str(source), "--mlx-path", str(dest), "--quantize", "--q-bits", "4"])
 
         self.assertEqual(calls["dequant"], 0)

@@ -907,6 +907,52 @@ class TaskQueueTests(unittest.TestCase):
         order = self.order_log.read_text().splitlines()
         self.assertEqual(order, ["hold-1", "A1", "B1", "A2"])
 
+    def test_submit_starts_a_worker_as_previous_drain_exits(self):
+        controller = self.server.controller
+        queue = controller.admission_queue
+        drain_found_empty = threading.Event()
+        let_drain_exit = threading.Event()
+        paused = False
+
+        class DrainCondition(threading.Condition):
+            def __exit__(self, *args):
+                nonlocal paused
+                pause = threading.current_thread() is empty_drain[0] and not paused
+                if pause:
+                    paused = True
+                super().__exit__(*args)
+                if pause:
+                    drain_found_empty.set()
+                    let_drain_exit.wait(5)
+
+        empty_drain = [None]
+        controller.condition = DrainCondition()
+        next_admitted = queue.next_admitted
+
+        def track_empty_check():
+            ticket = next_admitted()
+            if ticket is None and controller.condition._is_owned() and empty_drain[0] is None:
+                empty_drain[0] = threading.current_thread()
+            return ticket
+
+        with mock.patch.object(queue, "next_admitted", side_effect=track_empty_check):
+            try:
+                status, _, first = self._submit("first")
+                self.assertEqual(status, 202, first)
+                self.assertTrue(drain_found_empty.wait(5))
+
+                status, _, second = self._submit("second")
+                self.assertEqual(status, 202, second)
+            finally:
+                let_drain_exit.set()
+
+            with controller.condition:
+                finished = controller.condition.wait_for(
+                    lambda: controller.store.get(second["id"])["state"] == "succeeded", timeout=3,
+                )
+            self.assertTrue(finished, controller.store.get(second["id"]))
+            self.assertEqual(self.order_log.read_text().splitlines(), ["first", "second"])
+
     def test_systemone_coordinates_cleanly_with_active_task_without_409(self):
         s1, _, r1 = self._submit("hold-sys", agent="task-caller")
         self.assertEqual(s1, 202)

@@ -2802,6 +2802,11 @@ def _add_lora_arguments(parser):
     start.add_argument("--mask-prompt", action="store_true", help="compute loss only on the completion or final assistant answer")
     start.add_argument("--learning-rate", type=float, default=LR_DEFAULT)
     start.add_argument("--num-layers", type=int, default=LAYERS_DEFAULT, help="-1 trains all layers")
+    start.add_argument("--lora-rank", type=int, default=None, help="LoRA rank (1..256)")
+    start.add_argument("--lora-alpha", type=float, default=None, help="LoRA scaling alpha (>0)")
+    start.add_argument("--lora-keys", default=None, help="comma-separated allowlisted LoRA target module names")
+    start.add_argument("--grad-checkpoint", action="store_true", help="enable gradient checkpointing")
+    start.add_argument("--max-seq-length", type=int, default=None, help="maximum sequence length (64..131072)")
     start.add_argument("--out", default=None, help="adapter output directory (default <model>-lora)")
     start.add_argument("--confirm", action="store_true", help="authorize this reviewed training run")
     start.add_argument("--preview-hash", help="hash returned by the separately reviewed lora preview")
@@ -2851,6 +2856,11 @@ def _run_lora(arguments):
             out=arguments.out,
             hf_cache=arguments.hf_cache,
             mask_prompt=arguments.mask_prompt,
+            lora_rank=arguments.lora_rank,
+            lora_alpha=arguments.lora_alpha,
+            lora_keys=arguments.lora_keys,
+            grad_checkpoint=arguments.grad_checkpoint,
+            max_seq_length=arguments.max_seq_length,
         )
         if not arguments.confirm:
             result = ResultEnvelope.ok(
@@ -2945,7 +2955,7 @@ def _run_fuse(arguments):
                 ResultEnvelope.ok(operation, {"jobs": entries}), arguments.json,
                 human=_fuse_status_human(entries),
             )
-        plan = plan_fuse(arguments.repo, arguments.adapter, out=arguments.out)
+        plan = plan_fuse(arguments.repo, arguments.adapter, out=arguments.out, hf_cache=arguments.hf_cache)
         if not arguments.confirm:
             result = ResultEnvelope.ok(
                 operation, {"plan": plan, "requires_confirmation": True}

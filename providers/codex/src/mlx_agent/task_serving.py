@@ -233,7 +233,7 @@ class TaskModelWorker(ModelWorker):
             if reason is None and desired['cache_reclaim'] == 'idle':
                 reason = 'policy'
         try:
-            with ComputeLease('cache:' + self.config['local_path'], self.config.get('compute_state_dir')) as lease:
+            with ComputeLease('cache:' + self.config['local_path'], self.config.get('compute_state_dir'), shared=True) as lease:
                 success, settled = self._control_cache_in_lease(lease, desired, reason)
                 if success and settled:
                     self.last_error = None
@@ -427,8 +427,9 @@ class TaskModelWorker(ModelWorker):
             with self.condition:
                 self.memory_guard_error = None
                 budget_gb = self.memory_policy.get('model_memory_budget_gb')
-            lease = ComputeLease("task:" + identifier, self.config.get('compute_state_dir'),
-                shared=budget_gb is not None and self.memory_registry.shared_execution_enabled())
+                self.execution_capped = budget_gb is not None
+            # Memory admission below decides whether this job fits beside other model jobs.
+            lease = ComputeLease("task:" + identifier, self.config.get('compute_state_dir'), shared=True)
             lease.enter_wait(execution_wait_seconds(self.memory_policy),
                 cancelled=lambda: self._task_cancelled(identifier))
             leased = True
@@ -560,6 +561,7 @@ class TaskModelWorker(ModelWorker):
         finally:
             with self.condition:
                 self.memory_guard_error = None
+                self.execution_capped = False
             if leased:
                 lease.__exit__(None, None, None)
             self.release()

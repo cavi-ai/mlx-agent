@@ -143,6 +143,8 @@ def _member_plan(member, root):
         raise ValueError('Strata profile requires a Strata runtime.')
     if runtime != 'splash' and SPLASH_FIELDS & set(profile):
         raise ValueError('Splash profile requires a Splash runtime.')
+    if runtime != 'mlx_lm' and 'ssd_moe_expert_memory_gb' in profile:
+        raise ValueError('SSD-MoE profile requires an MLX-LM runtime.')
     policy = validate_policy(policy_from_profile(profile))
     if runtime != 'tasks':
         enforce_launch(policy, runtime, True)
@@ -153,7 +155,8 @@ def _member_plan(member, root):
                       strata_decoding=profile.get('strata_decoding'),
                       splash_max_memory_gb=profile.get('splash_max_memory_gb'),
                       splash_max_context_tokens=profile.get('splash_max_context_tokens'),
-                      splash_tuning={key: profile[key] for key in SPLASH_TUNING if key in profile})
+                      splash_tuning={key: profile[key] for key in SPLASH_TUNING if key in profile},
+                      ssd_moe_expert_memory_gb=profile.get('ssd_moe_expert_memory_gb'))
 
 
 def _hash(value):

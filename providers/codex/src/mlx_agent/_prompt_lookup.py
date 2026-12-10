@@ -56,7 +56,10 @@ def request_eligible(arguments, cli_arguments):
     return (arguments.sampling.temperature == 0
             and not arguments.logits.logit_bias
             and not arguments.logits.repetition_penalty
+            and not getattr(arguments.logits, "presence_penalty", 0)
+            and not getattr(arguments.logits, "frequency_penalty", 0)
             and arguments.logprobs <= 0
+            and getattr(arguments, "top_logprobs", -1) <= 0
             and arguments.model.draft in (None, "default_model")
             and arguments.model.adapter in (None, "default_model")
             and cli_arguments.draft_model is None
@@ -86,6 +89,9 @@ class _PromptCache:
         self.original = original
         self.request = request
 
+    def __len__(self):
+        return len(self.original)
+
     def __getattr__(self, name):
         return getattr(self.original, name)
 
@@ -93,7 +99,7 @@ class _PromptCache:
         self.request.prompt = list(tokens)
         return self.original.fetch_nearest_cache(model, tokens)
 
-    def insert_cache(self, model, tokens, state):
+    def insert_cache(self, model, tokens, state, *args, **kwargs):
         # Native stream_generate may finish while its token generator is suspended.
         # Close it before publishing the cache, including EOS and cancelled replies.
         self.request.close()
@@ -105,7 +111,7 @@ class _PromptCache:
                          self.request.verification_calls, self.request.accepted_tokens,
                          self.request.proposed_tokens, self.request.native_tokens,
                          self.request.fallback_reason or "none", self.request.verification_seconds * 1000)
-        return self.original.insert_cache(model, tokens, state)
+        return self.original.insert_cache(model, tokens, state, *args, **kwargs)
 
 
 def lookup_step(prompt, model, *, full_prompt, max_tokens, prompt_cache,
@@ -233,11 +239,28 @@ def install(server):
             prompt_progress_callback=kwargs.get("prompt_progress_callback"))
         return context.generator
 
+    class _ModelProviderCompat:
+        def __init__(self, original):
+            self._original = original
+
+        def __getattr__(self, name):
+            return getattr(self._original, name)
+
+        def load_default(self):
+            return None
+
     class ResponseGenerator(original_generator):
         def _generate(self):
             # Keep the original storage: a producer may already be using it
             # while this generation thread starts.
             self.requests = _RequestQueue(self.requests)
+            if not hasattr(self.model_provider, "load_default"):
+                original_provider = self.model_provider
+                self.model_provider = _ModelProviderCompat(original_provider)
+                try:
+                    return super()._generate()
+                finally:
+                    self.model_provider = original_provider
             return super()._generate()
 
         def _is_batchable(self, args):

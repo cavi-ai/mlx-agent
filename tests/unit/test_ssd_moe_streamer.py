@@ -710,6 +710,28 @@ class TestExpertStreamerLifecycleAndIO(unittest.TestCase):
                 os.fstat(opened_fds_sym[0])
             self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
 
+    def test_streamed_switch_glu_accepts_and_validates_prefetch_predictor_and_next_layer_idx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index, _ = _make_packed_synthetic_checkpoint(tmpdir, num_layers=2, num_experts=4)
+            with ExpertStreamer(index, direct_io=False) as streamer:
+                predictor = object()
+                sw = StreamedSwitchGLU(
+                    streamer,
+                    layer_idx=0,
+                    prefetch_predictor=predictor,
+                    next_layer_idx=1,
+                )
+                self.assertIs(sw.prefetch_predictor, predictor)
+                self.assertEqual(sw.next_layer_idx, 1)
+                for bad_next in (-1, True, "1"):
+                    with self.subTest(bad_next=bad_next):
+                        with self.assertRaises(ValueError):
+                            StreamedSwitchGLU(
+                                streamer,
+                                layer_idx=0,
+                                next_layer_idx=bad_next,  # type: ignore[arg-type]
+                            )
+
 
 @unittest.skipUnless(_HAS_MLX, "mlx.core not installed in this Python environment")
 class TestMlxBitExactParityAndStreamedSwitchGLU(unittest.TestCase):
@@ -1018,6 +1040,210 @@ with tempfile.TemporaryDirectory() as tmpdir:
             self.assertGreaterEqual(streamer.cache.hits, 3)
             self.assertGreaterEqual(streamer.cache.promotions, 3)
             streamer.wait_all_prefetches()
+
+    def _make_multilayer_4bit_checkpoint(
+        self,
+        tmpdir: str,
+        *,
+        num_layers: int = 2,
+        num_experts: int = 6,
+        seed: int = 4242,
+    ) -> SafeTensorsExpertIndex:
+        mx.random.seed(seed)
+        tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+        for lidx in range(num_layers):
+            for eid in range(num_experts):
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    w_fp = mx.random.normal((64, 64), dtype=mx.bfloat16) * 0.05
+                    wq, sq, bq = mx.quantize(w_fp, group_size=64, bits=4, mode="affine")
+                    mx.eval(wq, sq, bq)
+                    base_k = f"model.layers.{lidx}.mlp.experts.{eid}.{proj}"
+                    tensors[f"{base_k}.weight"] = ("U32", tuple(wq.shape), bytes(memoryview(wq.view(mx.uint8))))
+                    tensors[f"{base_k}.scales"] = ("BF16", tuple(sq.shape), bytes(memoryview(sq.view(mx.uint8))))
+                    tensors[f"{base_k}.biases"] = ("BF16", tuple(bq.shape), bytes(memoryview(bq.view(mx.uint8))))
+        shard_path = os.path.join(tmpdir, "model-00001-of-00001.safetensors")
+        _write_safetensors(shard_path, tensors)
+        with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as cf:
+            json.dump({"quantization": {"bits": 4, "group_size": 64, "mode": "affine"}}, cf)
+        return SafeTensorsExpertIndex.from_directory(tmpdir, allow_symlinks=False)
+
+    def test_intra_layer_prefetches_only_immediately_following_batch_before_compute(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index = self._make_multilayer_4bit_checkpoint(tmpdir, num_layers=1, num_experts=6, seed=101)
+            mx.random.seed(102)
+            x = mx.random.normal((6, 64), dtype=mx.bfloat16)
+            indices = mx.array([[0], [1], [2], [3], [4], [5]], dtype=mx.int32)
+            mx.eval(x, indices)
+
+            # io_workers=4 > max_experts_per_batch=2 proves staging never exceeds 1 batch ahead
+            with ExpertStreamer(index, ram_budget_bytes=0, io_workers=4, direct_io=False) as streamer:
+                sw = StreamedSwitchGLU(streamer, layer_idx=0, max_experts_per_batch=2)
+                events: list[tuple[str, object]] = []
+                max_inflight_seen = 0
+
+                orig_prefetch = streamer.prefetch_layer
+                orig_run = run_expert_swiglu
+
+                def tracking_prefetch(layer_idx: int, expert_ids: object, **kwargs: object) -> int:
+                    nonlocal max_inflight_seen
+                    ids_list = list(expert_ids)  # type: ignore[arg-type]
+                    events.append(("prefetch", (layer_idx, ids_list)))
+                    submitted = orig_prefetch(layer_idx, ids_list, **kwargs)
+                    with streamer._inflight_lock:
+                        max_inflight_seen = max(max_inflight_seen, len(streamer._inflight))
+                    return submitted
+
+                def tracking_run(x_sub: object, expert: LoadedExpert, **kwargs: object) -> object:
+                    events.append(("compute", (expert.layer_idx, expert.expert_id)))
+                    return orig_run(x_sub, expert, **kwargs)
+
+                with (
+                    mock.patch.object(streamer, "prefetch_layer", side_effect=tracking_prefetch),
+                    mock.patch("mlx_agent.ssd_moe_streamer.run_expert_swiglu", side_effect=tracking_run),
+                ):
+                    y_stream = sw(x, indices, sync_eval=True)
+
+                # Reference bit-exact check
+                ref_rows = [
+                    run_expert_swiglu(
+                        x[i : i + 1],
+                        streamer.load_expert_tensors(0, i),
+                        bits=4,
+                        group_size=64,
+                        mode="affine",
+                    )[0]
+                    for i in range(6)
+                ]
+                y_ref = mx.stack(ref_rows, axis=0)[:, None, :]
+                mx.eval(y_stream, y_ref)
+                max_diff = float(
+                    mx.max(mx.abs(y_stream.astype(mx.float32) - y_ref.astype(mx.float32))).item()
+                )
+                self.assertEqual(max_diff, 0.0)
+                self.assertTrue(bool(mx.array_equal(y_stream, y_ref).item()))
+
+                # Prefetch of next batch must happen BEFORE compute of current batch
+                self.assertEqual(
+                    events,
+                    [
+                        ("prefetch", (0, [2, 3])),
+                        ("compute", (0, 0)),
+                        ("compute", (0, 1)),
+                        ("prefetch", (0, [4, 5])),
+                        ("compute", (0, 2)),
+                        ("compute", (0, 3)),
+                        ("compute", (0, 4)),
+                        ("compute", (0, 5)),
+                    ],
+                )
+                self.assertLessEqual(max_inflight_seen, 2)
+                self.assertEqual(streamer.stats.prefetch_submitted, 4)
+                self.assertEqual(
+                    streamer.stats.prefetch_ready_on_use + streamer.stats.prefetch_waited_on_use,
+                    4,
+                )
+
+    def test_inter_layer_prefetch_predictor_runs_on_final_batch_and_respects_explicit_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index = self._make_multilayer_4bit_checkpoint(tmpdir, num_layers=2, num_experts=6, seed=202)
+            mx.random.seed(203)
+            x = mx.random.normal((4, 64), dtype=mx.bfloat16)
+            routes_l0 = mx.array([[0], [1], [2], [3]], dtype=mx.int32)
+            routes_l1 = mx.array([[4], [5], [0], [1]], dtype=mx.int32)
+            mx.eval(x, routes_l0, routes_l1)
+
+            class _StubPredictor:
+                def __init__(self) -> None:
+                    self.recorded: list[tuple[int, list[int]]] = []
+                    self.predict_calls: list[tuple[int, int]] = []
+
+                def record(self, layer_idx: int, expert_ids: object) -> None:
+                    self.recorded.append((layer_idx, list(expert_ids)))  # type: ignore[arg-type]
+
+                def predict(self, layer_idx: int, limit: int, *, is_cached: object = None) -> list[int]:
+                    self.predict_calls.append((layer_idx, limit))
+                    candidates = [4, 5, 0, 1]
+                    if callable(is_cached):
+                        candidates = [e for e in candidates if not is_cached(e)]
+                    return candidates[:limit]
+
+            predictor = _StubPredictor()
+            with ExpertStreamer(
+                index,
+                ram_budget_bytes=2 * index.per_expert_bytes,
+                io_workers=2,
+                direct_io=False,
+            ) as streamer:
+                sw0 = StreamedSwitchGLU(
+                    streamer,
+                    layer_idx=0,
+                    max_experts_per_batch=2,
+                    prefetch_predictor=predictor,
+                    next_layer_idx=1,
+                )
+                sw1 = StreamedSwitchGLU(
+                    streamer,
+                    layer_idx=1,
+                    max_experts_per_batch=2,
+                    prefetch_predictor=predictor,
+                    next_layer_idx=None,
+                )
+
+                prefetch_calls: list[tuple[int, list[int]]] = []
+                orig_prefetch = streamer.prefetch_layer
+
+                def record_prefetch(layer_idx: int, expert_ids: object, **kwargs: object) -> int:
+                    ids_list = list(expert_ids)  # type: ignore[arg-type]
+                    prefetch_calls.append((layer_idx, ids_list))
+                    return orig_prefetch(layer_idx, ids_list, **kwargs)
+
+                with mock.patch.object(streamer, "prefetch_layer", side_effect=record_prefetch):
+                    y0 = sw0(x, routes_l0, sync_eval=True)
+                    y1 = sw1(x, routes_l1, sync_eval=True)
+
+                # Layer 0 batch 0 prefetched intra-layer [2, 3]; final batch prefetched predicted layer 1 [4, 5].
+                # Layer 1 batch 0 prefetched intra-layer [0, 1]; final batch has next_layer_idx=None so no inter-layer prefetch.
+                self.assertEqual(
+                    prefetch_calls,
+                    [
+                        (0, [2, 3]),
+                        (1, [4, 5]),
+                        (1, [0, 1]),
+                    ],
+                )
+                self.assertEqual(predictor.recorded, [(0, [0, 1, 2, 3]), (1, [4, 5, 0, 1])])
+                self.assertEqual(predictor.predict_calls, [(1, 2)])
+                self.assertGreaterEqual(streamer.stats.prefetch_submitted, 6)
+
+                # Promote layer 1 expert 4 into 2Q protected cache (fresh ghost history so layer-0
+                # first-touch misses stay in probation and do not displace protected (1, 4)), so
+                # predictor must skip cached 4 and prefetch up to batch_size=2 uncached experts ([5, 0]).
+                streamer.cache.clear()
+                streamer.get_experts(1, [4])
+                streamer.get_experts(1, [4])
+                self.assertTrue(streamer.cache.in_protected((1, 4, False)))
+                prefetch_calls.clear()
+                with mock.patch.object(streamer, "prefetch_layer", side_effect=record_prefetch):
+                    _ = sw0(x, routes_l0, sync_eval=True)
+                self.assertEqual(prefetch_calls, [(0, [2, 3]), (1, [5, 0])])
+                streamer.wait_all_prefetches()
+
+                # Explicit next_layer_prefetch must override predictor on final batch while still recording layer 0
+                prefetch_calls.clear()
+                predictor.predict_calls.clear()
+                with mock.patch.object(streamer, "prefetch_layer", side_effect=record_prefetch):
+                    y0_override = sw0(
+                        x,
+                        routes_l0,
+                        next_layer_prefetch=(1, [2, 3]),
+                        sync_eval=True,
+                    )
+                self.assertEqual(prefetch_calls, [(0, [2, 3]), (1, [2, 3])])
+                self.assertEqual(predictor.predict_calls, [])
+                self.assertEqual(predictor.recorded[-1], (0, [0, 1, 2, 3]))
+                self.assertTrue(bool(mx.array_equal(y0, y0_override).item()))
+                self.assertEqual(tuple(y1.shape), (4, 1, 64))
+                streamer.wait_all_prefetches()
 
 
 if __name__ == "__main__":

@@ -11,16 +11,18 @@ from unittest.mock import Mock, patch
 
 from mlx_agent import _prompt_lookup as lookup
 from mlx_agent._prompt_lookup import PromptLookupIndex, request_eligible
-from mlx_agent.prefill_runtime import VERSIONS, identity
+from mlx_agent.prefill_runtime import identity, versions_supported
 
 
 class PromptLookupProcessTests(unittest.TestCase):
-    @unittest.skipUnless(sys.platform == "darwin" and identity()["versions"] == VERSIONS,
+    @unittest.skipUnless(sys.platform == "darwin" and versions_supported(identity()["versions"]),
                          "Requires the supported native MLX runtime")
     def test_token_and_cache_checks_run_in_an_owned_process(self):
         root = Path(__file__).resolve().parents[2]
+        env = dict(os.environ, PYTHONPATH=str(root / "src"))
+        env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         result = subprocess.run([sys.executable, str(root / "tests/gpu_prompt_lookup.py"), "-v"],
-            cwd=root, env=dict(os.environ, PYTHONPATH=str(root / "src")),
+            cwd=root, env=env,
             capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -81,6 +83,26 @@ class PromptLookupEligibilityTests(unittest.TestCase):
         for seed in (None, 0, 3):
             args.seed = seed
             self.assertTrue(request_eligible(args, cli))
+
+    def test_mlx_lm_031_generation_argument_fields_are_enforced(self):
+        args = self.arguments()
+        args.logprobs = False
+        args.top_logprobs = -1
+        args.logits.presence_penalty = 0.0
+        args.logits.frequency_penalty = 0.0
+        cli = SimpleNamespace(draft_model=None, adapter_path=None)
+        self.assertTrue(request_eligible(args, cli))
+        for parent, name, value in (
+            (args, "logprobs", True),
+            (args, "top_logprobs", 2),
+            (args.logits, "presence_penalty", 0.5),
+            (args.logits, "frequency_penalty", 0.5),
+        ):
+            with self.subTest(name=name, value=value):
+                previous = getattr(parent, name)
+                setattr(parent, name, value)
+                self.assertFalse(request_eligible(args, cli))
+                setattr(parent, name, previous)
 
 
 class PromptLookupHookTests(unittest.TestCase):
@@ -208,3 +230,19 @@ class PromptLookupHookTests(unittest.TestCase):
         with self.assertLogs(level="WARNING"):
             cache.insert_cache("model", [1, 2], [SimpleNamespace(offset=2)])
         original.insert_cache.assert_not_called()
+
+    def test_prompt_cache_wrapper_forwards_len_and_insert_kwargs(self):
+        class SizedCache:
+            def __init__(self):
+                self.insert_cache = Mock()
+
+            def __len__(self):
+                return 3
+
+        original = SizedCache()
+        cache = lookup._PromptCache(original, lookup._Request())
+        self.assertEqual(len(cache), 3)
+        cache.insert_cache("model", [1, 2], [SimpleNamespace(offset=2)], cache_type="assistant")
+        original.insert_cache.assert_called_once_with(
+            "model", [1, 2], unittest.mock.ANY, cache_type="assistant"
+        )

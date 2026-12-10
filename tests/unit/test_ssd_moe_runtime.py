@@ -11,7 +11,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -20,7 +23,9 @@ from mlx_agent.prefill_runtime import can_wrap_runtime as prefill_can_wrap_runti
 from mlx_agent.ssd_moe_index import SafeTensorsExpertIndex, SsdMoeIndexError
 from mlx_agent.ssd_moe_runtime import (
     SOURCE_FILES,
+    LayerPrefetchPredictor,
     SsdMoeRuntimeError,
+    _drain_pending_futures,
     _load_pinned_weights,
     can_wrap_runtime,
     identity,
@@ -334,6 +339,305 @@ class TestPinnedWeightsSecurityAndInvariants(unittest.TestCase):
                     os.fstat(fd)
                 self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
 
+    def _make_multi_pinned_shard(
+        self, tmpdir: str, *, num_pinned: int = 8
+    ) -> tuple[str, SafeTensorsExpertIndex, dict[str, bytes]]:
+        tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+            "model.layers.0.mlp.switch_mlp.gate_proj.weight": ("U32", (4, 2, 2), bytes(4 * 16)),
+            "model.layers.0.mlp.switch_mlp.up_proj.weight": ("U32", (4, 2, 2), bytes(4 * 16)),
+            "model.layers.0.mlp.switch_mlp.down_proj.weight": ("U32", (4, 2, 2), bytes(4 * 16)),
+        }
+        expected_pinned: dict[str, bytes] = {}
+        for i in range(num_pinned):
+            name = f"model.layers.{i}.input_layernorm.weight"
+            payload = bytes([(i * 17 + b) & 0xFF for b in range(16)])
+            tensors[name] = ("F32", (4,), payload)
+            expected_pinned[name] = payload
+        shard = os.path.join(tmpdir, "model-00001-of-00001.safetensors")
+        _write_safetensors(shard, tensors)
+        index = SafeTensorsExpertIndex.from_directory(tmpdir, allow_symlinks=False)
+        return shard, index, expected_pinned
+
+    def test_parallel_pinned_weights_uses_worker_threads_for_pread_and_main_thread_for_mlx(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, index, expected_pinned = self._make_multi_pinned_shard(tmpdir, num_pinned=8)
+            main_tid = threading.get_ident()
+            pread_tids: list[int] = []
+            mlx_tids: list[int] = []
+            inflight_lock = threading.Lock()
+            active_reads = 0
+            peak_active_reads = 0
+            barrier = threading.Barrier(2, timeout=2.0)
+            barrier_used = False
+
+            from mlx_agent import ssd_moe_runtime as rt
+
+            real_pread_exact = rt.pread_exact
+
+            def tracking_pread(fd: int, nbytes: int, offset: int) -> bytes:
+                nonlocal active_reads, peak_active_reads, barrier_used
+                tid = threading.get_ident()
+                if tid != main_tid:
+                    with inflight_lock:
+                        pread_tids.append(tid)
+                        active_reads += 1
+                        if active_reads > peak_active_reads:
+                            peak_active_reads = active_reads
+                        use_barrier = not barrier_used
+                    if use_barrier:
+                        try:
+                            barrier.wait()
+                            with inflight_lock:
+                                barrier_used = True
+                        except threading.BrokenBarrierError:
+                            pass
+                    try:
+                        return real_pread_exact(fd, nbytes, offset)
+                    finally:
+                        with inflight_lock:
+                            active_reads -= 1
+                return real_pread_exact(fd, nbytes, offset)
+
+            def tracking_bytes_to_mlx(raw: bytes, ts: object) -> tuple[str, bytes]:
+                mlx_tids.append(threading.get_ident())
+                return (ts.tensor_name, raw)  # type: ignore[attr-defined]
+
+            with ExpertStreamer(index, io_workers=4, direct_io=False) as streamer:
+                with (
+                    mock.patch("mlx_agent.ssd_moe_runtime.pread_exact", side_effect=tracking_pread),
+                    mock.patch("mlx_agent.ssd_moe_runtime._bytes_to_mlx_tensor", side_effect=tracking_bytes_to_mlx),
+                ):
+                    weights = _load_pinned_weights(index, streamer)
+
+            self.assertEqual(set(weights.keys()), set(expected_pinned.keys()))
+            for name, raw_expected in expected_pinned.items():
+                self.assertEqual(weights[name], (name, raw_expected))
+            # Raw pread_exact ran across worker threads, bounded by io_workers=4
+            self.assertEqual(len(pread_tids), len(expected_pinned))
+            self.assertGreaterEqual(len(set(pread_tids)), 2)
+            self.assertGreaterEqual(peak_active_reads, 2)
+            self.assertLessEqual(peak_active_reads, 4)
+            # _bytes_to_mlx_tensor ran strictly on the calling thread
+            self.assertEqual(len(mlx_tids), len(expected_pinned))
+            self.assertTrue(all(tid == main_tid for tid in mlx_tids))
+
+    def test_parallel_pinned_weights_drains_futures_before_fstat_and_close_on_error_and_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, index, _ = self._make_multi_pinned_shard(tmpdir, num_pinned=4)
+            from mlx_agent import ssd_moe_runtime as rt
+
+            real_pread_exact = rt.pread_exact
+            real_close = os.close
+            real_fstat = os.fstat
+            real_open = os.open
+
+            # 1) On error in _bytes_to_mlx_tensor for tensor 0, a slow worker reading tensor 1
+            # must finish BEFORE os.close(fd) is invoked.
+            events_err: list[str] = []
+            events_lock = threading.Lock()
+            shard_fds_err: set[int] = set()
+            slow_started = threading.Event()
+            read_counter = [0]
+
+            def tracking_open_err(path: str, flags: int, *args: object, **kwargs: object) -> int:
+                fd = real_open(path, flags, *args, **kwargs)
+                if str(path).endswith(".safetensors"):
+                    shard_fds_err.add(fd)
+                return fd
+
+            def slow_pread_err(fd: int, nbytes: int, offset: int) -> bytes:
+                if fd in shard_fds_err and offset > 8 and nbytes == 16:
+                    with events_lock:
+                        idx = read_counter[0]
+                        read_counter[0] += 1
+                    if idx == 1:
+                        slow_started.set()
+                        time.sleep(0.05)
+                    data = real_pread_exact(fd, nbytes, offset)
+                    with events_lock:
+                        events_err.append(f"pread_done_{idx}")
+                    return data
+                return real_pread_exact(fd, nbytes, offset)
+
+            def failing_convert(raw: bytes, ts: object) -> object:
+                slow_started.wait(timeout=1.0)
+                raise ValueError("simulated conversion failure")
+
+            def tracking_close_err(fd: int) -> None:
+                if fd in shard_fds_err:
+                    with events_lock:
+                        events_err.append("close_fd")
+                real_close(fd)
+
+            with ExpertStreamer(index, io_workers=4, direct_io=False) as streamer:
+                with (
+                    mock.patch("os.open", side_effect=tracking_open_err),
+                    mock.patch("os.close", side_effect=tracking_close_err),
+                    mock.patch("mlx_agent.ssd_moe_runtime.pread_exact", side_effect=slow_pread_err),
+                    mock.patch("mlx_agent.ssd_moe_runtime._bytes_to_mlx_tensor", side_effect=failing_convert),
+                ):
+                    with self.assertRaisesRegex(SsdMoeRuntimeError, "Unsupported dtype or corrupt pinned tensor"):
+                        _load_pinned_weights(index, streamer)
+
+            self.assertIn("close_fd", events_err)
+            self.assertIn("pread_done_1", events_err)
+            self.assertLess(events_err.index("pread_done_1"), events_err.index("close_fd"))
+            for fd in shard_fds_err:
+                with self.assertRaises(OSError) as fd_ctx:
+                    real_fstat(fd)
+                self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+
+            # 2) On normal completion, ALL worker pread_exact calls complete BEFORE post-load fstat and close
+            events_ok: list[str] = []
+            shard_fds_ok: set[int] = set()
+
+            def tracking_open_ok(path: str, flags: int, *args: object, **kwargs: object) -> int:
+                fd = real_open(path, flags, *args, **kwargs)
+                if str(path).endswith(".safetensors"):
+                    shard_fds_ok.add(fd)
+                return fd
+
+            def tracking_fstat_ok(fd: int) -> os.stat_result:
+                res = real_fstat(fd)
+                if fd in shard_fds_ok:
+                    with events_lock:
+                        events_ok.append("fstat_fd")
+                return res
+
+            def tracking_pread_ok(fd: int, nbytes: int, offset: int) -> bytes:
+                data = real_pread_exact(fd, nbytes, offset)
+                if fd in shard_fds_ok and offset > 8 and nbytes == 16:
+                    with events_lock:
+                        events_ok.append("pread_done")
+                return data
+
+            def tracking_close_ok(fd: int) -> None:
+                if fd in shard_fds_ok:
+                    with events_lock:
+                        events_ok.append("close_fd")
+                real_close(fd)
+
+            with ExpertStreamer(index, io_workers=4, direct_io=False) as streamer:
+                with (
+                    mock.patch("os.open", side_effect=tracking_open_ok),
+                    mock.patch("os.fstat", side_effect=tracking_fstat_ok),
+                    mock.patch("os.close", side_effect=tracking_close_ok),
+                    mock.patch("mlx_agent.ssd_moe_runtime.pread_exact", side_effect=tracking_pread_ok),
+                    mock.patch(
+                        "mlx_agent.ssd_moe_runtime._bytes_to_mlx_tensor",
+                        side_effect=lambda raw, ts: raw,
+                    ),
+                ):
+                    _load_pinned_weights(index, streamer)
+
+            fstat_indices = [i for i, e in enumerate(events_ok) if e == "fstat_fd"]
+            pread_indices = [i for i, e in enumerate(events_ok) if e == "pread_done"]
+            close_idx = events_ok.index("close_fd")
+            self.assertEqual(len(fstat_indices), 2)
+            self.assertEqual(len(pread_indices), 4)
+            self.assertLess(max(pread_indices), fstat_indices[-1])
+            self.assertLess(fstat_indices[-1], close_idx)
+
+    def test_pinned_read_cleanup_returns_after_executor_cancels_queued_read(self) -> None:
+        release_worker = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(release_worker.wait, 5)
+            queued = executor.submit(bytes)
+            executor.shutdown(wait=False, cancel_futures=True)
+            release_worker.set()
+        self.assertTrue(queued.cancelled())
+
+        pending = [(None, queued)]
+        cleanup = threading.Thread(target=_drain_pending_futures, args=(pending,), daemon=True)
+        cleanup.start()
+        cleanup.join(timeout=1)
+        stalled = cleanup.is_alive()
+        if stalled:
+            # Release a regressed wait() so it doesn't leave a test thread behind.
+            queued.set_running_or_notify_cancel()
+            cleanup.join(timeout=1)
+        self.assertFalse(stalled, "Cleanup waited for an already cancelled read")
+        self.assertEqual(pending, [])
+
+    def test_parallel_pinned_weights_post_load_toctou_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _, index, _ = self._make_multi_pinned_shard(tmpdir, num_pinned=4)
+            match_calls = [0]
+            orig_matches = index._shard_matches
+
+            def fail_on_post_check(path: str, st: os.stat_result) -> bool:
+                match_calls[0] += 1
+                if match_calls[0] >= 2:
+                    return False
+                return orig_matches(path, st)
+
+            with ExpertStreamer(index, io_workers=4, direct_io=False) as streamer:
+                with (
+                    mock.patch.object(index, "_shard_matches", side_effect=fail_on_post_check),
+                    mock.patch(
+                        "mlx_agent.ssd_moe_runtime._bytes_to_mlx_tensor",
+                        side_effect=lambda raw, ts: raw,
+                    ),
+                ):
+                    with self.assertRaisesRegex(SsdMoeRuntimeError, "Shard changed while loading pinned weights"):
+                        _load_pinned_weights(index, streamer)
+            self.assertEqual(match_calls[0], 2)
+
+
+class TestLayerPrefetchPredictor(unittest.TestCase):
+    """Verify pure-stdlib thread-safe LayerPrefetchPredictor ranking, filtering, and window decay."""
+
+    def test_cold_start_ranking_uncached_filter_and_window_decay(self) -> None:
+        pred = LayerPrefetchPredictor(window_size=3)
+        self.assertEqual(pred.predict(1, 4), [])
+        self.assertEqual(pred.predict(1, 0), [])
+
+        pred.record(1, [2, 5])
+        self.assertEqual(pred.predict(1, 4), [2, 5])
+
+        # Increase frequency of [0, 1] and recency of 3
+        pred.record(1, [0, 1])
+        pred.record(1, [0, 1, 3])
+        # Window has ([2,5], [0,1], [0,1,3]) -> counts: 0:2, 1:2, 3:1(step3), 2:1(step1), 5:1(step1)
+        self.assertEqual(pred.predict(1, 4), [0, 1, 3, 2])
+        # Skip cached [0, 1] and still fill up to limit=2 uncached experts
+        self.assertEqual(pred.predict(1, 2, is_cached=lambda eid: eid in {0, 1}), [3, 2])
+
+        # Sliding window evicts oldest entry [2, 5] once 4th record arrives
+        pred.record(1, [7])
+        self.assertNotIn(2, pred.predict(1, 10))
+        self.assertNotIn(5, pred.predict(1, 10))
+        self.assertIn(7, pred.predict(1, 10))
+
+    def test_thread_safety_under_concurrent_record_and_predict(self) -> None:
+        pred = LayerPrefetchPredictor(window_size=16)
+        errors: list[BaseException] = []
+
+        def writer(tid: int) -> None:
+            try:
+                for step in range(50):
+                    pred.record(step % 4, [(tid + step) % 8, (tid + step + 1) % 8])
+            except BaseException as exc:  # pragma: no cover - failure capture
+                errors.append(exc)
+
+        def reader() -> None:
+            try:
+                for step in range(50):
+                    out = pred.predict(step % 4, 4, is_cached=lambda e: e % 2 == 0)
+                    assert len(out) <= 4
+                    assert all(e % 2 == 1 for e in out)
+            except BaseException as exc:  # pragma: no cover - failure capture
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(4)] + [
+            threading.Thread(target=reader) for _ in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertEqual(errors, [])
+
 
 class TestRoutedExpertTensorFiltering(unittest.TestCase):
     """Verify routed MoE tensors are excluded while shared_expert and dense tensors stay pinned."""
@@ -428,6 +732,14 @@ class TestPatchMlxLmMoeModelStdlib(unittest.TestCase):
                 self.assertIsInstance(layer2.block_sparse_moe.switch_mlp, StreamedSwitchGLU)
                 self.assertEqual(layer2.block_sparse_moe.switch_mlp.layer_idx, 2)
                 self.assertIs(layer3.mlp.switch_mlp, unindexed_switch)
+                # Shared LayerPrefetchPredictor wired across sparse MoE layers: 0 -> 2 -> None
+                self.assertIsInstance(layer0.mlp.switch_mlp.prefetch_predictor, LayerPrefetchPredictor)
+                self.assertIs(
+                    layer0.mlp.switch_mlp.prefetch_predictor,
+                    layer2.block_sparse_moe.switch_mlp.prefetch_predictor,
+                )
+                self.assertEqual(layer0.mlp.switch_mlp.next_layer_idx, 2)
+                self.assertIsNone(layer2.block_sparse_moe.switch_mlp.next_layer_idx)
 
     def test_rejects_non_streamer(self) -> None:
         with self.assertRaises(TypeError):
@@ -759,6 +1071,87 @@ class TestMlxBitExactParityAndPinnedLoader(unittest.TestCase):
                 self.assertTrue(mx.array_equal(actual, expected).item())
                 self.assertEqual([call.args[1] for call in fetch.call_args_list], [[0, 1], [2, 3]])
 
+    def test_multilayer_patched_model_triggers_intra_and_inter_layer_prefetch_bit_exact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mx.random.seed(777)
+            dim, hidden, num_experts = 64, 128, 6
+            tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+            ref_switches: list[_RefSwitchGLU] = []
+            for lidx in (0, 1):
+                projs = {}
+                for proj_name, shape in (
+                    ("gate_proj", (num_experts, hidden, dim)),
+                    ("up_proj", (num_experts, hidden, dim)),
+                    ("down_proj", (num_experts, dim, hidden)),
+                ):
+                    w_fp = mx.random.normal(shape, dtype=mx.bfloat16) * 0.05
+                    wq, sq, bq = mx.quantize(w_fp, group_size=64, bits=4, mode="affine")
+                    mx.eval(wq, sq, bq)
+                    projs[proj_name] = _RefQuantizedSwitchLinear(wq, sq, bq, bits=4, group_size=64, mode="affine")
+                    base = f"model.layers.{lidx}.mlp.switch_mlp.{proj_name}"
+                    tensors[f"{base}.weight"] = _serialize_mx_array(wq)
+                    tensors[f"{base}.scales"] = _serialize_mx_array(sq)
+                    tensors[f"{base}.biases"] = _serialize_mx_array(bq)
+                ref_switches.append(_RefSwitchGLU(projs["gate_proj"], projs["up_proj"], projs["down_proj"]))
+
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as cf:
+                json.dump({"quantization": {"bits": 4, "group_size": 64, "mode": "affine"}}, cf)
+            _write_safetensors(os.path.join(tmpdir, "model-00001-of-00001.safetensors"), tensors)
+            index = SafeTensorsExpertIndex.from_directory(tmpdir, allow_symlinks=False)
+
+            model = SimpleNamespace(
+                layers=[
+                    SimpleNamespace(mlp=SimpleNamespace(switch_mlp=ref_switches[0])),
+                    SimpleNamespace(mlp=SimpleNamespace(switch_mlp=ref_switches[1])),
+                ]
+            )
+            x_multi = mx.random.normal((4, dim), dtype=mx.bfloat16)
+            routes_multi_l0 = mx.array([[0], [1], [2], [3]], dtype=mx.int32)
+            routes_multi_l1 = mx.array([[2], [3], [4], [5]], dtype=mx.int32)
+            x_single = mx.random.normal((2, dim), dtype=mx.bfloat16)
+            routes_single_l0 = mx.array([[0], [1]], dtype=mx.int32)
+            routes_single_l1 = mx.array([[2], [3]], dtype=mx.int32)
+            mx.eval(x_multi, routes_multi_l0, routes_multi_l1, x_single, routes_single_l0, routes_single_l1)
+
+            ref_multi_0 = ref_switches[0](x_multi, routes_multi_l0)
+            ref_multi_1 = ref_switches[1](ref_multi_0.squeeze(-2), routes_multi_l1)
+            ref_single_0 = ref_switches[0](x_single, routes_single_l0)
+            ref_single_1 = ref_switches[1](ref_single_0.squeeze(-2), routes_single_l1)
+            mx.eval(ref_multi_0, ref_multi_1, ref_single_0, ref_single_1)
+
+            with ExpertStreamer(index, ram_budget_bytes=0, io_workers=2, direct_io=False) as streamer:
+                patched = patch_mlx_lm_moe_model(model, streamer, bits=4, group_size=64, mode="affine")
+                self.assertEqual(patched, 2)
+                sw0 = model.layers[0].mlp.switch_mlp
+                sw1 = model.layers[1].mlp.switch_mlp
+                self.assertEqual(sw0.next_layer_idx, 1)
+                self.assertIsNone(sw1.next_layer_idx)
+
+                # Pass 1 (multi-batch): intra-layer next-batch prefetch activates and predictor records layer 1
+                out_m0 = sw0(x_multi, routes_multi_l0, sync_eval=True)
+                out_m1 = sw1(out_m0.squeeze(-2), routes_multi_l1, sync_eval=True)
+                self.assertGreater(streamer.stats.prefetch_submitted, 0)
+                self.assertEqual(
+                    float(mx.max(mx.abs(out_m1.astype(mx.float32) - ref_multi_1.astype(mx.float32))).item()),
+                    0.0,
+                )
+                self.assertTrue(bool(mx.array_equal(out_m1, ref_multi_1).item()))
+
+                # Pass 2 (single-batch per layer): pure inter-layer predictor prefetch (layer 0 -> layer 1)
+                streamer.reset_stats()
+                out_s0 = sw0(x_single, routes_single_l0, sync_eval=True)
+                out_s1 = sw1(out_s0.squeeze(-2), routes_single_l1, sync_eval=True)
+                self.assertGreater(streamer.stats.prefetch_submitted, 0)
+                self.assertGreater(
+                    streamer.stats.prefetch_ready_on_use + streamer.stats.prefetch_waited_on_use,
+                    0,
+                )
+                self.assertEqual(
+                    float(mx.max(mx.abs(out_s1.astype(mx.float32) - ref_single_1.astype(mx.float32))).item()),
+                    0.0,
+                )
+                self.assertTrue(bool(mx.array_equal(out_s1, ref_single_1).item()))
+
     def test_patch_mlx_lm_moe_model_bit_exact_parity_and_shared_expert_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             ref_model, _ = _build_hybrid_checkpoint(tmpdir)
@@ -1065,7 +1458,8 @@ class TestRealMlxLmQwen3MoeBitExactParity(unittest.TestCase):
 
             def load_default():
                 provider = server.ModelProvider(args)
-                provider.load_default()
+                if hasattr(provider, "load_default"):
+                    provider.load_default()
                 model = provider.model
                 self.assertEqual(provider.tokenizer, "fake-tok")
                 self.assertEqual(len(model.layers), 2)

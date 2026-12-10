@@ -106,6 +106,22 @@ python3 scripts/mlx-agent serve start --path /path/to/model --runtime mlx_lm --j
 python3 scripts/mlx-agent serve start --path /path/to/model --runtime mlx_lm --jit --ssd-moe-expert-memory-gb 12 --confirm --preview-hash <hash> --json
 ```
 
+### Named profiles and workflow sets
+
+Save `--ssd-moe-expert-memory-gb` in a named serving profile for reuse across
+`serve start --profile` and workflow sets:
+
+```bash
+python3 scripts/mlx-agent serve profile save moe-tiered --min-headroom-gb 8 --ssd-moe-expert-memory-gb 12 --json
+python3 scripts/mlx-agent serve start --path /path/to/model --runtime mlx_lm --jit --profile moe-tiered --json
+```
+
+Profiles validate `ssd_moe_expert_memory_gb` as a finite float in `0.1`–`4096` GB,
+refuse combining it with Splash or Strata profile settings, and require an
+`mlx_lm` runtime when loaded by `serve start --profile` or a workflow member.
+Passing `--ssd-moe-expert-memory-gb` explicitly on `serve start` overrides the
+saved profile value.
+
 ### Validation and memory reservation
 
 - **Runtime and mode**: requires `--runtime mlx_lm` (or `auto` resolving to

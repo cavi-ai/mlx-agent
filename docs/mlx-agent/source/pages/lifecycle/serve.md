@@ -365,7 +365,9 @@ python3 scripts/mlx-agent serve start --path /absolute/local/moe-model --runtime
 ```
 
 This option requires `--runtime mlx_lm` (or `--runtime auto` resolving to
-`mlx_lm`) and `--jit`. It cannot be combined with `--adapter-path`,
+`mlx_lm`) and `--jit`, and can also be stored in a named profile via
+`serve profile save --ssd-moe-expert-memory-gb <gb>` for reuse with
+`serve start --profile` or workflow sets. It cannot be combined with `--adapter-path`,
 `--training-receipt`, `--m5-prefill`, `--prompt-lookup`, `--vision-cache`, or
 `--shared-prefix-cache-mib`.
 
@@ -636,7 +638,9 @@ and endpoint when starting. Strata profiles can also include a model budget,
 context and decoding settings. Splash profiles can include `--splash-max-memory-gb`
 and `--splash-max-context` startup limits and every Splash tuning option except
 `--splash-chat-template`; they cannot be combined with a model budget or Strata
-settings. Options given at start override the profile. Settings stay under the
+settings. SSD-MoE profiles can include `--ssd-moe-expert-memory-gb` (`0.1`–`4096` GB)
+for JIT MLX-LM endpoints and workflow members; they cannot be combined with
+Splash or Strata settings. Options given at start override the profile. Settings stay under the
 selected receipts directory.
 
 ```bash

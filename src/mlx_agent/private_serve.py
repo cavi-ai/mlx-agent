@@ -58,7 +58,7 @@ class PrivateEndpoint:
         try:
             self.listener.bind(self.path)
             os.chmod(self.path, 0o600)
-            self.listener.listen(16)
+            self.listener.listen(64)
         except BaseException:
             self.close()
             raise

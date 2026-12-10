@@ -717,3 +717,340 @@ def verify_private_worker(selector, descriptor):
         raise
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
         raise _unknown() from None
+
+def live_claims(root, key):
+    """Read currently live claims for one model key under the per-key lock without creating state."""
+    claim_root = Path(root) if root is not None else state_root()
+    if not os.path.lexists(claim_root):
+        return []
+    _state_dir(claim_root)
+    with _lock(claim_root, key):
+        return [row for row in _read_claims(claim_root, key) if _live(row)]
+
+
+def _private_json_file(path):
+    from .transactions import _walk_directory
+    _, directory = _walk_directory(path.parent)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                    or info.st_nlink != 1 or info.st_size > 1024 * 1024):
+                raise ValueError('Unsafe service sidecar.')
+            value = json.loads(stream.read(1024 * 1024 + 1))
+            if not isinstance(value, dict):
+                raise ValueError('Invalid service sidecar.')
+            return value
+    finally:
+        os.close(directory)
+
+
+def _normalize_argv_for_match(argv, *, ignore_model=True):
+    if not isinstance(argv, list) or any(not isinstance(item, str) for item in argv):
+        return None
+    normalized = list(argv)
+    index = 0
+    while index < len(normalized):
+        token = normalized[index]
+        if token == '--port' and index + 1 < len(normalized):
+            normalized[index + 1] = '{port}'
+            index += 2
+            continue
+        if ignore_model and token == '--model' and index + 1 < len(normalized):
+            normalized[index + 1] = '{model}'
+            index += 2
+            continue
+        index += 1
+    return normalized
+
+
+def _plan_model_selector(plan):
+    if not isinstance(plan, dict):
+        raise ValueError('A serving plan dictionary is required.')
+    return plan.get('local_path') or plan.get('splash_model_dir') or plan.get('path') or plan.get('repo')
+
+
+def _verify_reusable_row(row, key, plan=None, model=None, *, hf_cache=None):
+    """Verify live PID, birth, argv_match, exact api_key_sha256, and runtime/profile compatibility."""
+    import hashlib
+    from .compute import process_alive, process_birth_identity
+    from .serve import _read_receipt, _pid_command, _argv_matches
+
+    if (not isinstance(row, dict) or row.get('kind') != 'service' or row.get('retiring')
+            or row.get('state') != 'active' or row.get('ready') is not True):
+        return None
+    pid = row.get('pid')
+    birth = row.get('birth')
+    if type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth:
+        return None
+    if not process_alive(pid) or process_birth_identity(pid) != birth:
+        return None
+
+    try:
+        endpoint = _service_info(row, verify=False)
+    except ModelServingError:
+        return None
+    service = row['service']
+
+    receipt_path_raw = row.get('receipt_path')
+    receipt = None
+    jit_config = None
+    if receipt_path_raw:
+        if not isinstance(receipt_path_raw, str) or not Path(receipt_path_raw).is_absolute():
+            return None
+        receipt_path = Path(receipt_path_raw)
+        receipt = _read_receipt(receipt_path)
+        if (not receipt or receipt.get('pid') != pid or receipt.get('port') != service['port']
+                or receipt.get('runtime') != service['runtime']
+                or bool(receipt.get('api_key_sha256')) != service['auth_required']
+                or receipt.get('process_started_at') != birth
+                or not _argv_matches(receipt, _pid_command(pid))):
+            return None
+        receipt_artifact = receipt.get('model_artifact')
+        if receipt_artifact is not None:
+            if not isinstance(receipt_artifact, str):
+                return None
+            if model is not None and receipt_artifact != model:
+                return None
+            if hashlib.sha256(receipt_artifact.encode()).hexdigest() != key:
+                return None
+        elif model is not None:
+            fallback_selector = (receipt.get('splash_model_dir') or receipt.get('path') or receipt.get('repo'))
+            try:
+                if resolve_model(fallback_selector, hf_cache) != model:
+                    return None
+            except (OSError, ValueError, TypeError, RuntimeError):
+                return None
+    else:
+        if plan is not None:
+            return None
+        try:
+            _verify_ready_service(row)
+        except ModelServingError:
+            return None
+
+    if plan is not None:
+        if receipt.get('runtime') != plan.get('runtime'):
+            return None
+        expected_key = plan.get('api_key_sha256')
+        if receipt.get('api_key_sha256') != expected_key:
+            return None
+        if bool(expected_key or plan.get('access_key_file')) != service['auth_required']:
+            return None
+        if bool(receipt.get('jit')) != bool(plan.get('jit')) or bool(row.get('jit')) != bool(plan.get('jit')):
+            return None
+        for field in ('adapter_path', 'adapter_identity', 'training_binding',
+                      'prefill_kernel', 'decode_profile', 'vision_profile',
+                      'ssd_moe_profile', 'strata_decoding', 'task_kinds'):
+            if receipt.get(field) != plan.get(field):
+                return None
+        if plan.get('runtime') == 'splash' and receipt.get('splash_served_model') != plan.get('splash_served_model'):
+            return None
+        if plan.get('jit'):
+            config_path = Path(receipt_path_raw).parent / '{}.jit-config.json'.format(receipt['port'])
+            try:
+                jit_config = _private_json_file(config_path)
+            except (OSError, ValueError):
+                return None
+            if jit_config.get('runtime') != plan.get('runtime'):
+                return None
+            if jit_config.get('api_key_sha256') != expected_key:
+                return None
+            if ('model_serving_claim' in jit_config
+                    and jit_config.get('model_serving_claim') != {'key': key, 'generation': row['generation']}):
+                return None
+            if 'fingerprint' in plan and jit_config.get('fingerprint') != plan.get('fingerprint'):
+                return None
+            if jit_config.get('memory_policy') != plan.get('memory_policy'):
+                return None
+            if jit_config.get('request_defaults') != plan.get('request_defaults'):
+                return None
+            if (jit_config.get('shared_prefix_cache') != plan.get('shared_prefix_cache')
+                    or jit_config.get('prefix_cache') != plan.get('prefix_cache')):
+                return None
+            if 'max_tokens' in plan and 'max_tokens' in jit_config and jit_config.get('max_tokens') != plan.get('max_tokens'):
+                return None
+            if plan.get('runtime') == 'strata':
+                if (jit_config.get('strata_expert_memory_gb') != plan.get('strata_expert_memory_gb')
+                        or jit_config.get('strata_context_tokens', 131072) != plan.get('strata_context_tokens', 131072)
+                        or jit_config.get('strata_speculation', False) != plan.get('strata_speculation', False)
+                        or jit_config.get('strata_decoding') != plan.get('strata_decoding')):
+                    return None
+            if plan.get('runtime') == 'splash':
+                for field in ('splash_served_model', 'splash_max_memory_gb', 'splash_draft_model',
+                              'splash_chat_template_sha256', 'splash_model_fingerprint', 'splash_draft_fingerprint'):
+                    if jit_config.get(field) != plan.get(field):
+                        return None
+            if plan.get('runtime') == 'tasks':
+                for field in ('task_identity', 'task_kinds', 'task_runtime_fingerprint'):
+                    if field in plan and jit_config.get(field) != plan.get(field):
+                        return None
+            if 'worker_argv' in plan and 'worker_argv' in jit_config:
+                if (_normalize_argv_for_match(jit_config.get('worker_argv'))
+                        != _normalize_argv_for_match(plan.get('worker_argv'))):
+                    return None
+        elif 'argv' in plan:
+            if (_normalize_argv_for_match(receipt.get('argv'))
+                    != _normalize_argv_for_match(plan.get('argv'))):
+                return None
+
+    result = {
+        'key': key,
+        'generation': row['generation'],
+        'pid': pid,
+        'process_started_at': birth,
+        'receipt_path': receipt_path_raw,
+        'receipt': receipt,
+        'endpoint': endpoint,
+    }
+    if jit_config is not None and 'memory_policy' in jit_config:
+        result['memory_policy'] = jit_config['memory_policy']
+    return result
+
+
+def find_reusable_claim(root, plan, *, hf_cache=None):
+    """Return a verified live ready service claim compatible with plan, or None."""
+    import hashlib
+    try:
+        model = resolve_model(_plan_model_selector(plan), hf_cache)
+        key = hashlib.sha256(model.encode()).hexdigest()
+        claim_root = Path(root) if root is not None else state_root()
+        if not os.path.lexists(claim_root):
+            return None
+        _state_dir(claim_root)
+        with _lock(claim_root, key):
+            rows = [row for row in _read_claims(claim_root, key) if _live(row)]
+            matches = []
+            for row in rows:
+                matched = _verify_reusable_row(row, key, plan, model, hf_cache=hf_cache)
+                if matched is not None:
+                    matches.append(matched)
+        if not matches:
+            return None
+        return min(matches, key=lambda item: item['endpoint']['service_id'])
+    except ModelServingError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+        raise _unknown() from None
+
+
+def wait_for_claim_ready(root, key, timeout_seconds=120.0, *, plan=None, poll_interval=0.05,
+                         clock=time.monotonic, sleep=time.sleep, hf_cache=None):
+    """Wait for an in-flight model service claim to become ready and verified.
+
+    Returns the verified claim match when ready and compatible, or None if the
+    in-flight claim disappears (e.g. leader cancelled/exited) so the caller can
+    attempt acquisition. Raises ModelServingError on incompatible ready service
+    or timeout.
+    """
+    import hashlib
+    import math
+    if not isinstance(key, str) or not re.fullmatch('[0-9a-f]{64}', key):
+        raise ValueError('Invalid model claim key.')
+    if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds) or timeout_seconds < 0):
+        raise ValueError('timeout_seconds must be a finite non-negative number.')
+    claim_root = Path(root) if root is not None else state_root()
+    model = None
+    if plan is not None:
+        model = resolve_model(_plan_model_selector(plan), hf_cache)
+        if hashlib.sha256(model.encode()).hexdigest() != key:
+            raise ValueError('Plan model identity does not match claim key.')
+    deadline = clock() + float(timeout_seconds)
+    while True:
+        if not os.path.lexists(claim_root):
+            return None
+        _state_dir(claim_root)
+        with _lock(claim_root, key):
+            rows = [row for row in _read_claims(claim_root, key) if _live(row)]
+            if not rows:
+                return None
+            ready_rows = [row for row in rows if row.get('kind') == 'service'
+                          and row.get('state') == 'active' and row.get('ready') is True
+                          and not row.get('retiring')]
+            if ready_rows:
+                matches = []
+                for row in ready_rows:
+                    matched = _verify_reusable_row(row, key, plan, model, hf_cache=hf_cache)
+                    if matched is not None:
+                        matches.append(matched)
+                if matches:
+                    return min(matches, key=lambda item: item['endpoint']['service_id'])
+                in_flight = [row for row in rows if row.get('kind') == 'service'
+                             and not row.get('retiring') and not row.get('ready')]
+                if not in_flight:
+                    services = sorted(
+                        (_service_info(row, verify=False) for row in ready_rows),
+                        key=lambda value: value['service_id'],
+                    )
+                    raise ModelServingError(
+                        'model_already_served',
+                        'This model already has an incompatible service.',
+                        'Use the existing compatible endpoint with its authorized key, or adjust your request.',
+                        {'existing_services': services},
+                    )
+            remaining = deadline - clock()
+            if remaining <= 0:
+                services = sorted(
+                    (_service_info(row, verify=False) for row in rows if row.get('kind') == 'service'),
+                    key=lambda value: value['service_id'],
+                )
+                raise ModelServingError(
+                    'model_load_in_progress',
+                    'Timed out waiting for the existing model service to become ready.',
+                    'Inspect the launching service or retry with a longer timeout.',
+                    {'existing_services': services} if services else None,
+                )
+        sleep(min(poll_interval, remaining))
+
+
+def ensure_service(plan, *, root=None, timeout_seconds=120.0, discover=None, hf_cache=None,
+                   poll_interval=0.05, clock=time.monotonic, sleep=time.sleep):
+    """Single-flight service admission: reuse ready, wait for leader, or acquire as new leader."""
+    import hashlib
+    model = resolve_model(_plan_model_selector(plan), hf_cache)
+    key = hashlib.sha256(model.encode()).hexdigest()
+    claim_root = Path(root) if root is not None else state_root()
+    service = {
+        'port': plan['port'],
+        'runtime': plan['runtime'],
+        'auth_required': bool(plan.get('api_key_sha256') or plan.get('access_key_file')),
+    }
+    deadline = clock() + float(timeout_seconds)
+    for _ in range(8):
+        reusable = find_reusable_claim(claim_root, plan, hf_cache=hf_cache)
+        if reusable is not None:
+            return {
+                'status': 'reused',
+                'claim': None,
+                'receipt': reusable['receipt'],
+                'endpoint': reusable['endpoint'],
+                'reused': reusable,
+            }
+        try:
+            claim = acquire(model, kind='service', service=service, root=claim_root, discover=discover)
+            return {'status': 'acquired', 'claim': claim}
+        except ModelServingError as error:
+            if error.code not in ('model_already_served', 'model_load_in_progress'):
+                raise
+            remaining = max(0.0, deadline - clock())
+            matched = wait_for_claim_ready(
+                claim_root, key, timeout_seconds=remaining, plan=plan,
+                poll_interval=poll_interval, clock=clock, sleep=sleep, hf_cache=hf_cache,
+            )
+            if matched is not None:
+                return {
+                    'status': 'reused',
+                    'claim': None,
+                    'receipt': matched['receipt'],
+                    'endpoint': matched['endpoint'],
+                    'reused': matched,
+                }
+            if clock() >= deadline:
+                raise
+    raise ModelServingError(
+        'model_load_in_progress',
+        'Could not acquire or reuse the model service after repeated leader retries.',
+        'Inspect the model service and retry.',
+    )

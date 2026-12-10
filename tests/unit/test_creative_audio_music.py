@@ -858,6 +858,251 @@ class NuanceAndConditioningTests(unittest.TestCase):
         self.assertFalse((out_dir / "stem.wav").exists())
         self.assertTrue((out_dir / "output.wav").is_file())
 
+    def test_task_request_schema_matches_runtime_for_music_speak_and_transcribe_controls(self):
+        from jsonschema import Draft202012Validator, FormatChecker
+
+        schema_path = Path(__file__).resolve().parents[2] / "schemas" / "task-request.schema.json"
+        schema_validator = Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8")),
+                                                format_checker=FormatChecker())
+
+        real_dir = self.root / "real_media"
+        real_dir.mkdir()
+        source = real_dir / "source.wav"
+        source.write_bytes(b"RIFF")
+        ref = real_dir / "ref.flac"
+        ref.write_bytes(b"fLaC")
+        lora_dir = real_dir / "lora_adapter"
+        lora_dir.mkdir()
+        (lora_dir / "adapter_model.safetensors").write_bytes(b"weights")
+        lora_file = real_dir / "adapter.safetensors"
+        lora_file.write_bytes(b"weights")
+
+        valid_requests = [
+            {
+                "schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": str(self.root / "acestep"),
+                "parameters": {
+                    "caption": "warm synth", "lyrics": "[instrumental]", "duration": 30, "steps": 20, "seed": 7,
+                    "bpm": 120, "time_signature": 4, "reference": str(ref), "key": "F# minor", "keep_caption": True,
+                    "guidance": 6.5, "shift": 2.5, "planner_mode": "auto", "planner_temp": 0.85,
+                    "language": "en", "lora": str(lora_dir),
+                },
+            },
+            {
+                "schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": str(self.root / "acestep"),
+                "parameters": {
+                    "caption": "cover take", "task": "cover", "source": str(source), "cover_strength": 0.4,
+                    "planner_mode": "off", "lora": str(lora_file),
+                },
+            },
+            {
+                "schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": str(self.root / "acestep"),
+                "parameters": {
+                    "caption": "repaint take", "task": "repaint", "source": str(source),
+                    "repaint_start": 4.5, "repaint_end": 12.0,
+                },
+            },
+            {
+                "schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": str(self.root / "acestep"),
+                "parameters": {
+                    "caption": "complete take", "task": "complete", "source": str(source),
+                    "tracks": ["drums", "bass"],
+                },
+            },
+            {
+                "schema": MEDIA_REQUEST_SCHEMA, "kind": "speak", "model_path": str(self.root / "tts"),
+                "parameters": {
+                    "text": "Hello world.", "voice": "af_heart", "speed": 1.0, "lang_code": "en",
+                    "ref_audio": str(ref), "ref_text": "Reference line.", "instruct": "Speak softly.",
+                    "temperature": 0.7, "top_p": 0.9, "seed": 42,
+                },
+            },
+            {
+                "schema": MEDIA_REQUEST_SCHEMA, "kind": "transcribe", "model_path": str(self.root / "asr"),
+                "parameters": {
+                    "audio_path": str(source), "language": "en", "words": True,
+                    "prompt": "Kubernetes, MLX", "temperature": 0.2, "delay_ms": 480, "frame_len": 0.5,
+                },
+            },
+        ]
+        for req in valid_requests:
+            with self.subTest(valid=req["kind"], keys=sorted(req["parameters"])):
+                self.assertTrue(schema_validator.is_valid(req), list(schema_validator.iter_errors(req)))
+                validate_request(req)
+
+        invalid_requests = [
+            # additionalProperties: false still enforced
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "unknown_opt": 1}},
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "speak", "model_path": "/m",
+             "parameters": {"text": "hi", "unknown_opt": 1}},
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "transcribe", "model_path": "/m",
+             "parameters": {"audio_path": str(source), "unknown_opt": 1}},
+            # music bounds, enums & cross-field rules
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "guidance": 21.0}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "shift": 0.05}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "planner_mode": "always"}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "planner_mode": "off", "planner_temp": 0.5}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "language": "e1"}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "source": str(source)}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "task": "cover"}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "task": "cover", "source": str(source), "cover_strength": 1.5}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "task": "repaint", "source": str(source)}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "task": "complete", "source": str(source), "tracks": ["drums", "drums"]}},
+            {"schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": "/m",
+             "parameters": {"caption": "x", "task": "complete", "source": str(source), "tracks": ["kazoo"]}},
+            # speak bounds & dependency
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "speak", "model_path": "/m",
+             "parameters": {"text": "hi", "ref_text": "orphan"}},
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "speak", "model_path": "/m",
+             "parameters": {"text": "hi", "instruct": "   "}},
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "speak", "model_path": "/m",
+             "parameters": {"text": "hi", "temperature": 2.5}},
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "speak", "model_path": "/m",
+             "parameters": {"text": "hi", "top_p": 0.0}},
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "speak", "model_path": "/m",
+             "parameters": {"text": "hi", "seed": -1}},
+            # transcribe bounds
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "transcribe", "model_path": "/m",
+             "parameters": {"audio_path": str(source), "prompt": "   "}},
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "transcribe", "model_path": "/m",
+             "parameters": {"audio_path": str(source), "temperature": 2.1}},
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "transcribe", "model_path": "/m",
+             "parameters": {"audio_path": str(source), "delay_ms": 10001}},
+            {"schema": MEDIA_REQUEST_SCHEMA, "kind": "transcribe", "model_path": "/m",
+             "parameters": {"audio_path": str(source), "frame_len": 0.0}},
+        ]
+        for req in invalid_requests:
+            with self.subTest(invalid=req["kind"], params=req["parameters"]):
+                self.assertFalse(schema_validator.is_valid(req))
+                with self.assertRaises(TaskError):
+                    validate_request(req)
+
+    def test_ancestor_symlinks_unnormalized_paths_fifos_and_request_time_validation_are_rejected(self):
+        real_dir = self.root / "real_dir"
+        real_dir.mkdir()
+        audio = real_dir / "clip.wav"
+        audio.write_bytes(b"RIFF")
+        bad_ext = real_dir / "notes.txt"
+        bad_ext.write_text("not audio", encoding="utf-8")
+        lora_file = real_dir / "adapter.safetensors"
+        lora_file.write_bytes(b"weights")
+        lora_dir = real_dir / "adapter_dir"
+        lora_dir.mkdir()
+        (lora_dir / "adapter_model.safetensors").write_bytes(b"weights")
+
+        # Ancestor symlink pointing to real_dir
+        link_dir = self.root / "link_dir"
+        link_dir.symlink_to(real_dir)
+
+        # Leaf symlinks
+        leaf_wav_link = real_dir / "leaf_link.wav"
+        leaf_wav_link.symlink_to(audio)
+        leaf_lora_link = real_dir / "leaf_link.safetensors"
+        leaf_lora_link.symlink_to(lora_file)
+
+        # Directory disguised as .wav, FIFO disguised as .wav and .safetensors, and LoRA dir with subdir symlink / FIFO
+        dir_as_wav = real_dir / "dir_as.wav"
+        dir_as_wav.mkdir()
+        fifo_wav = real_dir / "fifo.wav"
+        os.mkfifo(fifo_wav)
+        fifo_lora = real_dir / "fifo.safetensors"
+        os.mkfifo(fifo_lora)
+        lora_with_sublink = real_dir / "lora_sublink"
+        lora_with_sublink.mkdir()
+        (lora_with_sublink / "sub").symlink_to(lora_dir)
+        lora_with_fifo = real_dir / "lora_fifo"
+        lora_with_fifo.mkdir()
+        os.mkfifo(lora_with_fifo / "pipe.safetensors")
+
+        unnormalized_dot = f"{real_dir}/./clip.wav"
+        unnormalized_slash = f"{real_dir}//clip.wav"
+        unnormalized_lora_dot = f"{real_dir}/./adapter.safetensors"
+        unnormalized_lora_slash = f"{real_dir}//adapter_dir"
+        unnormalized_lora_trailing = f"{lora_dir}/"
+
+        # 1. validate_request() for speak rejects ancestor symlinks, leaf symlinks, bad extensions, FIFOs, and unnormalized paths
+        bad_ref_audios = [
+            str(link_dir / "clip.wav"),
+            str(leaf_wav_link),
+            str(bad_ext),
+            str(dir_as_wav),
+            str(fifo_wav),
+            unnormalized_dot,
+            unnormalized_slash,
+            str(real_dir / "missing.wav"),
+        ]
+        for ref_path in bad_ref_audios:
+            with self.subTest(speak_ref_audio=ref_path):
+                req = {
+                    "schema": MEDIA_REQUEST_SCHEMA, "kind": "speak", "model_path": str(self.root / "tts"),
+                    "parameters": {"text": "Hello.", "ref_audio": ref_path},
+                }
+                with self.assertRaises(TaskError) as caught:
+                    validate_request(req)
+                self.assertEqual(caught.exception.code, "invalid_arguments")
+
+        # 2. validate_request() for music_generation rejects ancestor symlinks, leaf symlinks, bad extensions, FIFOs, and unnormalized paths
+        bad_music_params = [
+            {"caption": "x", "reference": str(link_dir / "clip.wav")},
+            {"caption": "x", "reference": str(leaf_wav_link)},
+            {"caption": "x", "reference": str(bad_ext)},
+            {"caption": "x", "reference": str(fifo_wav)},
+            {"caption": "x", "reference": str(dir_as_wav)},
+            {"caption": "x", "reference": unnormalized_dot},
+            {"caption": "x", "reference": unnormalized_slash},
+            {"caption": "x", "task": "cover", "source": str(link_dir / "clip.wav")},
+            {"caption": "x", "task": "cover", "source": str(fifo_wav)},
+            {"caption": "x", "task": "cover", "source": str(bad_ext)},
+            {"caption": "x", "task": "cover", "source": unnormalized_dot},
+            {"caption": "x", "task": "cover", "source": unnormalized_slash},
+            {"caption": "x", "lora": str(link_dir / "adapter.safetensors")},
+            {"caption": "x", "lora": str(link_dir / "adapter_dir")},
+            {"caption": "x", "lora": str(leaf_lora_link)},
+            {"caption": "x", "lora": str(bad_ext)},
+            {"caption": "x", "lora": str(fifo_lora)},
+            {"caption": "x", "lora": str(lora_with_sublink)},
+            {"caption": "x", "lora": str(lora_with_fifo)},
+            {"caption": "x", "lora": unnormalized_lora_dot},
+            {"caption": "x", "lora": unnormalized_lora_slash},
+            {"caption": "x", "lora": unnormalized_lora_trailing},
+            {"caption": "x", "lora": "/"},
+        ]
+        for params in bad_music_params:
+            with self.subTest(music_params=params):
+                req = {
+                    "schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": str(self.root / "acestep"),
+                    "parameters": params,
+                }
+                with self.assertRaises(TaskError) as caught:
+                    validate_request(req)
+                self.assertEqual(caught.exception.code, "invalid_arguments")
+
+        # 3. Direct valid paths still succeed on both speak and music_generation
+        self.assertEqual(
+            validate_request({
+                "schema": MEDIA_REQUEST_SCHEMA, "kind": "speak", "model_path": str(self.root / "tts"),
+                "parameters": {"text": "Hello.", "ref_audio": str(audio)},
+            })["parameters"]["ref_audio"],
+            str(audio),
+        )
+        self.assertEqual(
+            validate_request({
+                "schema": REQUEST_SCHEMA, "kind": "music_generation", "model_path": str(self.root / "acestep"),
+                "parameters": {"caption": "ambient", "reference": str(audio), "lora": str(lora_dir)},
+            })["parameters"]["lora"],
+            str(lora_dir),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

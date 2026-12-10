@@ -14,10 +14,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from mlx_agent import media_settings, mesh_runner
+from mlx_agent import media_settings, mesh_runner, served, task_kinds
 from mlx_agent.backends import INSTALL_MARKER, PORTS_DIR, conversion_bits, load_manifests, port_bits
 from mlx_agent.convert import plan_convert
 from mlx_agent.mesh import MeshError, plan_mesh
+from mlx_agent.task_contracts import MEDIA_REQUEST_SCHEMA, TaskError, capabilities, validate_request
 from mlx_agent.worker_telemetry import validate as validate_telemetry
 
 HAS_MLX = importlib.util.find_spec("mlx") is not None
@@ -201,6 +202,110 @@ class ManifestAndPerStageControlTests(unittest.TestCase):
         self.assertEqual(kwargs["tex_guidance"], 1.5)
         self.assertIs(kwargs["textured"], False)
         self.assertEqual(kwargs["decimate_aggression"], 6)
+
+    def test_capabilities_schema_task_kinds_and_served_wire_trellis2_stage_controls(self):
+        from jsonschema import Draft202012Validator, FormatChecker
+
+        # 1. task_contracts.capabilities(model_path=...) calls media_settings.model_mesh_controls
+        unscoped = {item["kind"]: item for item in capabilities()["tasks"]}
+        self.assertNotIn("stage_controls", unscoped["mesh_generation"])
+
+        trellis_caps = capabilities(model_path=str(self.model))
+        trellis_mesh = next(item for item in trellis_caps["tasks"] if item["kind"] == "mesh_generation")
+        self.assertTrue(trellis_mesh["stage_controls"]["supported"])
+        self.assertEqual(trellis_mesh["stage_controls"]["steps"]["fields"], ["ss_steps", "slat_steps", "tex_steps"])
+        self.assertEqual(trellis_mesh["stage_controls"]["guidance"]["fields"], ["ss_guidance", "slat_guidance", "tex_guidance"])
+        self.assertTrue(trellis_mesh["stage_controls"]["no_texture"]["supported"])
+        self.assertEqual(trellis_mesh["stage_controls"]["decimate_aggression"], {"minimum": 1, "maximum": 10, "default": 3, "supported": True})
+
+        triposg_model = self.root / "triposg_model"
+        triposg_model.mkdir()
+        (triposg_model / "config.json").write_text(json.dumps({"model_type": "triposg"}))
+        triposg_mesh = next(item for item in capabilities(model_path=str(triposg_model))["tasks"]
+                            if item["kind"] == "mesh_generation")
+        self.assertFalse(triposg_mesh["stage_controls"]["supported"])
+        self.assertIn("TRELLIS.2", triposg_mesh["stage_controls"]["unavailable_reason"])
+
+        # 2. task-request.schema.json + validate_request + task_kinds._plan_mesh accept and propagate all 8 controls
+        schema_path = Path(__file__).resolve().parents[2] / "schemas" / "task-request.schema.json"
+        schema_validator = Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8")),
+                                                format_checker=FormatChecker())
+        params = {
+            "image_path": str(self.image),
+            "steps": 12, "seed": 42, "resolution": 1024, "guidance": 7.5,
+            "ss_steps": 8, "slat_steps": 10, "tex_steps": 6,
+            "ss_guidance": 7.0, "slat_guidance": 5.5, "tex_guidance": 1.5,
+            "no_texture": True, "decimate_aggression": 5,
+        }
+        request = {
+            "schema": MEDIA_REQUEST_SCHEMA,
+            "kind": "mesh_generation",
+            "model_path": str(self.model),
+            "parameters": params,
+        }
+        self.assertTrue(schema_validator.is_valid(request), list(schema_validator.iter_errors(request)))
+        validated = validate_request(request)
+        self.assertEqual(validated, request)
+
+        out_dir = self.root / "planned"
+        out_dir.mkdir()
+        with mock.patch("mlx_agent.mesh.load_manifests", return_value=self.manifests),              mock.patch("mlx_agent.mesh.is_installed", return_value=True),              mock.patch("mlx_agent.mesh.backend_python", return_value=self.root / "backends/mlx-3d/bin/python"):
+            plan = task_kinds.get("mesh_generation").plan(validated, out_dir, str(self.image))
+        argv = plan["argv"]
+        for flag, expected in (
+            ("--ss-steps", "8"), ("--slat-steps", "10"), ("--tex-steps", "6"),
+            ("--ss-guidance", "7.0"), ("--slat-guidance", "5.5"), ("--tex-guidance", "1.5"),
+            ("--decimate-aggression", "5"),
+        ):
+            self.assertEqual(argv[argv.index(flag) + 1], expected)
+        self.assertIn("--no-texture", argv)
+
+        # Invalid per-stage controls rejected by BOTH schema and validate_request
+        for bad in (
+            {"ss_steps": 0}, {"slat_steps": 101}, {"tex_steps": True},
+            {"ss_guidance": 0.5}, {"slat_guidance": 20.5}, {"tex_guidance": True},
+            {"no_texture": "yes"}, {"decimate_aggression": 0}, {"decimate_aggression": 11},
+            {"decimate_aggression": True}, {"unknown_mesh_opt": 1},
+        ):
+            bad_req = dict(request, parameters={**params, **bad})
+            with self.subTest(bad=bad):
+                self.assertFalse(schema_validator.is_valid(bad_req))
+                with self.assertRaises(TaskError):
+                    validate_request(bad_req)
+
+        # 3. served.VERBS["mesh"] and served.request("mesh", ...) forward all 8 controls
+        for field in ("ss_steps", "slat_steps", "tex_steps", "ss_guidance", "slat_guidance",
+                      "tex_guidance", "no_texture", "decimate_aggression"):
+            self.assertIn(field, served.VERBS["mesh"][1])
+
+        ns = types.SimpleNamespace(
+            image=str(self.image), view=[], guide=None, bbox=None,
+            steps=12, seed=42, resolution=1024, guidance=7.5, max_faces=500000,
+            denoiser_cache="off", cache_memory_mib=256,
+            ss_steps=8, slat_steps=10, tex_steps=6,
+            ss_guidance=7.0, slat_guidance=5.5, tex_guidance=1.5,
+            no_texture=True, decimate_aggression=5,
+        )
+        kind, served_params = served.request("mesh", ns)
+        self.assertEqual(kind, "mesh_generation")
+        self.assertEqual(served_params["ss_steps"], 8)
+        self.assertEqual(served_params["slat_steps"], 10)
+        self.assertEqual(served_params["tex_steps"], 6)
+        self.assertEqual(served_params["ss_guidance"], 7.0)
+        self.assertEqual(served_params["slat_guidance"], 5.5)
+        self.assertEqual(served_params["tex_guidance"], 1.5)
+        self.assertIs(served_params["no_texture"], True)
+        self.assertEqual(served_params["decimate_aggression"], 5)
+
+        # Minimal namespace without TRELLIS.2 attrs (and no_texture=False) stays clean
+        minimal_ns = types.SimpleNamespace(
+            image=str(self.image), view=[], guide=None, bbox=None,
+            steps=50, seed=42, resolution=512, guidance=7.0, max_faces=500000,
+            denoiser_cache="off", cache_memory_mib=256, no_texture=False,
+        )
+        _, minimal_params = served.request("mesh", minimal_ns)
+        self.assertNotIn("no_texture", minimal_params)
+        self.assertNotIn("ss_steps", minimal_params)
 
 
 @unittest.skipUnless(HAS_NUMPY, "requires numpy")

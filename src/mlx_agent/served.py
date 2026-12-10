@@ -25,7 +25,9 @@ VERBS = {
     "generate": ("image_generation", ("prompt", "width", "height", "steps", "seed")),
     "video": ("video_generation", ("prompt", "width", "height", "frames", "steps", "seed", "fps", "denoiser_cache",
                                    "cache_memory_mib", "image", "audio", "audio_start")),
-    "mesh": ("mesh_generation", ("steps", "seed", "resolution", "guidance", "max_faces", "denoiser_cache", "cache_memory_mib")),
+    "mesh": ("mesh_generation", ("steps", "seed", "resolution", "guidance", "max_faces", "denoiser_cache",
+                                 "cache_memory_mib", "ss_steps", "slat_steps", "tex_steps", "ss_guidance",
+                                 "slat_guidance", "tex_guidance", "no_texture", "decimate_aggression")),
 }
 REMEDIATION = {
     "model_busy": "The served model is running another job; wait for it to finish and retry.",
@@ -52,13 +54,15 @@ def request(verb, arguments):
         kind = media + "_understanding"
     elif verb == "mesh":
         kind, names = VERBS[verb]
-        parameters = {name: getattr(arguments, name) for name in names}
+        parameters = {name: getattr(arguments, name, None) for name in names}
+        if not parameters.get("no_texture"):
+            parameters.pop("no_texture", None)
         parameters["image_path"] = str(Path(arguments.image).expanduser().absolute())
-        if arguments.view:
+        if getattr(arguments, "view", None):
             parameters["views"] = [str(Path(path).expanduser().absolute()) for path in arguments.view]
-        if arguments.guide is not None:
+        if getattr(arguments, "guide", None) is not None:
             parameters["guide"] = str(Path(arguments.guide).expanduser().absolute())
-        if arguments.bbox is not None:
+        if getattr(arguments, "bbox", None) is not None:
             parameters["bbox"] = list(arguments.bbox)
     else:
         kind, names = VERBS[verb]

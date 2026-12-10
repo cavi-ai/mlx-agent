@@ -2,8 +2,11 @@
 
 import json
 import math
+import os
 import re
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 from .backends import backend_python, is_installed, load_manifests, load_registries, lookup
@@ -57,54 +60,90 @@ def _seconds(value):
     return not isinstance(value, bool) and isinstance(value, (float, int)) and math.isfinite(value)
 
 
-def _safe_audio_file(value, label, flag):
-    if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
-        raise MusicError("invalid_arguments", "The {0} must be an existing absolute audio file.".format(label),
-                         "Pass {0} as a {1} file.".format(flag, ", ".join(REFERENCE_FORMATS)))
-    path = Path(value)
-    if (not path.is_absolute() or ".." in path.parts or path.is_symlink()
-            or not path.is_file() or path.suffix.lower() not in REFERENCE_FORMATS):
-        raise MusicError("invalid_arguments", "The {0} must be an existing absolute audio file.".format(label),
-                         "Pass {0} as a {1} file.".format(flag, ", ".join(REFERENCE_FORMATS)))
+_DARWIN_SYSTEM_SYMLINKS = {
+    "/var": ("private/var", "/private/var"),
+    "/tmp": ("private/tmp", "/private/tmp"),
+}
+
+
+def _is_darwin_system_link(path):
+    if sys.platform != "darwin":
+        return False
+    expected = _DARWIN_SYSTEM_SYMLINKS.get(str(path))
+    if expected is None:
+        return False
     try:
-        resolved = path.resolve(strict=True)
-        if resolved.parent != path.parent.resolve(strict=True):
-            raise OSError("symlink escape")
+        return os.readlink(path) in expected
+    except OSError:
+        return False
+
+
+def _check_normalized_no_symlinks(value):
+    if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
+        raise ValueError("path must be a non-empty string without control characters")
+    if not value.startswith("/") or value == "/" or value.endswith("/") or "//" in value:
+        raise ValueError("path must be a normalized absolute path")
+    if any(part in (".", "..") for part in value.split("/")[1:]):
+        raise ValueError("path must not contain '.' or '..' segments")
+    path = Path(value)
+    for ancestor in reversed(path.parents):
+        try:
+            st = os.lstat(ancestor)
+        except OSError as error:
+            raise ValueError("ancestor does not exist") from error
+        if stat.S_ISLNK(st.st_mode):
+            if not _is_darwin_system_link(ancestor):
+                raise ValueError("ancestor cannot be a symbolic link")
+        elif not stat.S_ISDIR(st.st_mode):
+            raise ValueError("ancestor must be a directory")
+    try:
+        leaf_st = os.lstat(path)
     except OSError as error:
-        raise MusicError("invalid_arguments", "The {0} must be an existing absolute audio file without symlink escapes.".format(label),
+        raise ValueError("path does not exist") from error
+    if stat.S_ISLNK(leaf_st.st_mode):
+        raise ValueError("path cannot be a symbolic link")
+    return path, leaf_st
+
+
+def _safe_audio_file(value, label, flag):
+    try:
+        path, leaf_st = _check_normalized_no_symlinks(value)
+    except ValueError as error:
+        raise MusicError("invalid_arguments", "The {0} must be an existing absolute audio file without traversal or symlinks.".format(label),
                          "Pass {0} as a direct {1} file.".format(flag, ", ".join(REFERENCE_FORMATS))) from error
+    if not stat.S_ISREG(leaf_st.st_mode) or path.suffix.lower() not in REFERENCE_FORMATS:
+        raise MusicError("invalid_arguments", "The {0} must be an existing regular audio file.".format(label),
+                         "Pass {0} as a {1} file.".format(flag, ", ".join(REFERENCE_FORMATS)))
     return str(path)
 
 
 def _safe_lora_path(value):
-    if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
-        raise MusicError("invalid_arguments", "The LoRA adapter must be an existing absolute directory or .safetensors file.",
-                         "Pass --lora as an absolute adapter path.")
-    path = Path(value)
-    if not path.is_absolute() or ".." in path.parts or path.is_symlink():
-        raise MusicError("invalid_arguments", "The LoRA adapter must be an existing absolute path without traversal or symlinks.",
-                         "Pass --lora as an absolute local adapter path.")
     try:
-        resolved = path.resolve(strict=True)
-        if resolved.parent != path.parent.resolve(strict=True):
-            raise OSError("symlink escape")
-    except OSError as error:
-        raise MusicError("invalid_arguments", "The LoRA adapter path does not exist or escapes via symlink.",
+        path, leaf_st = _check_normalized_no_symlinks(value)
+    except ValueError as error:
+        raise MusicError("invalid_arguments", "The LoRA adapter must be an existing absolute path without traversal or symlinks.",
                          "Pass --lora as an existing local adapter directory or .safetensors file.") from error
-    if path.is_file():
+    if stat.S_ISREG(leaf_st.st_mode):
         if path.suffix.lower() != ".safetensors":
             raise MusicError("invalid_arguments", "A LoRA file must have a .safetensors extension.",
                              "Pass --lora as a directory or .safetensors file.")
         return str(path)
-    if path.is_dir():
-        for entry in path.rglob("*"):
-            try:
-                if entry.is_symlink() and not entry.resolve(strict=True).is_relative_to(resolved):
-                    raise MusicError("invalid_arguments", "The LoRA directory contains a symlink pointing outside the adapter.",
-                                     "Keep all LoRA files inside the adapter directory.")
-            except OSError as error:
-                raise MusicError("invalid_arguments", "The LoRA directory contains a broken or escaping symlink.",
-                                 "Keep all LoRA files inside the adapter directory.") from error
+    if stat.S_ISDIR(leaf_st.st_mode):
+        def _raise_walk_error(error):
+            raise error
+        try:
+            for dirpath, dirnames, filenames in os.walk(path, followlinks=False, onerror=_raise_walk_error):
+                for name in (*dirnames, *filenames):
+                    entry_st = os.lstat(Path(dirpath) / name)
+                    if stat.S_ISLNK(entry_st.st_mode):
+                        raise MusicError("invalid_arguments", "The LoRA directory cannot contain symbolic links.",
+                                         "Keep only direct files inside the adapter directory.")
+                    if not (stat.S_ISREG(entry_st.st_mode) or stat.S_ISDIR(entry_st.st_mode)):
+                        raise MusicError("invalid_arguments", "The LoRA directory contains a non-regular file.",
+                                         "Keep only regular files and subdirectories inside the adapter directory.")
+        except OSError as error:
+            raise MusicError("invalid_arguments", "The LoRA directory contains an unreadable or invalid entry.",
+                             "Keep all LoRA files readable inside the adapter directory.") from error
         return str(path)
     raise MusicError("invalid_arguments", "The LoRA adapter must be an existing directory or .safetensors file.",
                      "Pass --lora as an absolute local adapter path.")

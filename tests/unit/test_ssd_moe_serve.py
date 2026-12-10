@@ -558,7 +558,8 @@ class SsdMoeServingPlanAndResidencyTests(unittest.TestCase):
             outcome = reservation(validate_memory_policy(None), config)
 
         self.assertIsNotNone(outcome)
-        expected_size = math.ceil((pinned + expert_mem) * 1.10 + 1_500_000_000)
+        from mlx_agent.memory_policy import WEIGHT_OVERHEAD_RATIO
+        expected_size = math.ceil((pinned + expert_mem) * (1 + WEIGHT_OVERHEAD_RATIO) + 1_500_000_000)
         self.assertEqual(outcome["size"], expected_size)
         self.assertLess(outcome["size"], pinned + pool)
 
@@ -583,7 +584,8 @@ class SsdMoeServingPlanAndResidencyTests(unittest.TestCase):
                 with patch("mlx_agent.memory_policy._weight_bytes", return_value=disk_bytes):
                     outcome = reservation(validate_memory_policy(None), config)
                 self.assertIsNotNone(outcome)
-                expected_local_size = math.ceil(disk_bytes * 1.10 + 1_500_000_000)
+                from mlx_agent.memory_policy import WEIGHT_OVERHEAD_RATIO
+                expected_local_size = math.ceil(disk_bytes * (1 + WEIGHT_OVERHEAD_RATIO) + 1_500_000_000)
                 self.assertEqual(outcome["size"], expected_local_size)
                 self.assertGreater(outcome["size"], disk_bytes)
 

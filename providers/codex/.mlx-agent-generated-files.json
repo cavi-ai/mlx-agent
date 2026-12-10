@@ -343,6 +343,7 @@
     "src/mlx_agent/splash_runtime.py",
     "src/mlx_agent/ssd_moe_cli.py",
     "src/mlx_agent/ssd_moe_index.py",
+    "src/mlx_agent/ssd_moe_runtime.py",
     "src/mlx_agent/ssd_moe_streamer.py",
     "src/mlx_agent/standalone_assets.py",
     "src/mlx_agent/strata_runtime.py",

@@ -62,6 +62,7 @@ F_NOCACHE: Optional[int] = (
 
 ExpertKey = Tuple[int, int]
 CacheKey = Union[ExpertKey, Tuple[int, int, bool]]
+Quantization = Tuple[int, int, str]
 
 
 class SsdMoeStreamerError(RuntimeError):
@@ -688,12 +689,10 @@ def _linear_or_qmm(
     mx: Any,
     x: Any,
     proj: LoadedProjection,
-    *,
-    bits: int,
-    group_size: int,
-    mode: str,
+    quantization: Quantization,
 ) -> Any:
     if proj.scales is not None:
+        bits, group_size, mode = quantization
         return mx.quantized_matmul(
             x,
             proj.weight,
@@ -714,14 +713,17 @@ def run_expert_swiglu(
     bits: int = 4,
     group_size: int = 64,
     mode: str = "affine",
+    projection_quantization: Optional[Mapping[str, Quantization]] = None,
 ) -> Any:
     """Execute one SwiGLU MoE expert on x using mx.quantized_matmul."""
     mx = _import_mlx()
-    gate = _linear_or_qmm(mx, x, expert.gate_proj, bits=bits, group_size=group_size, mode=mode)
-    up = _linear_or_qmm(mx, x, expert.up_proj, bits=bits, group_size=group_size, mode=mode)
+    default = (bits, group_size, mode)
+    overrides = projection_quantization or {}
+    gate = _linear_or_qmm(mx, x, expert.gate_proj, overrides.get("gate_proj", default))
+    up = _linear_or_qmm(mx, x, expert.up_proj, overrides.get("up_proj", default))
     activated = (gate * mx.sigmoid(gate)) * up
     return _linear_or_qmm(
-        mx, activated, expert.down_proj, bits=bits, group_size=group_size, mode=mode
+        mx, activated, expert.down_proj, overrides.get("down_proj", default)
     )
 
 
@@ -1314,6 +1316,8 @@ class StreamedSwitchGLU:
         group_size: Optional[int] = None,
         mode: Optional[str] = None,
         parallel_io: bool = True,
+        max_experts_per_batch: Optional[int] = None,
+        projection_quantization: Optional[Mapping[str, Quantization]] = None,
     ) -> None:
         if not isinstance(streamer, ExpertStreamer):
             raise TypeError(
@@ -1327,6 +1331,12 @@ class StreamedSwitchGLU:
         )
         self.mode: str = str(mode) if mode is not None else streamer.index.quant_mode
         self.parallel_io: bool = bool(parallel_io)
+        if max_experts_per_batch is not None and (
+            not _is_strict_int(max_experts_per_batch) or max_experts_per_batch < 1
+        ):
+            raise ValueError("max_experts_per_batch must be a positive integer")
+        self.max_experts_per_batch = max_experts_per_batch
+        self.projection_quantization = dict(projection_quantization or {})
 
     def __call__(
         self,
@@ -1362,35 +1372,47 @@ class StreamedSwitchGLU:
                 expert_slots.setdefault(eid, []).append((tok_idx, slot_idx))
 
         unique_eids = list(expert_slots.keys())
-        loaded = self.streamer.get_experts(
-            self.layer_idx,
-            unique_eids,
-            parallel_io=self.parallel_io,
-        )
+        batch_size = self.max_experts_per_batch or len(unique_eids)
+        comp_ms = 0.0
+        grid: List[List[Optional[Any]]] = [[None] * top_k for _ in range(k_tokens)]
+        for start in range(0, len(unique_eids), batch_size):
+            batch_ids = unique_eids[start : start + batch_size]
+            loaded = self.streamer.get_experts(
+                self.layer_idx, batch_ids, parallel_io=self.parallel_io,
+            )
+            if start == 0 and next_layer_prefetch is not None:
+                nl_idx, nl_eids = next_layer_prefetch
+                self.streamer.prefetch_layer(nl_idx, nl_eids)
 
-        if next_layer_prefetch is not None:
-            nl_idx, nl_eids = next_layer_prefetch
-            self.streamer.prefetch_layer(nl_idx, nl_eids)
+            t_comp0 = time.perf_counter()
+            batch_outputs = []
+            for eid in batch_ids:
+                pairs = expert_slots[eid]
+                tok_indices = [p[0] for p in pairs]
+                if len(tok_indices) == k_tokens and tok_indices == list(range(k_tokens)):
+                    x_sub = x_flat
+                else:
+                    x_sub = x_flat[mx.array(tok_indices, dtype=mx.int32)]
+                y_sub = run_expert_swiglu(
+                    x_sub,
+                    loaded[eid],
+                    bits=self.bits,
+                    group_size=self.group_size,
+                    mode=self.mode,
+                    projection_quantization=self.projection_quantization,
+                )
+                batch_outputs.append(y_sub)
+                for local_i, (t_idx, slot_idx) in enumerate(pairs):
+                    grid[t_idx][slot_idx] = y_sub[local_i]
+
+            # Finish the batch before loading more experts so the lazy graph
+            # releases evicted weights while retaining the output activations.
+            if self.max_experts_per_batch is not None:
+                mx.eval(*batch_outputs)
+            del loaded
+            comp_ms += (time.perf_counter() - t_comp0) * 1000.0
 
         t_comp0 = time.perf_counter()
-        grid: List[List[Optional[Any]]] = [[None] * top_k for _ in range(k_tokens)]
-
-        for eid, pairs in expert_slots.items():
-            tok_indices = [p[0] for p in pairs]
-            if len(tok_indices) == k_tokens and tok_indices == list(range(k_tokens)):
-                x_sub = x_flat
-            else:
-                x_sub = x_flat[mx.array(tok_indices, dtype=mx.int32)]
-            y_sub = run_expert_swiglu(
-                x_sub,
-                loaded[eid],
-                bits=self.bits,
-                group_size=self.group_size,
-                mode=self.mode,
-            )
-            for local_i, (t_idx, slot_idx) in enumerate(pairs):
-                grid[t_idx][slot_idx] = y_sub[local_i]
-
         token_stacks = [
             mx.stack([cell for cell in row if cell is not None], axis=0)
             for row in grid
@@ -1408,7 +1430,7 @@ class StreamedSwitchGLU:
         if sync_eval:
             mx.eval(out)
 
-        comp_ms = (time.perf_counter() - t_comp0) * 1000.0
+        comp_ms += (time.perf_counter() - t_comp0) * 1000.0
         with self.streamer._stats_lock:
             self.streamer.stats.compute_ms += comp_ms
             self.streamer.stats.tokens_processed += k_tokens

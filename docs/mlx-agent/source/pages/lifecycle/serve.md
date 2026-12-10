@@ -348,6 +348,41 @@ hashes (`decode_profile`) and requires a fresh preview if they change. A foreign
 entrypoint retains its native arguments and records `adapter_enabled: false`.
 Other serving runtimes reject the option. It can be combined with `--m5-prefill`.
 
+## SSD-tiered MoE serving
+
+Add `--ssd-moe-expert-memory-gb` (a finite value from `0.1` to `4096` GB) to
+preview and confirm a JIT MLX-LM endpoint that pins dense weights in Unified RAM
+and streams routed Mixture-of-Experts (MoE) experts from local SafeTensors
+shards through a fixed-budget 2Q cache:
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/moe-model --runtime mlx_lm --jit --ssd-moe-expert-memory-gb 12 --json
+python3 scripts/mlx-agent serve start --path /absolute/local/moe-model --runtime mlx_lm --jit --ssd-moe-expert-memory-gb 12 --confirm --preview-hash <hash> --json
+```
+
+This option requires `--runtime mlx_lm` (or `--runtime auto` resolving to
+`mlx_lm`) and `--jit`. It cannot be combined with `--adapter-path`,
+`--training-receipt`, `--m5-prefill`, `--prompt-lookup`, `--vision-cache`, or
+`--shared-prefix-cache-mib`.
+
+During preview, `mlx-agent` reads the local `.safetensors` JSON headers.
+Preview refuses non-MoE checkpoints, checkpoints with additive expert projection
+biases, and budgets that classify as `insufficient_ram`. Local `--path`
+directories reject symbolic links; `--repo` permits Hugging Face Hub snapshot
+symlinks confined to the sibling `blobs/` directory.
+
+Tiered memory admission accounts for pinned dense weights, the expert cache,
+and staging for an I/O-sized batch of expert weights, plus KV cache and runtime
+headroom. The worker evaluates each batch before loading the next.
+The preview, worker config, receipt, and status record `ssd_moe_profile`,
+including the runtime source fingerprint, tier classification, layout, and
+estimated resident bytes. Changed runtime sources or dependencies require a
+fresh preview. Like `--m5-prefill`, the wrapper wraps only a matching
+current-interpreter `mlx_lm.server` entrypoint; foreign or unavailable
+entrypoints retain native launch arguments with `adapter_enabled: false`. See
+[SSD-tiered MoE expert streaming](../reference/ssd-moe-tiering.md) for indexing,
+tier policy, and inspection details.
+
 ## Splash
 
 `--runtime splash` serves local weights through an installed Splash 1.7.0 or

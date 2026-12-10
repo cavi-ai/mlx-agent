@@ -62,6 +62,19 @@ class InstallerRoundTripTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def _install_skill_fixture(self, *providers):
+        """Use real skill manifests and a complete Scout runtime for lifecycle tests."""
+        definitions = self.registry.definitions()
+        for provider in providers:
+            definition = definitions[provider]
+            artifacts = tuple(
+                artifact for artifact in definition.artifacts
+                if artifact.destination.name == "SKILL.md"
+                or artifact.destination.parts[:2] == ("skills", "mlx-scout")
+            )
+            definitions[provider] = replace(definition, artifacts=artifacts)
+        self.enterContext(patch.object(self.registry, "definitions", return_value=definitions))
+
     def test_cli_registry_routes_opencode_and_receipts_to_xdg_roots(self):
         native_home = self.root / "native-home"
         xdg_config = self.root / "custom-xdg-config"
@@ -90,6 +103,7 @@ class InstallerRoundTripTests(unittest.TestCase):
         self.assertEqual(hermes_home.resolve(), definitions["hermes"].user_root)
 
     def test_openclaw_and_hermes_install_runnable_skills_into_native_roots_in_both_scopes(self):
+        self._install_skill_fixture("openclaw", "hermes")
         roots = {
             ("openclaw", "user"): self.home / ".openclaw" / "skills",
             ("openclaw", "project"): self.project / "skills",
@@ -259,6 +273,7 @@ class InstallerRoundTripTests(unittest.TestCase):
         self.assertEqual(["provider_untested"], [item["code"] for item in result["warnings"]])
 
     def test_agentskills_uninstall_removes_empty_owned_skill_directories_in_both_scopes(self):
+        self._install_skill_fixture("agentskills")
         for scope in ("user", "project"):
             with self.subTest(scope=scope):
                 plan = self.installer.plan("install", ["agentskills"], scope, self.project)

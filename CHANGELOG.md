@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+- Train MLX-LM adapters from prompt/completion JSONL pairs. Use `lora inspect` to check both dataset splits and `--mask-prompt` to train on the answer tokens.
+- Inspect local SafeTensors MoE expert sizes with `serve inspect-ssd-moe`. Set `--ssd-moe-expert-memory-gb` to stream experts through a bounded cache on a compatible MLX-LM load-on-request endpoint.
+- Configure SSD-backed expert, PLE, and sparse KV memory budgets and weight loading on Splash 1.7.6 or later. Direct Splash endpoints expose their advertised model IDs and capabilities to OpenCode and Pi.
 - Cold-load admission settings `--weight-overhead`, `--runtime-allowance-gb`, `--admission-basis limit|estimate` and `--available-pages` in serve start, policy and profiles; defaults keep current admission.
+- Run model jobs with measured weight estimates concurrently when system headroom and any shared memory budget allow. Conversion, training, and Lab runs retain exclusive compute ownership.
 - Add a `source_separation` task that publishes a mix's stem or the rest as `output.wav`, and a `words` option on the `transcribe` task for word start and end times.
+- Reject malformed HTTP request framing and clean up leftover private task staging directories.
+- Add a Pi extension that lists served models in `/model` and a Gemini plugin smoke check.
 - LTX video renders join their audio with ffmpeg's one-pass AAC coder inside a 60-second limit. ffmpeg's default AAC coder could search without end on a near-silent track and hold the render until the job timeout.
 
 ## 0.18.0 - 2026-12-04

@@ -55,6 +55,10 @@ checkout or an installed package:
 }
 ```
 
+For a Python package install, set `command` to the path of the installed
+`mlx-agent-mcp` executable with an empty `args` list. Newly launched MCP
+processes use the installed package.
+
 The server offers two tools:
 
 - `mlx_agent_capabilities` takes no arguments and returns the supported
@@ -82,6 +86,19 @@ tool calls. Protocol requests such as `ping` are answered while a command runs.
 A command has 660 seconds to finish. A cancellation notification stops the command
 associated with its request ID. Cancel a durable job already started by the command
 with `task cancel --id` and the job's ID.
+
+## Classifier workflows
+
+For a supported classifier already served on a typed endpoint, check that it
+advertises `classification` before submitting a classification job. A
+label-generating LoRA adapter uses an MLX-LM chat endpoint and returns the label
+through `/v1/chat/completions`. See [Typed model endpoints](../lifecycle/serve.md#typed-model-endpoints)
+and [Serve a trained adapter](../lifecycle/serve.md#serve-a-trained-adapter).
+
+For training, direct the user to the [LoRA CLI workflow](../lifecycle/lora-and-fuse.md#train-a-model-to-return-a-label).
+Use `lora inspect` to check the cached base and dataset splits. The user
+reviews and confirms the `lora start` preview. Training starts and receipt-based
+serving starts use the CLI review flow. The MCP `task` capability runs inference.
 
 ## Confirmation boundaries
 

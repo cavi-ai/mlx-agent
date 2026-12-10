@@ -131,6 +131,15 @@ class ReadHeaderTests(unittest.TestCase):
         self.assertNotIn("tokenizer.ggml.model", header["metadata"])
         self.assertEqual(header["metadata"]["general.architecture"], "llama")
 
+    def test_skips_string_array_across_buffers_before_retained_metadata(self):
+        strings = ["item", "x" * 16385, "", "tail"] * 3
+        tokens = (_string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, _STRING, len(strings))
+                  + b"".join(_string(token) for token in strings))
+        path = write_gguf(self.root / "tokens.gguf", extra=(
+            tokens, _kv("general.name", _STRING, "Name after tokenizer metadata"),
+        ))
+        self.assertEqual(read_gguf_header(path)["metadata"]["general.name"], "Name after tokenizer metadata")
+
     def test_rejects_non_gguf(self):
         path = self.root / "c.gguf"
         path.write_bytes(b"NOPE" + b"\x00" * 32)
@@ -735,9 +744,12 @@ class StorageTests(unittest.TestCase):
         (self.root / "comfyui" / "checkpoints" / "model.ckpt").write_bytes(b"c" * 50)
         notes = self.root / "notes.txt"
         notes.write_bytes(b"notes")
+        nested_notes = self.root / "misc" / "old" / "notes.txt"
+        nested_notes.parent.mkdir(parents=True)
+        nested_notes.write_bytes(b"appendix")
         root = inventory([self.root])["storage"]["roots"][0]
-        self.assertEqual(root["other"], [{"path": str(notes), "bytes": 5}])
-        self.assertEqual(root["total_bytes"], root["bytes"] + 5)
+        self.assertEqual(root["other"], [{"path": str(self.root / "misc"), "bytes": 8}, {"path": str(notes), "bytes": 5}])
+        self.assertEqual(root["total_bytes"], root["bytes"] + 13)
 
     def test_a_split_gguf_is_one_item_with_the_projector_beside_it(self):
         folder = self.root / "Omega-GGUF"

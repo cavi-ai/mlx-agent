@@ -213,6 +213,10 @@ class ServeEnsureTests(unittest.TestCase):
             self.assertIsNone(model_serving.find_reusable_claim(self.claim_root, plan_thinking))
 
     def test_vlm_reuse_requires_matching_prefix_cache_budget(self):
+        self.enterContext(patch(
+            "mlx_agent.serve.resolve_serve_runtime",
+            return_value=("mlx-vlm", RECIPES["mlx-vlm"]["executable"]),
+        ))
         args = build_parser("serve").parse_args([
             "serve", "ensure", "--path", str(self.model), "--runtime", "mlx-vlm", "--jit",
             "--port", "8164", "--prefix-cache-gib", "8", "--receipts-dir", str(self.receipts_dir), "--json",
@@ -221,7 +225,9 @@ class ServeEnsureTests(unittest.TestCase):
         with patch("mlx_agent.service_registry.discover_services", return_value={"services": [], "errors": []}), \
              redirect_stdout(preview):
             self.assertEqual(_run_serve(args), 2)
-        plan = json.loads(preview.getvalue())["data"]["plan"]
+        outcome = json.loads(preview.getvalue())
+        self.assertEqual(outcome["status"], "ok", outcome)
+        plan = outcome["data"]["plan"]
         self.assertEqual(plan["prefix_cache"], {"gib": 8})
         receipt = self._start_ready_service(plan, pid=4110)
 

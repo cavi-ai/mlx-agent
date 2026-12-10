@@ -75,7 +75,6 @@ class NamedInputTests(unittest.TestCase):
             self.assertEqual(image.read_bytes(), b'input')
 
     def test_local_and_served_acceptance_retain_video_conditioning(self):
-        import threading
         from unittest.mock import patch
         from mlx_agent import task_runtime, task_serving
         with tempfile.TemporaryDirectory() as temporary:
@@ -94,16 +93,13 @@ class NamedInputTests(unittest.TestCase):
                  patch('mlx_agent.task_runtime.load_manifests', return_value={identity['backend']: {}}), \
                  patch('mlx_agent.task_runtime._spawn'):
                 local = task_runtime.start_task(request_file, root / 'local')
-            controller = task_serving.TaskModelWorker.__new__(task_serving.TaskModelWorker)
-            controller.config = {'task_kinds': ['video_generation'], 'local_path': request['model_path'], 'task_identity': identity}
-            controller.store = TaskStore(root / 'served')
-            controller.condition = threading.Condition()
-            controller.closed = controller.active_requests = controller.cache_control_active = controller.execution_unresolved = False
-            controller.activity_revision = 0
-            controller.model_state = 'unloaded'
-            controller._recheck_identity = lambda: None
-            controller.resident = type('Resident', (), {'executable': identity['requested_executable']})()
-            with patch('mlx_agent.task_kinds.TaskKind.plan', return_value=plan), \
+            controller = task_serving.TaskModelWorker({
+                'runtime': 'tasks', 'port': 0, 'worker_argv': plan['argv'],
+                'task_kinds': ['video_generation'], 'local_path': request['model_path'],
+                'task_identity': identity, 'task_state_dir': str(root / 'served'),
+            })
+            with patch.object(controller, '_recheck_identity'), \
+                 patch('mlx_agent.task_kinds.TaskKind.plan', return_value=plan), \
                  patch('mlx_agent.task_serving.threading.Thread'):
                 served = controller.submit({'kind': 'video_generation', 'parameters': request['parameters']})
             image.write_bytes(b'image-after')
@@ -125,7 +121,7 @@ class NamedInputTests(unittest.TestCase):
 
         observed = []
         class Controller:
-            def submit(self, body):
+            def submit(self, body, caller='default'):
                 observed.append(body)
                 validate_request({'schema': 'task-request/2', 'kind': body['kind'],
                                   'model_path': model, 'parameters': body['parameters']})

@@ -216,7 +216,7 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                strata_expert_memory_gb=None, strata_context_tokens=None, training_receipt=None, thinking="default",
                m5_prefill=False, prompt_lookup=False, vision_cache=False, api_key_file=None, api_key_sha256=None,
                system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
-               splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
+               prefix_cache_gib=None, splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
                splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None):
     """Render the start plan and local file identities without side effects."""
     splash_tuning = {key: value for key, value in (splash_tuning or {}).items() if value is not None}
@@ -282,6 +282,10 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
     if splash_tuning.get("splash_project_cache") is not None and (not jit or api_key_sha256 is None):
         raise ServeError("invalid_arguments", "A Splash project cache requires a keyed JIT endpoint.",
                          "Use --jit and an API key file or digest.")
+    if prefix_cache_gib is not None and (type(prefix_cache_gib) is not int or not 1 <= prefix_cache_gib <= 64
+                                         or runtime != "mlx-vlm" or not jit):
+        raise ServeError("invalid_arguments", "Prefix caching requires a JIT MLX-VLM endpoint and a 1–64 GiB budget.",
+                         "Use --runtime auto or mlx-vlm with --jit, or omit --prefix-cache-gib.")
     if runtime == "tasks":
         if adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None or strata_context_tokens is not None or thinking != "default" or system_prompt is not None or default_temperature is not None or default_top_p is not None:
             raise ServeError("invalid_arguments", "Task endpoints accept local models and their memory policy.", "Remove chat, adapter and Strata options.")
@@ -488,6 +492,8 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
         except (OSError, ValueError, subprocess.SubprocessError, KeyError) as error:
             raise ServeError('unsupported_runtime', 'Shared prefixes require the supported MLX-LM build.',
                              'Use the reviewed runtime or omit the shared prefix option.') from error
+    if prefix_cache_gib is not None:
+        plan["prefix_cache"] = {"gib": prefix_cache_gib}
     if contribution is not None:
         contribution.apply_fields(plan)
     elif has_path:

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reuse prompt prefixes across requests on a JIT MLX-VLM endpoint with `--prefix-cache-gib`; the cache stays in worker memory within that budget.
 - Train MLX-LM adapters from prompt/completion JSONL pairs. Use `lora inspect` to check both dataset splits and `--mask-prompt` to train on the answer tokens.
 - Inspect local SafeTensors MoE expert sizes with `serve inspect-ssd-moe`. Set `--ssd-moe-expert-memory-gb` to stream experts through a bounded cache on a compatible MLX-LM load-on-request endpoint.
 - Configure SSD-backed expert, PLE, and sparse KV memory budgets and weight loading on Splash 1.7.6 or later. Direct Splash endpoints expose their advertised model IDs and capabilities to OpenCode and Pi.

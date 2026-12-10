@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 from .backends import (
@@ -42,22 +45,56 @@ def _invalid(message, remediation):
     return SpeakError("invalid_arguments", message, remediation)
 
 
+_DARWIN_SYSTEM_SYMLINKS = {
+    "/var": ("private/var", "/private/var"),
+    "/tmp": ("private/tmp", "/private/tmp"),
+}
+
+
+def _is_darwin_system_link(path):
+    if sys.platform != "darwin":
+        return False
+    expected = _DARWIN_SYSTEM_SYMLINKS.get(str(path))
+    if expected is None:
+        return False
+    try:
+        return os.readlink(path) in expected
+    except OSError:
+        return False
+
+
 def _safe_ref_audio(value):
     if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
         raise _invalid("--ref-audio must be an existing absolute audio file.",
                        "Pass --ref-audio as a {0} file.".format(", ".join(REF_AUDIO_FORMATS)))
-    path = Path(value)
-    if (not path.is_absolute() or ".." in path.parts or path.is_symlink()
-            or not path.is_file() or path.suffix.lower() not in REF_AUDIO_FORMATS):
-        raise _invalid("--ref-audio must be an existing absolute audio file without traversal or symlinks.",
+    if not value.startswith("/") or value == "/" or value.endswith("/") or "//" in value:
+        raise _invalid("--ref-audio must be a normalized absolute audio file path.",
                        "Pass --ref-audio as a direct {0} file.".format(", ".join(REF_AUDIO_FORMATS)))
+    if any(part in (".", "..") for part in value.split("/")[1:]):
+        raise _invalid("--ref-audio must not contain '.' or '..' path segments.",
+                       "Pass --ref-audio as a direct {0} file.".format(", ".join(REF_AUDIO_FORMATS)))
+    path = Path(value)
+    for ancestor in reversed(path.parents):
+        try:
+            st = os.lstat(ancestor)
+        except OSError as error:
+            raise _invalid("--ref-audio must be an existing absolute audio file without traversal or symlinks.",
+                           "Pass --ref-audio as a direct {0} file.".format(", ".join(REF_AUDIO_FORMATS))) from error
+        if stat.S_ISLNK(st.st_mode):
+            if not _is_darwin_system_link(ancestor):
+                raise _invalid("--ref-audio cannot traverse symbolic links.",
+                               "Pass --ref-audio as a direct {0} file.".format(", ".join(REF_AUDIO_FORMATS)))
+        elif not stat.S_ISDIR(st.st_mode):
+            raise _invalid("--ref-audio parent path must be a directory.",
+                           "Pass --ref-audio as a direct {0} file.".format(", ".join(REF_AUDIO_FORMATS)))
     try:
-        resolved = path.resolve(strict=True)
-        if resolved.parent != path.parent.resolve(strict=True):
-            raise OSError("symlink escape")
+        leaf_st = os.lstat(path)
     except OSError as error:
-        raise _invalid("--ref-audio must be an existing absolute audio file without symlink escapes.",
+        raise _invalid("--ref-audio must be an existing absolute audio file.",
                        "Pass --ref-audio as a direct {0} file.".format(", ".join(REF_AUDIO_FORMATS))) from error
+    if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISREG(leaf_st.st_mode) or path.suffix.lower() not in REF_AUDIO_FORMATS:
+        raise _invalid("--ref-audio must be an existing regular audio file without symlinks.",
+                       "Pass --ref-audio as a direct {0} file.".format(", ".join(REF_AUDIO_FORMATS)))
     return str(path)
 
 

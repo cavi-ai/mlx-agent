@@ -238,11 +238,14 @@ def capabilities(model_path=None):
     result = {"schema": "task-capabilities/1", "request_schema": REQUEST_SCHEMA, "run_schema": RUN_SCHEMA,
               "tasks": [kind.capability() for kind in KINDS.values()]}
     if model_path is not None:
-        from .media_settings import model_settings
+        from .media_settings import model_mesh_controls, model_settings
         result["model"], settings = model_settings(model_path)
+        _, stage_controls = model_mesh_controls(model_path)
         for task in result["tasks"]:
             if task["kind"] in settings:
                 task["denoiser_cache"] = settings[task["kind"]]
+            if task["kind"] == "mesh_generation":
+                task["stage_controls"] = stage_controls
     return result
 
 

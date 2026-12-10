@@ -287,6 +287,30 @@ class WanPreparedTraining:
         except Exception:
             raise _WanPreparedBoundaryInvalid("inventory") from None
 
+    def supports_trainable_key_verification(self) -> bool:
+        return callable(getattr(self.handle, "trainable_parameter_keys", None))
+
+    def trainable_parameter_keys(self) -> tuple[tuple[str, str], ...]:
+        accessor = getattr(self.handle, "trainable_parameter_keys", None)
+        if not callable(accessor):
+            raise _WanPreparedBoundaryInvalid("inventory")
+        raw = accessor()
+        if type(raw) is not tuple:
+            raise _WanPreparedBoundaryInvalid("inventory")
+        validated: list[tuple[str, str]] = []
+        for item in raw:
+            if (
+                type(item) is not tuple
+                or len(item) != 2
+                or type(item[0]) is not str
+                or not item[0]
+                or type(item[1]) is not str
+                or not item[1]
+            ):
+                raise _WanPreparedBoundaryInvalid("inventory")
+            validated.append((item[0], item[1]))
+        return tuple(validated)
+
 
     def measure_forward_backward(self) -> WanCalibrationMeasurement:
         raw = self._calibration_operations().measure_forward_backward()
@@ -405,6 +429,20 @@ class LoRATargetPolicy:
         if expected != actual:
             raise ValueError("wan_frozen_parameters_changed")
 
+    def require_trainable_keys(
+        self,
+        expected: frozenset[tuple[str, str]],
+        observed: tuple[tuple[str, str], ...],
+    ) -> None:
+        observed_set = frozenset(observed)
+        if (
+            not observed
+            or len(observed_set) != len(observed)
+            or observed_set != expected
+            or {module for _name, module in observed} != set(self.declared_targets)
+        ):
+            raise ValueError("wan_parameter_inventory_invalid")
+
 
 def _trainable_specs_from_inventory(
     inventory: tuple[WanParameterObservation, ...],
@@ -509,16 +547,21 @@ class WanTrainingSourceLease:
             raise ValueError("wan_source_invalid") from None
 
     def _verify_authority(self) -> None:
-        for leased in self._leased:
-            retained = os.fstat(leased.descriptor)
-            if not _matches_source(retained, leased.file):
-                raise ValueError("wan_source_invalid")
-            current = _open_no_follow(leased.file.path)
-            try:
-                if _file_identity(os.fstat(current)) != _file_identity(retained):
+        if self._closed:
+            raise ValueError("wan_source_lease_closed")
+        try:
+            for leased in self._leased:
+                retained = os.fstat(leased.descriptor)
+                if not _matches_source(retained, leased.file):
                     raise ValueError("wan_source_invalid")
-            finally:
-                os.close(current)
+                current = _open_no_follow(leased.file.path)
+                try:
+                    if _file_identity(os.fstat(current)) != _file_identity(retained):
+                        raise ValueError("wan_source_invalid")
+                finally:
+                    os.close(current)
+        except (OSError, ValueError):
+            raise ValueError("wan_source_invalid") from None
 
     def copy_file_to(self, source: WanSourceFile, destination: int) -> tuple[str, int]:
         """Stream one retained source into an exclusive destination descriptor."""
@@ -1028,19 +1071,22 @@ class WanLoRAMpsTrainer:
 
             policy = LoRATargetPolicy(request.trainable_targets)
             eligible_modules = prepared.eligible_lora_modules()
-            lease.reverify()
+            lease._verify_authority()
             policy.require_exact_eligible(eligible_modules)
             before = prepared.parameter_inventory()
-            lease.reverify()
+            lease._verify_authority()
             prepared.inject_lora(
                 targets=policy.declared_targets,
                 configuration=request.lora,
                 seed=request.seed,
             )
-            lease.reverify()
+            lease._verify_authority()
             injected = prepared.parameter_inventory()
             lease.reverify()
             policy.require_isolated_inventory(before, injected)
+            expected_trainable_keys = frozenset(
+                (item.name, item.module) for item in injected if item.requires_grad
+            )
             trainable_specs = _trainable_specs_from_inventory(
                 injected, policy.declared_targets
             )
@@ -1083,13 +1129,24 @@ class WanLoRAMpsTrainer:
                 if resume and step == request.start_step + 1:
                     codec.reverify_restored()
                 self._training_observation(request, lease.sources)
-                lease.reverify()
+                lease._verify_authority()
                 measurement = prepared.train_step(step=step, total_steps=request.total_steps)
-                lease.reverify()
-                after = prepared.parameter_inventory()
-                lease.reverify()
-                policy.require_isolated_inventory(before, after)
-                policy.require_frozen_unchanged(injected, after)
+                lease._verify_authority()
+                is_boundary = step in request.checkpoint_steps or step == request.total_steps
+                if is_boundary:
+                    after = prepared.parameter_inventory()
+                    policy.require_isolated_inventory(before, after)
+                    policy.require_frozen_unchanged(injected, after)
+                    lease.reverify()
+                elif prepared.supports_trainable_key_verification():
+                    policy.require_trainable_keys(
+                        expected_trainable_keys,
+                        prepared.trainable_parameter_keys(),
+                    )
+                else:
+                    after = prepared.parameter_inventory()
+                    policy.require_isolated_inventory(before, after)
+                    policy.require_frozen_unchanged(injected, after)
                 item = TrainingProgress(
                     step=step,
                     total_steps=request.total_steps,
@@ -1099,7 +1156,7 @@ class WanLoRAMpsTrainer:
                     checkpoint_boundary=step in request.checkpoint_steps,
                 )
                 progress(item)
-                lease.reverify()
+                lease._verify_authority()
                 telemetry.append(
                     {
                         "sequence": request.telemetry_sequence_start + len(telemetry),
@@ -1176,7 +1233,7 @@ class WanLoRAMpsTrainer:
                     ),
                 )
                 checkpoints.append(checkpoint)
-                lease.reverify()
+                lease._verify_authority()
                 parent = checkpoint.checkpoint_id
                 result = self._training_result(
                     request=request,
@@ -1185,9 +1242,9 @@ class WanLoRAMpsTrainer:
                 )
                 self._require_deadline(started, request.deadline_seconds)
                 validate_cancelled_training_result(request, result, step)
-                lease.reverify()
+                lease._verify_authority()
                 is_cancelled = cancelled()
-                lease.reverify()
+                lease._verify_authority()
                 if is_cancelled:
                     raise TrainingCancelled(step, result)
 

@@ -1,0 +1,495 @@
+"""Thread-safe bounded Deficit Round-Robin admission queue with EWMA wait estimates."""
+from __future__ import annotations
+
+import collections
+import hashlib
+import math
+import threading
+import time
+from uuid import uuid4
+
+DEFAULT_WAIT_PER_SLOT_MS = 5000.0
+
+
+class QueueFullError(RuntimeError):
+    """Raised when a bounded admission queue cannot accept another waiting request."""
+
+    def __init__(self, message="The admission queue is full.", *, retry_after_seconds=1,
+                 depth=0, max_queued=0, estimated_wait_ms=0, active=0):
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+        self.depth = int(depth)
+        self.max_queued = int(max_queued)
+        self.estimated_wait_ms = max(0, int(estimated_wait_ms))
+        self.active = int(active)
+
+
+class QueueCancelledError(InterruptedError):
+    """Raised when a queued ticket is cancelled before admission."""
+
+
+class QueueClosedError(RuntimeError):
+    """Raised when the admission queue is closed."""
+
+
+def _header_value(headers, name):
+    if headers is None:
+        return None
+    if hasattr(headers, "get"):
+        value = headers.get(name)
+        if value is not None:
+            return value
+    lower = name.lower()
+    items = headers.items() if hasattr(headers, "items") else ()
+    for key, value in items:
+        if isinstance(key, str) and key.lower() == lower:
+            return value
+    return None
+
+
+def caller_key(headers):
+    """Derive a stable, non-secret fairness key from request headers."""
+    agent_id = _header_value(headers, "X-MLX-Agent-Id")
+    if isinstance(agent_id, str):
+        cleaned = agent_id.strip()
+        if cleaned:
+            return "agent:" + cleaned[:128]
+    for name in ("Authorization", "x-api-key"):
+        raw = _header_value(headers, name)
+        if isinstance(raw, str) and raw.strip():
+            token = raw.strip()
+            if name == "Authorization" and token.lower().startswith("bearer "):
+                token = token[7:].strip()
+            if token:
+                return "auth:" + hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()[:16]
+    return "default"
+
+
+class QueueTicket:
+    """Handle for one enqueued or admitted request."""
+
+    def __init__(self, queue, ticket_id, caller, cost, payload, enqueued_at):
+        self._queue = queue
+        self.id = ticket_id
+        self.caller = caller
+        self.cost = cost
+        self.payload = payload
+        self.enqueued_at = enqueued_at
+        self.admitted_at = None
+        self.finished_at = None
+        self.state = "queued"
+        self.initial_position = 0
+        self.initial_depth = 0
+        self.initial_estimated_wait_ms = 0
+
+    @property
+    def position(self):
+        return self._queue.position(self)
+
+    @property
+    def depth(self):
+        return self._queue.depth
+
+    @property
+    def estimated_wait_ms(self):
+        return self._queue.estimated_wait_ms(self)
+
+    def wait(self, *, timeout=None, poll_interval=0.1, cancelled=None, on_wait=None, keepalive_interval=1.0):
+        return self._queue.wait(
+            self,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            cancelled=cancelled,
+            on_wait=on_wait,
+            keepalive_interval=keepalive_interval,
+        )
+
+    def cancel(self):
+        return self._queue.cancel(self)
+
+    def release(self):
+        return self._queue.release(self)
+
+
+class FairAdmissionQueue:
+    """Bounded Deficit Round-Robin queue gating concurrent model dispatch.
+
+    Supports both blocking waiter threads (enqueue + ticket.wait + release)
+    and pull-based worker loops (track_admitted=True + next_admitted + release).
+    """
+
+    def __init__(self, *, max_active=4, max_queued=64, quantum=1.0, estimator=None,
+                 clock=time.monotonic, track_admitted=False):
+        if type(max_active) is not int or max_active < 1:
+            raise ValueError("max_active must be a positive integer.")
+        if type(max_queued) is not int or max_queued < 0:
+            raise ValueError("max_queued must be a non-negative integer.")
+        if not math.isfinite(quantum) or quantum <= 0:
+            raise ValueError("quantum must be a positive finite number.")
+        self.max_active = max_active
+        self.max_queued = max_queued
+        self.quantum = float(quantum)
+        self._estimator = estimator
+        self._clock = clock
+        self._track_admitted = bool(track_admitted)
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
+        self._active = {}
+        self._queues = collections.OrderedDict()
+        self._deficits = {}
+        self._tickets = {}
+        self._admitted_queue = collections.deque()
+        self._queued_count = 0
+        self._closed = False
+        self._total_enqueued = 0
+        self._total_admitted = 0
+        self._total_cancelled = 0
+        self._total_rejected = 0
+
+    @property
+    def active_count(self):
+        with self._lock:
+            return len(self._active)
+
+    @property
+    def depth(self):
+        with self._lock:
+            return self._queued_count
+
+    @property
+    def queued_count(self):
+        with self._lock:
+            return self._queued_count
+
+    @property
+    def closed(self):
+        with self._lock:
+            return self._closed
+
+    def _resolve_locked(self, ticket_or_id):
+        if isinstance(ticket_or_id, QueueTicket):
+            return ticket_or_id
+        return self._tickets.get(ticket_or_id)
+
+    def _estimate_ms_locked(self, position):
+        if position <= 0:
+            return 0
+        active = len(self._active)
+        if callable(self._estimator):
+            try:
+                value = self._estimator(position=position, active_requests=active, max_active=self.max_active)
+                if value is not None and math.isfinite(value) and value >= 0:
+                    return int(round(value))
+            except TypeError:
+                value = self._estimator(position)
+                if value is not None and math.isfinite(value) and value >= 0:
+                    return int(round(value))
+        return int(round((position / float(self.max_active)) * DEFAULT_WAIT_PER_SLOT_MS))
+
+    def _drr_order_locked(self):
+        if not self._queued_count:
+            return []
+        queues = collections.OrderedDict(
+            (caller, collections.deque(items))
+            for caller, items in self._queues.items()
+            if items
+        )
+        deficits = {caller: self._deficits.get(caller, 0.0) for caller in queues}
+        order = []
+        while queues:
+            caller, items = next(iter(queues.items()))
+            head = items[0]
+            if deficits[caller] < head.cost:
+                deficits[caller] += self.quantum
+            if deficits[caller] >= head.cost:
+                ticket = items.popleft()
+                deficits[caller] -= ticket.cost
+                order.append(ticket)
+                if not items:
+                    del queues[caller]
+                    deficits.pop(caller, None)
+                elif deficits[caller] < items[0].cost:
+                    queues.move_to_end(caller)
+            else:
+                queues.move_to_end(caller)
+        return order
+
+    def _pop_drr_locked(self):
+        while self._queues:
+            caller, items = next(iter(self._queues.items()))
+            if not items:
+                del self._queues[caller]
+                self._deficits.pop(caller, None)
+                continue
+            head = items[0]
+            deficit = self._deficits.get(caller, 0.0)
+            if deficit < head.cost:
+                deficit += self.quantum
+            if deficit >= head.cost:
+                ticket = items.popleft()
+                deficit -= ticket.cost
+                self._queued_count -= 1
+                if not items:
+                    del self._queues[caller]
+                    self._deficits.pop(caller, None)
+                else:
+                    self._deficits[caller] = deficit
+                    if deficit < items[0].cost:
+                        self._queues.move_to_end(caller)
+                return ticket
+            self._deficits[caller] = deficit
+            self._queues.move_to_end(caller)
+        return None
+
+    def _position_locked(self, ticket):
+        if ticket is None or ticket.state != "queued":
+            return 0
+        for index, queued in enumerate(self._drr_order_locked(), start=1):
+            if queued is ticket:
+                return index
+        return 0
+
+    def _promote_locked(self):
+        promoted = []
+        while not self._closed and len(self._active) < self.max_active and self._queued_count > 0:
+            nxt = self._pop_drr_locked()
+            if nxt is None:
+                break
+            nxt.state = "active"
+            nxt.admitted_at = self._clock()
+            self._active[nxt.id] = nxt
+            if self._track_admitted:
+                self._admitted_queue.append(nxt)
+            self._total_admitted += 1
+            promoted.append(nxt)
+        return promoted
+
+    def check_capacity(self):
+        """Fail fast before expensive staging if the queue is closed or full."""
+        with self._lock:
+            if self._closed:
+                raise QueueClosedError("Admission queue is closed.")
+            if len(self._active) >= self.max_active and self._queued_count >= self.max_queued:
+                eta_ms = self._estimate_ms_locked(self._queued_count + 1)
+                retry_after = max(1, int(math.ceil(eta_ms / 1000.0)))
+                raise QueueFullError(
+                    "The model inference queue is full; retry later.",
+                    retry_after_seconds=retry_after,
+                    depth=self._queued_count,
+                    max_queued=self.max_queued,
+                    estimated_wait_ms=eta_ms,
+                    active=len(self._active),
+                )
+
+    def enqueue(self, caller="default", *, ticket_id=None, cost=1.0, payload=None):
+        cleaned_caller = (str(caller).strip()[:128] if caller is not None else "") or "default"
+        unit_cost = float(cost)
+        if not math.isfinite(unit_cost) or unit_cost <= 0:
+            raise ValueError("cost must be a positive finite number.")
+        tid = str(ticket_id) if ticket_id is not None else uuid4().hex
+        with self._lock:
+            if self._closed:
+                raise QueueClosedError("Admission queue is closed.")
+            now = self._clock()
+            ticket = QueueTicket(self, tid, cleaned_caller, unit_cost, payload, now)
+            if len(self._active) < self.max_active and self._queued_count == 0:
+                ticket.state = "active"
+                ticket.admitted_at = now
+                ticket.initial_position = 0
+                ticket.initial_depth = 0
+                ticket.initial_estimated_wait_ms = 0
+                self._active[tid] = ticket
+                self._tickets[tid] = ticket
+                if self._track_admitted:
+                    self._admitted_queue.append(ticket)
+                self._total_enqueued += 1
+                self._total_admitted += 1
+                self._cond.notify_all()
+                return ticket
+            if self._queued_count >= self.max_queued:
+                self._total_rejected += 1
+                eta_ms = self._estimate_ms_locked(self._queued_count + 1)
+                retry_after = max(1, int(math.ceil(eta_ms / 1000.0)))
+                raise QueueFullError(
+                    "The model inference queue is full; retry later.",
+                    retry_after_seconds=retry_after,
+                    depth=self._queued_count,
+                    max_queued=self.max_queued,
+                    estimated_wait_ms=eta_ms,
+                    active=len(self._active),
+                )
+            queue = self._queues.get(cleaned_caller)
+            if queue is None:
+                queue = collections.deque()
+                self._queues[cleaned_caller] = queue
+                self._deficits.setdefault(cleaned_caller, 0.0)
+            queue.append(ticket)
+            self._queued_count += 1
+            self._tickets[tid] = ticket
+            self._total_enqueued += 1
+            ticket.initial_position = self._position_locked(ticket)
+            ticket.initial_depth = self._queued_count
+            ticket.initial_estimated_wait_ms = self._estimate_ms_locked(ticket.initial_position)
+            self._cond.notify_all()
+            return ticket
+
+    def wait(self, ticket, *, timeout=None, poll_interval=0.1, cancelled=None,
+             on_wait=None, keepalive_interval=1.0):
+        deadline = None if timeout is None else self._clock() + timeout
+        poll = max(0.005, float(poll_interval))
+        keepalive = max(0.01, float(keepalive_interval)) if keepalive_interval is not None else 1.0
+        next_keepalive = 0.0
+        while True:
+            emit_state = None
+            with self._lock:
+                if ticket.state == "active":
+                    return ticket
+                if ticket.state == "cancelled":
+                    raise QueueCancelledError("Queued request was cancelled.")
+                if ticket.state == "done":
+                    return ticket
+                if self._closed:
+                    self.cancel(ticket)
+                    raise QueueClosedError("Admission queue is closed.")
+                now = self._clock()
+                if deadline is not None and now >= deadline:
+                    self.cancel(ticket)
+                    raise TimeoutError("Timed out waiting in the admission queue.")
+                if on_wait is not None and now >= next_keepalive:
+                    pos = self._position_locked(ticket)
+                    emit_state = (pos, self._queued_count, self._estimate_ms_locked(pos), len(self._active))
+                    next_keepalive = now + keepalive
+            if cancelled is not None and cancelled():
+                self.cancel(ticket)
+                raise QueueCancelledError("Client disconnected while queued.")
+            if emit_state is not None:
+                try:
+                    on_wait(*emit_state)
+                except BaseException:
+                    self.cancel(ticket)
+                    raise
+            with self._lock:
+                if ticket.state != "queued":
+                    continue
+                if self._closed:
+                    continue
+                wait_for = poll
+                now = self._clock()
+                if deadline is not None:
+                    wait_for = min(wait_for, max(0.0, deadline - now))
+                if on_wait is not None:
+                    wait_for = min(wait_for, max(0.0, next_keepalive - now))
+                if wait_for > 0:
+                    self._cond.wait(timeout=wait_for)
+
+    def next_admitted(self):
+        """Pop the next admitted ticket for pull-based worker loops."""
+        with self._lock:
+            while self._admitted_queue:
+                ticket = self._admitted_queue.popleft()
+                if ticket.state == "active":
+                    return ticket
+            return None
+
+    def release(self, ticket_or_id):
+        """Release an active slot and promote the next DRR queued ticket if any."""
+        with self._lock:
+            ticket = self._resolve_locked(ticket_or_id)
+            if ticket is None or ticket.id not in self._active:
+                return None
+            del self._active[ticket.id]
+            self._tickets.pop(ticket.id, None)
+            ticket.state = "done"
+            ticket.finished_at = self._clock()
+            promoted = self._promote_locked()
+            self._cond.notify_all()
+            return promoted[0] if promoted else None
+
+    def cancel(self, ticket_or_id):
+        """Immediately remove a queued ticket without consuming an active slot."""
+        with self._lock:
+            ticket = self._resolve_locked(ticket_or_id)
+            if ticket is None or ticket.state != "queued":
+                return False
+            queue = self._queues.get(ticket.caller)
+            removed = False
+            if queue is not None:
+                try:
+                    queue.remove(ticket)
+                    removed = True
+                except ValueError:
+                    removed = False
+                if not queue:
+                    del self._queues[ticket.caller]
+                    self._deficits.pop(ticket.caller, None)
+            if removed:
+                self._queued_count -= 1
+            ticket.state = "cancelled"
+            ticket.finished_at = self._clock()
+            self._tickets.pop(ticket.id, None)
+            self._total_cancelled += 1
+            self._cond.notify_all()
+            return True
+
+    def close(self):
+        """Close the queue and cancel all waiting tickets; returns cancelled tickets."""
+        cancelled = []
+        with self._lock:
+            self._closed = True
+            for queue in list(self._queues.values()):
+                while queue:
+                    ticket = queue.popleft()
+                    ticket.state = "cancelled"
+                    ticket.finished_at = self._clock()
+                    self._tickets.pop(ticket.id, None)
+                    self._total_cancelled += 1
+                    cancelled.append(ticket)
+            self._queues.clear()
+            self._deficits.clear()
+            self._queued_count = 0
+            self._cond.notify_all()
+        return cancelled
+
+    def position(self, ticket_or_id):
+        with self._lock:
+            return self._position_locked(self._resolve_locked(ticket_or_id))
+
+    def estimated_wait_ms(self, ticket_or_id=None, *, position=None):
+        with self._lock:
+            if position is not None:
+                pos = int(position)
+            else:
+                pos = self._position_locked(self._resolve_locked(ticket_or_id))
+            return self._estimate_ms_locked(pos)
+
+    def ticket_info(self, ticket_or_id):
+        """Live queue metadata for one ticket/task id."""
+        with self._lock:
+            ticket = self._resolve_locked(ticket_or_id)
+            pos = self._position_locked(ticket)
+            eta_ms = self._estimate_ms_locked(pos)
+            return {
+                "position": pos,
+                "depth": self._queued_count,
+                "estimated_wait_ms": eta_ms,
+                "estimated_wait_seconds": round(eta_ms / 1000.0, 3),
+                "active_requests": len(self._active),
+                "state": ticket.state if ticket is not None else "done",
+            }
+
+    def snapshot(self):
+        with self._lock:
+            next_pos = self._queued_count + 1 if len(self._active) >= self.max_active else 0
+            return {
+                "active": len(self._active),
+                "queued": self._queued_count,
+                "max_active": self.max_active,
+                "max_queued": self.max_queued,
+                "callers": len(self._queues),
+                "estimated_wait_ms": self._estimate_ms_locked(next_pos),
+                "enqueued_total": self._total_enqueued,
+                "admitted_total": self._total_admitted,
+                "cancelled_total": self._total_cancelled,
+                "rejected_total": self._total_rejected,
+                "closed": self._closed,
+            }

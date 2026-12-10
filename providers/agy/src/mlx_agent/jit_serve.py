@@ -769,7 +769,9 @@ class ModelWorker:
             self.activity_revision += 1
             if self.active_requests == 0:
                 self.last_activity = self.clock()
-            release = self.active_requests == 0 and self.model_state == "loaded" and releases_after_request(self.memory_policy)
+            queue_busy = self.admission_queue.queued_count > 0 or self.admission_queue.active_count > 0
+            release = (self.active_requests == 0 and not queue_busy
+                       and self.model_state == "loaded" and releases_after_request(self.memory_policy))
             if release:
                 self.model_state = "unloading"
             self.condition.notify_all()
@@ -880,7 +882,8 @@ class ModelWorker:
             policy = dict(self.memory_policy)
             budget_reload = self.memory_budget_pending
             busy = (self.closed or self.model_state != "loaded" or self.active_requests
-                    or self.cache_control_active or self.admission_queue.queued_count > 0)
+                    or self.cache_control_active
+                    or self.admission_queue.active_count > 0 or self.admission_queue.queued_count > 0)
             idle_seconds = None if self.last_activity is None else self.clock() - self.last_activity
             reason = release_reason(policy, busy=busy, idle_seconds=idle_seconds,
                                      budget_reload=budget_reload)
@@ -894,6 +897,8 @@ class ModelWorker:
             available = self.memory_probe()
             with self.condition:
                 if (self.closed or self.model_state != "loaded" or self.active_requests
+                        or self.cache_control_active
+                        or self.admission_queue.active_count > 0 or self.admission_queue.queued_count > 0
                         or self.process is not worker or self.memory_policy != policy
                         or revisions != (self.activity_revision, self.policy_revision)):
                     return False
@@ -967,6 +972,7 @@ class ModelWorker:
                     or self.memory_budget_pending or self.worker_launch_pending
                     or self.model_state in ("loading", "unloading")
                     or self.execution.users or self.execution.waiting
+                    or self.admission_queue.active_count > 0
                     or self.admission_queue.queued_count > 0):
                 raise GatewayError(409, "model_busy", "Finish active requests before stopping.")
             self.closed = True
@@ -978,6 +984,7 @@ class ModelWorker:
             if self.closed:
                 raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.")
             if (self.active_requests or self.cache_control_active or self.model_state == "unloading"
+                    or self.admission_queue.active_count > 0
                     or self.admission_queue.queued_count > 0):
                 raise GatewayError(409, "model_busy", "Finish active requests before unloading.")
             self.model_state = "unloading"
@@ -1563,13 +1570,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     response.close()
                 if connection:
                     connection.close()
-                if leased:
-                    self.server.controller.release()
-                if ticket is not None:
-                    if ticket.state == "queued":
-                        ticket.cancel()
-                    else:
-                        ticket.release()
+                try:
+                    if ticket is not None:
+                        if ticket.state == "queued":
+                            ticket.cancel()
+                        else:
+                            ticket.release()
+                finally:
+                    if leased:
+                        self.server.controller.release()
 
 
 

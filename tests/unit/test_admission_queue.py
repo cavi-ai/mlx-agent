@@ -358,6 +358,197 @@ class FrontDoorHeadersAndRetiringTests(unittest.TestCase):
 
         self.assertEqual(seen_agent_ids, ["agent-alpha", "agent-beta"])
 
+    def test_route_table_filters_retiring_repo_and_path_services_via_locked_live_claims(self):
+        from mlx_agent import model_serving
+        from mlx_agent.compute import process_birth_identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            model_dir = root / "models--org--RepoModel" / "snapshots" / "abc123"
+            model_dir.mkdir(parents=True)
+            (model_dir / "config.json").write_text('{"model_type":"qwen2"}')
+            resolved_model = str(model_dir.resolve())
+            key = hashlib.sha256(resolved_model.encode()).hexdigest()
+            state_dir = root / "state" / "mlx-agent" / "model-serving"
+            state_dir.mkdir(parents=True, mode=0o700)
+            os.chmod(state_dir, 0o700)
+            pid = os.getpid()
+            birth = process_birth_identity(pid)
+            self.assertTrue(birth)
+            rows = [
+                {
+                    "generation": "1" * 64,
+                    "pid": pid,
+                    "birth": birth,
+                    "state": "active",
+                    "kind": "service",
+                    "service": {"port": 8101, "runtime": "mlx_lm", "auth_required": True},
+                    "pgid": os.getpgrp(),
+                    "jit": True,
+                    "ready": True,
+                    "retiring": False,
+                },
+                {
+                    "generation": "2" * 64,
+                    "pid": pid,
+                    "birth": birth,
+                    "state": "active",
+                    "kind": "service",
+                    "service": {"port": 8102, "runtime": "mlx_lm", "auth_required": True},
+                    "pgid": os.getpgrp(),
+                    "jit": True,
+                    "ready": True,
+                    "retiring": True,
+                },
+            ]
+            (state_dir / f"{key}.json").write_text(json.dumps(rows))
+            os.chmod(state_dir / f"{key}.json", 0o600)
+
+            active_repo = {
+                "path": None, "repo": "org/RepoModel", "model_artifact": resolved_model,
+                "runtime": "mlx_lm", "jit": True, "port": 8101, "pid": pid,
+                "process_started_at": birth, "alive": True, "argv_match": True, "api_key_sha256": DIGEST,
+            }
+            retiring_repo = dict(active_repo, port=8102)
+            retiring_repo_no_artifact = dict(retiring_repo, model_artifact=None)
+            active_path = dict(active_repo, path=resolved_model, repo=None, model_artifact=None)
+            retiring_path = dict(active_path, port=8102)
+
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(root / "state")}), \
+                 mock.patch.object(model_serving, "live_claims", wraps=model_serving.live_claims) as spy_live:
+                # 1. --repo with model_artifact: retiring port 8102 filtered out -> no 409 ambiguity
+                table = route_table([active_repo, retiring_repo], DIGEST)
+                self.assertIn("org/RepoModel", table)
+                self.assertIsNotNone(table["org/RepoModel"])
+                self.assertEqual(table["org/RepoModel"]["port"], 8101)
+                self.assertGreaterEqual(spy_live.call_count, 1)
+
+                # 2. --repo without model_artifact (resolved via repo selector / port match)
+                with mock.patch.object(model_serving, "resolve_model", return_value=resolved_model):
+                    table2 = route_table([active_repo, retiring_repo_no_artifact], DIGEST)
+                    self.assertEqual(table2["org/RepoModel"]["port"], 8101)
+
+                # 3. --path service also uses locked live_claims
+                table3 = route_table([active_path, retiring_path], DIGEST)
+                self.assertEqual(table3["org/RepoModel"]["port"], 8101)
+
+    def test_forward_strict_header_allowlist_and_crlf_rejection(self):
+        from mlx_agent.front_door import FrontDoorHandler
+        from mlx_agent.jit_serve import GatewayError
+
+        class StrictHeaderUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                raw = json.dumps({"ok": True}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-MLX-Queue-Position", "1")
+                self.send_header("X-MLX-Estimated-Wait-Ms", "250")
+                self.send_header("X-MLX-Active-Requests", "2")
+                self.send_header("Retry-After", "3")
+                self.send_header("X-MLX-Agent-Transport", "private-secret")
+                self.send_header("X-MLX-Internal-Debug", "leak-me")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), StrictHeaderUpstream)
+        t_up = threading.Thread(target=upstream.serve_forever, daemon=True)
+        t_up.start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+
+        services = [{
+            "path": "/models/Chat-7B", "runtime": "mlx_lm", "jit": True,
+            "port": upstream.server_port, "alive": True, "argv_match": True,
+            "api_key_sha256": DIGEST,
+        }]
+        front = FrontDoorServer(("127.0.0.1", 0), {"api_key_sha256": DIGEST},
+                                lambda: {"services": services, "errors": []})
+        t_fd = threading.Thread(target=front.serve_forever, daemon=True)
+        t_fd.start()
+        self.addCleanup(front.server_close)
+        self.addCleanup(front.shutdown)
+
+        # Strict response allowlist: only the 4 allowlisted headers are forwarded
+        conn = http.client.HTTPConnection("127.0.0.1", front.server_port, timeout=5)
+        try:
+            conn.request(
+                "POST", "/v1/chat/completions",
+                json.dumps({"model": "Chat-7B", "messages": []}),
+                {"Authorization": "Bearer " + AUTH_PROBE, "X-MLX-Agent-Id": "agent-ok"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader("X-MLX-Queue-Position"), "1")
+            self.assertEqual(resp.getheader("X-MLX-Estimated-Wait-Ms"), "250")
+            self.assertEqual(resp.getheader("X-MLX-Active-Requests"), "2")
+            self.assertEqual(resp.getheader("Retry-After"), "3")
+            self.assertIsNone(resp.getheader("X-MLX-Agent-Transport"))
+            self.assertIsNone(resp.getheader("X-MLX-Internal-Debug"))
+        finally:
+            conn.close()
+
+        # CR/LF in X-MLX-Agent-Id is rejected with 400 invalid_header before connecting upstream
+        handler = FrontDoorHandler.__new__(FrontDoorHandler)
+        handler.headers = {"Authorization": "Bearer " + AUTH_PROBE, "X-MLX-Agent-Id": "evil\r\nX-Injected: 1"}
+        handler.path = "/v1/chat/completions"
+        with self.assertRaises(GatewayError) as ctx:
+            handler._forward("Chat-7B", b'{"model":"Chat-7B"}')
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "invalid_header")
+
+        # CR/LF in upstream allowlisted response header is rejected and not emitted
+        sent_headers = []
+
+        class FakeResponse:
+            status = 200
+
+            def getheader(self, name, default=None):
+                return "application/json" if name.lower() == "content-type" else default
+
+            def getheaders(self):
+                return [
+                    ("X-MLX-Queue-Position", "2\r\nX-Injected: evil"),
+                    ("X-MLX-Estimated-Wait-Ms", "500"),
+                    ("X-MLX-Internal", "nope"),
+                    ("Retry-After", "4\nBad: 1"),
+                ]
+
+            def read1(self, n):
+                return b""
+
+            def close(self):
+                pass
+
+        handler2 = FrontDoorHandler.__new__(FrontDoorHandler)
+        handler2.headers = {"Authorization": "Bearer " + AUTH_PROBE, "X-MLX-Agent-Id": "clean-agent"}
+        handler2.path = "/v1/chat/completions"
+        handler2.connection = mock.MagicMock()
+        handler2.server = mock.MagicMock(relay_limits=mock.MagicMock())
+        handler2.wfile = mock.MagicMock()
+        handler2._client_gone = lambda: False
+        handler2._connect = lambda model: mock.MagicMock()
+        handler2.send_response = mock.MagicMock()
+        handler2.send_header = lambda k, v: sent_headers.append((k, v))
+        handler2.end_headers = mock.MagicMock()
+        fake_reply = mock.MagicMock()
+        fake_reply.getresponse.return_value = FakeResponse()
+        with mock.patch("mlx_agent.front_door.Reply", return_value=fake_reply):
+            handler2._forward("Chat-7B", b'{"model":"Chat-7B"}')
+        header_dict = dict(sent_headers)
+        self.assertEqual(header_dict.get("X-MLX-Estimated-Wait-Ms"), "500")
+        self.assertNotIn("X-MLX-Queue-Position", header_dict)
+        self.assertNotIn("Retry-After", header_dict)
+        self.assertNotIn("X-MLX-Internal", header_dict)
+
 
 class JitServeQueueTests(unittest.TestCase):
     def setUp(self):
@@ -742,6 +933,142 @@ class TaskQueueTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["answers"], {"route": "sys-decision"})
 
+    def test_submit_registers_task_event_before_enqueue_and_cleans_up_on_failure(self):
+        from mlx_agent.admission_queue import QueueFullError
+        from mlx_agent.jit_serve import GatewayError
+
+        controller = self.server.controller
+        original_enqueue = controller.admission_queue.enqueue
+        event_present_during_enqueue = []
+
+        def spy_enqueue(caller="default", *, ticket_id=None, cost=1.0, payload=None):
+            with controller.condition:
+                event_present_during_enqueue.append(ticket_id in controller._task_events)
+            ticket = original_enqueue(caller, ticket_id=ticket_id, cost=cost, payload=payload)
+            # Simulate ultra-fast _drain_loop finishing & signaling before submit() returns
+            controller._signal_task_done(ticket_id)
+            return ticket
+
+        with mock.patch.object(controller.admission_queue, "enqueue", side_effect=spy_enqueue):
+            rec = controller.submit(
+                {"kind": "classification", "parameters": {"state": "fast", "questions": {"route": {"type": "choice", "instructions": "c"}}}},
+                caller="fast-agent",
+            )
+        self.assertEqual(event_present_during_enqueue, [True])
+        # wait_task must return immediately without hanging even though _signal_task_done ran inside enqueue
+        done = threading.Event()
+
+        def waiter():
+            controller.wait_task(rec["id"])
+            done.set()
+
+        t = threading.Thread(target=waiter, daemon=True)
+        t.start()
+        self.assertTrue(done.wait(timeout=5), "wait_task hung after fast completion during submit")
+        t.join(timeout=2)
+
+        # Enqueue failure (QueueFullError) must clean up pre-registered _task_events entry
+        def fail_enqueue(*args, **kwargs):
+            raise QueueFullError("full", retry_after_seconds=2, depth=4, max_queued=4, estimated_wait_ms=1000, active=1)
+
+        before_keys = set(controller._task_events)
+        with mock.patch.object(controller.admission_queue, "enqueue", side_effect=fail_enqueue):
+            with self.assertRaises(GatewayError) as ctx:
+                controller.submit(
+                    {"kind": "classification", "parameters": {"state": "reject", "questions": {"route": {"type": "choice", "instructions": "c"}}}},
+                    caller="reject-agent",
+                )
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertEqual(set(controller._task_events), before_keys)
+
+    def test_close_drains_admitted_tickets_fails_unfinished_tasks_and_unblocks_wait_task(self):
+        from mlx_agent.compute import process_identity
+        from mlx_agent.task_contracts import validate_request
+
+        controller = self.server.controller
+        request = validate_request({
+            "schema": "task-request/1",
+            "kind": "classification",
+            "model_path": controller.config["local_path"],
+            "parameters": {"state": "stuck-admitted", "questions": {"route": {"type": "choice", "instructions": "c"}}},
+        })
+        rec = controller.store.create(request, controller.config["task_identity"])
+        owner = process_identity(os.getpid())
+        controller.store.transition(rec["id"], ("starting",), {"supervisor": {"pid": os.getpid(), "identity": owner}})
+        with controller.condition:
+            controller._task_events[rec["id"]] = threading.Event()
+        ticket = controller.admission_queue.enqueue("agent-admitted", ticket_id=rec["id"], payload=rec["id"])
+        self.assertEqual(ticket.state, "active")
+
+        wait_done = threading.Event()
+
+        def run_wait():
+            controller.wait_task(rec["id"])
+            wait_done.set()
+
+        waiter = threading.Thread(target=run_wait, daemon=True)
+        waiter.start()
+        time.sleep(0.05)
+        self.assertFalse(wait_done.is_set())
+
+        controller.close()
+        self.assertTrue(wait_done.wait(timeout=5), "wait_task hung on close() with an admitted ticket")
+        waiter.join(timeout=2)
+        self.assertEqual(controller.admission_queue.active_count, 0)
+        self.assertIsNone(controller.admission_queue.next_admitted())
+        final_rec = controller.store.get(rec["id"])
+        self.assertEqual(final_rec["state"], "failed")
+        self.assertEqual(final_rec["error"]["code"], "endpoint_stopped")
+
+    def test_release_after_request_keeps_task_worker_warm_across_queued_tasks_then_unloads(self):
+        controller = self.server.controller
+        with controller.condition:
+            controller.memory_policy = dict(controller.memory_policy, keep_loaded=False, release_after_request=True)
+
+        start_calls = []
+        orig_start = controller.resident._start
+
+        def counted_start(*args, **kwargs):
+            start_calls.append(1)
+            return orig_start(*args, **kwargs)
+
+        with mock.patch.object(controller.resident, "_start", side_effect=counted_start):
+            s1, _, r1 = self._submit("hold-warm", agent="agent-1")
+            self.assertEqual(s1, 202, r1)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if controller.store.get(r1["id"])["state"] == "running":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(controller.store.get(r1["id"])["state"], "running")
+
+            # Queue a second task while the first is running
+            s2, _, r2 = self._submit("after-warm", agent="agent-2")
+            self.assertEqual(s2, 202, r2)
+            self.assertEqual(controller.admission_queue.queued_count, 1)
+
+            # Release the first task; resident worker must stay warm across queued task #2
+            self.gate.touch()
+            for tid in (r1["id"], r2["id"]):
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    rec = controller.store.get(tid)
+                    if rec["state"] in ("succeeded", "failed", "cancelled"):
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(controller.store.get(tid)["state"], "succeeded")
+
+            # Wait for drain loop to finish unloading after the last task
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if controller.model_state == "unloaded":
+                    break
+                time.sleep(0.02)
+
+        self.assertEqual(len(start_calls), 1, "Resident worker unloaded and cold-reloaded between queued tasks!")
+        self.assertEqual(controller.model_state, "unloaded")
+        self.assertIsNone(controller.resident.process)
+
 
 class ServedRunQueueSeparationTests(unittest.TestCase):
     def test_queue_wait_does_not_consume_active_execution_timeout(self):
@@ -825,12 +1152,116 @@ class ServedRunQueueSeparationTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "served_queue_timeout")
         self.assertIn(("POST", "/v1/tasks/task-3/cancel"), calls)
 
-    def test_default_queue_capacities_match_spec(self):
-        from mlx_agent.jit_serve import DEFAULT_MAX_ACTIVE, DEFAULT_MAX_QUEUED
-        from mlx_agent.task_serving import TASK_MAX_QUEUED
-        self.assertEqual(DEFAULT_MAX_ACTIVE, 4)
-        self.assertEqual(DEFAULT_MAX_QUEUED, 64)
-        self.assertEqual(TASK_MAX_QUEUED, 32)
+    def test_release_after_request_and_lifecycle_guards_respect_admission_queue_counts(self):
+        from mlx_agent.jit_serve import GatewayError, ModelWorker, model_fingerprint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            model = root / "model"
+            model.mkdir()
+            (model / "config.json").write_text('{"model_type":"qwen2"}')
+            (model / "weights.safetensors").write_bytes(b"weights")
+            worker = ModelWorker({
+                "model": str(model),
+                "local_path": str(model),
+                "runtime": "splash",
+                "fingerprint": model_fingerprint(model),
+                "max_tokens": 64,
+                "worker_argv": [sys.executable],
+                "memory_policy": {"keep_loaded": False, "release_after_request": True, "minimum_headroom_gb": 0},
+                "memory_state_dir": str(root / "memory"),
+                "compute_state_dir": str(root / "compute"),
+                "max_active_requests": 1,
+                "max_queued_requests": 2,
+            })
+            worker.model_state = "loaded"
+            worker.process = mock.MagicMock()
+            worker.process.poll.return_value = None
+            worker.last_activity = 0.0
+
+            t1 = worker.admission_queue.enqueue("a1")
+            t2 = worker.admission_queue.enqueue("a2")
+            self.assertEqual(worker.admission_queue.active_count, 1)
+            self.assertEqual(worker.admission_queue.queued_count, 1)
+
+            with mock.patch.object(worker, "_finish_unload") as spy_unload:
+                # Guarded while active_count > 0 and queued_count > 0
+                self.assertFalse(worker.unload_if_idle())
+                with self.assertRaises(GatewayError) as c1:
+                    worker.unload()
+                self.assertEqual((c1.exception.status, c1.exception.code), (409, "model_busy"))
+                with self.assertRaises(GatewayError) as c2:
+                    worker.begin_idle_stop()
+                self.assertEqual((c2.exception.status, c2.exception.code), (409, "model_busy"))
+
+                # Release t1 -> t2 becomes active (active_count=1, queued_count=0): STILL guarded!
+                worker.admission_queue.release(t1)
+                self.assertEqual(worker.admission_queue.active_count, 1)
+                self.assertEqual(worker.admission_queue.queued_count, 0)
+                worker.active_requests = 1
+                worker._release_request()
+                self.assertEqual(worker.model_state, "loaded")
+                spy_unload.assert_not_called()
+                self.assertFalse(worker.unload_if_idle())
+                with self.assertRaises(GatewayError) as c3:
+                    worker.unload()
+                self.assertEqual((c3.exception.status, c3.exception.code), (409, "model_busy"))
+                with self.assertRaises(GatewayError) as c4:
+                    worker.begin_idle_stop()
+                self.assertEqual((c4.exception.status, c4.exception.code), (409, "model_busy"))
+
+                # Release final ticket (active_count=0, queued_count=0): now release_after_request unloads!
+                worker.admission_queue.release(t2)
+                self.assertEqual(worker.admission_queue.active_count, 0)
+                self.assertEqual(worker.admission_queue.queued_count, 0)
+                worker.active_requests = 1
+                worker._release_request()
+                spy_unload.assert_called_once_with("request_complete")
+
+    def test_default_workers_wire_expected_queue_capacities_behaviorally(self):
+        from mlx_agent.admission_queue import QueueFullError
+        from mlx_agent.jit_serve import ModelWorker, model_fingerprint
+        from mlx_agent.task_serving import TaskModelWorker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            model = root / "model"
+            model.mkdir()
+            (model / "config.json").write_text('{"model_type":"qwen2"}')
+            (model / "weights.safetensors").write_bytes(b"weights")
+            base_cfg = {
+                "model": str(model),
+                "local_path": str(model),
+                "fingerprint": model_fingerprint(model),
+                "max_tokens": 64,
+                "port": 8085,
+                "worker_argv": [sys.executable],
+                "memory_policy": {"keep_loaded": True, "minimum_headroom_gb": 0},
+                "memory_state_dir": str(root / "memory"),
+                "compute_state_dir": str(root / "compute"),
+                "task_state_dir": str(root / "tasks"),
+            }
+            mw = ModelWorker(dict(base_cfg))
+            mw_tickets = [mw.admission_queue.enqueue(f"c{i}") for i in range(4 + 64)]
+            self.assertEqual(mw.admission_queue.active_count, 4)
+            self.assertEqual(mw.admission_queue.queued_count, 64)
+            with self.assertRaises(QueueFullError):
+                mw.admission_queue.enqueue("overflow")
+            mw.admission_queue.close()
+            for t in mw_tickets[:4]:
+                mw.admission_queue.release(t)
+
+            tw = TaskModelWorker(dict(base_cfg))
+            tw_tickets = [tw.admission_queue.enqueue(f"t{i}", payload=f"id-{i}") for i in range(1 + 32)]
+            self.assertEqual(tw.admission_queue.active_count, 1)
+            self.assertEqual(tw.admission_queue.queued_count, 32)
+            with self.assertRaises(QueueFullError):
+                tw.admission_queue.enqueue("overflow")
+            admitted = tw.admission_queue.next_admitted()
+            self.assertIsNotNone(admitted)
+            self.assertEqual(admitted.payload, "id-0")
+            tw.admission_queue.close()
+            tw.admission_queue.release(tw_tickets[0])
 
 
 if __name__ == "__main__":

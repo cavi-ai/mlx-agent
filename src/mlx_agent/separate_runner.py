@@ -2,6 +2,7 @@
 
 import argparse
 import importlib
+import inspect
 import json
 import sys
 import time
@@ -18,13 +19,22 @@ def main(argv=None):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--rest", default=None)
     parser.add_argument("--prompt", default=None)
+    parser.add_argument("--skip-stem", action="store_true")
     arguments = parser.parse_args(argv)
+    if arguments.skip_stem and arguments.rest is None:
+        raise ValueError("--skip-stem requires --rest.")
     port = importlib.import_module(arguments.module)
     started = time.monotonic()
     model = load_model(port.load, arguments.model)
     loaded = time.monotonic()
-    prompt = {} if arguments.prompt is None else {"prompt": arguments.prompt}
-    result = port.generate(model, arguments.audio, arguments.out, arguments.rest, **prompt)
+    options = {}
+    if arguments.prompt is not None:
+        options["prompt"] = arguments.prompt
+    if arguments.skip_stem:
+        params = inspect.signature(port.generate).parameters
+        if "skip_stem" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            options["skip_stem"] = True
+    result = port.generate(model, arguments.audio, arguments.out, arguments.rest, **options)
     result["load_seconds"] = round(loaded - started, 3)
     result["seconds"] = round(time.monotonic() - started, 3)
     print(json.dumps(result), flush=True)

@@ -113,6 +113,7 @@ def worker_config(plan, *, control_token, state_path, log_path=None, config_path
                 config[key] = plan[key]
     for key in (
         "jit", "prefill_kernel", "decode_profile", "vision_profile", "ssd_moe_profile", "shared_prefix_cache",
+        "prefix_cache",
         "splash_model_dir", "splash_model_fingerprint", "splash_draft_model", "splash_draft_fingerprint",
         "splash_launcher", "splash_runtime_fingerprint", "splash_project_cache_dir",
         "strata_memory_estimate_bytes", "strata_memory_growth_bytes",

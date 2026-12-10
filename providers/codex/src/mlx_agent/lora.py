@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import signal
 import stat
@@ -29,6 +30,36 @@ ITERS_MIN, ITERS_MAX, ITERS_DEFAULT = 1, 100000, 1000
 BATCH_MIN, BATCH_MAX, BATCH_DEFAULT = 1, 64, 4
 LR_MIN, LR_MAX, LR_DEFAULT = 1e-6, 1e-2, 1e-5
 LAYERS_MIN, LAYERS_MAX, LAYERS_DEFAULT = -1, 128, 16
+LORA_RANK_MIN, LORA_RANK_MAX = 1, 256
+LORA_ALPHA_DEFAULT_RANK = 8
+MAX_SEQ_LENGTH_MIN, MAX_SEQ_LENGTH_MAX = 64, 131072
+ALLOWED_LORA_KEYS = frozenset({
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "self_attn.qkv_proj",
+    "self_attn.q_a_proj",
+    "self_attn.q_b_proj",
+    "self_attn.kv_a_proj_with_mqa",
+    "self_attn.kv_b_proj",
+    "mlp.gate_proj",
+    "mlp.up_proj",
+    "mlp.down_proj",
+    "mlp.gate_up_proj",
+    "mlp.fc1",
+    "mlp.fc2",
+    "mlp.w1",
+    "mlp.w2",
+    "mlp.w3",
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+})
 MAX_DATASET_LINES = 10000
 MAX_DATASET_BYTES = 64 * 1024 * 1024
 MAX_RECORD_BYTES = 1024 * 1024
@@ -242,7 +273,58 @@ def _validate_record(record, name, line, mask_prompt):
     raise LoraError("dataset_invalid", location + " needs a supported training format.", formats)
 
 
-def _validate_hyperparameters(iters, batch_size, learning_rate, num_layers):
+def _normalize_lora_keys(lora_keys):
+    if lora_keys is None:
+        return None
+    if isinstance(lora_keys, str):
+        raw_keys = [item.strip() for item in lora_keys.split(",")]
+    elif isinstance(lora_keys, (list, tuple)):
+        if any(not isinstance(item, str) for item in lora_keys):
+            raise LoraError(
+                "invalid_arguments",
+                "lora-keys entries must be module name strings.",
+                "Pass allowlisted module names via --lora-keys.",
+            )
+        raw_keys = [item.strip() for item in lora_keys]
+    else:
+        raise LoraError(
+            "invalid_arguments",
+            "lora-keys must be a comma-separated string or list of module names.",
+            "Pass allowlisted module names via --lora-keys.",
+        )
+    if not raw_keys or any(not item for item in raw_keys):
+        raise LoraError(
+            "invalid_arguments",
+            "lora-keys must contain at least one non-empty module name.",
+            "Pass allowlisted module names via --lora-keys.",
+        )
+    normalized = []
+    seen = set()
+    for item in raw_keys:
+        if item not in ALLOWED_LORA_KEYS:
+            raise LoraError(
+                "invalid_arguments",
+                "lora-keys contains an unsupported module name: {0}".format(item),
+                "Choose module names from the supported LoRA target allowlist.",
+            )
+        if item not in seen:
+            seen.add(item)
+            normalized.append(item)
+    return normalized
+
+
+def _validate_hyperparameters(
+    iters,
+    batch_size,
+    learning_rate,
+    num_layers,
+    *,
+    lora_rank=None,
+    lora_alpha=None,
+    lora_keys=None,
+    grad_checkpoint=False,
+    max_seq_length=None,
+):
     if not isinstance(iters, int) or isinstance(iters, bool) or not ITERS_MIN <= iters <= ITERS_MAX:
         raise LoraError(
             "invalid_arguments",
@@ -271,6 +353,39 @@ def _validate_hyperparameters(iters, batch_size, learning_rate, num_layers):
             "num-layers must be between {0} and {1}.".format(LAYERS_MIN, LAYERS_MAX),
             "Pass a bounded --num-layers value (-1 trains all layers).",
         )
+    if lora_rank is not None:
+        if type(lora_rank) is not int or not LORA_RANK_MIN <= lora_rank <= LORA_RANK_MAX:
+            raise LoraError(
+                "invalid_arguments",
+                "lora-rank must be between {0} and {1}.".format(LORA_RANK_MIN, LORA_RANK_MAX),
+                "Pass a bounded --lora-rank integer.",
+            )
+    if lora_alpha is not None:
+        if (
+            not isinstance(lora_alpha, (int, float))
+            or isinstance(lora_alpha, bool)
+            or not math.isfinite(float(lora_alpha))
+            or float(lora_alpha) <= 0
+        ):
+            raise LoraError(
+                "invalid_arguments",
+                "lora-alpha must be a finite number greater than 0.",
+                "Pass a positive --lora-alpha value.",
+            )
+    if type(grad_checkpoint) is not bool:
+        raise LoraError(
+            "invalid_arguments",
+            "grad-checkpoint must be a boolean flag.",
+            "Pass --grad-checkpoint as a flag.",
+        )
+    if max_seq_length is not None:
+        if type(max_seq_length) is not int or not MAX_SEQ_LENGTH_MIN <= max_seq_length <= MAX_SEQ_LENGTH_MAX:
+            raise LoraError(
+                "invalid_arguments",
+                "max-seq-length must be between {0} and {1}.".format(MAX_SEQ_LENGTH_MIN, MAX_SEQ_LENGTH_MAX),
+                "Pass a bounded --max-seq-length integer.",
+            )
+    return _normalize_lora_keys(lora_keys)
 
 
 def _training_base_identity(snapshot):
@@ -300,7 +415,9 @@ def _training_base_identity(snapshot):
 
 
 def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
-              learning_rate=LR_DEFAULT, num_layers=LAYERS_DEFAULT, out=None, hf_cache=None, *, mask_prompt=False):
+              learning_rate=LR_DEFAULT, num_layers=LAYERS_DEFAULT, out=None, hf_cache=None, *,
+              mask_prompt=False, lora_rank=None, lora_alpha=None, lora_keys=None,
+              grad_checkpoint=False, max_seq_length=None):
     """Validate inputs and render the exact training plan; side-effect free."""
     if not isinstance(repo, str) or not _MODEL.fullmatch(repo):
         raise LoraError(
@@ -308,7 +425,17 @@ def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
             "lora requires a safe publisher/model base identifier.",
             "Pass --repo as publisher/model exactly as it appears in the Hugging Face cache.",
         )
-    _validate_hyperparameters(iters, batch_size, learning_rate, num_layers)
+    normalized_keys = _validate_hyperparameters(
+        iters,
+        batch_size,
+        learning_rate,
+        num_layers,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        lora_keys=lora_keys,
+        grad_checkpoint=grad_checkpoint,
+        max_seq_length=max_seq_length,
+    )
     dataset = validate_dataset(data, mask_prompt=mask_prompt)
     if not dataset["valid_lines"]:
         raise LoraError(
@@ -328,6 +455,14 @@ def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
     if out is None:
         out = "{0}-lora".format(repo.split("/", 1)[1])
     out = str(Path(out).expanduser().absolute())
+    lora_parameters = {}
+    if lora_rank is not None:
+        lora_parameters["rank"] = lora_rank
+    if lora_alpha is not None:
+        rank_for_scale = lora_rank if lora_rank is not None else LORA_ALPHA_DEFAULT_RANK
+        lora_parameters["scale"] = float(lora_alpha) / float(rank_for_scale)
+    if normalized_keys is not None:
+        lora_parameters["keys"] = list(normalized_keys)
     plan = {
         "repo": repo,
         "base_identity": base,
@@ -337,6 +472,7 @@ def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
         "learning_rate": float(learning_rate),
         "num_layers": num_layers,
         "mask_prompt": mask_prompt,
+        "grad_checkpoint": grad_checkpoint,
         "out": str(out),
         "dataset": dataset,
         "argv": [
@@ -351,8 +487,22 @@ def plan_lora(repo, data, iters=ITERS_DEFAULT, batch_size=BATCH_DEFAULT,
             "--adapter-path", str(out),
         ],
     }
+    if lora_rank is not None:
+        plan["lora_rank"] = lora_rank
+    if lora_alpha is not None:
+        plan["lora_alpha"] = float(lora_alpha)
+    if normalized_keys is not None:
+        plan["lora_keys"] = list(normalized_keys)
+    if max_seq_length is not None:
+        plan["max_seq_length"] = max_seq_length
+    if lora_parameters:
+        plan["lora_config"] = {"lora_parameters": lora_parameters}
     if mask_prompt:
         plan["argv"].append("--mask-prompt")
+    if grad_checkpoint:
+        plan["argv"].append("--grad-checkpoint")
+    if max_seq_length is not None:
+        plan["argv"].extend(["--max-seq-length", str(max_seq_length)])
     canonical = json.dumps(
         {key: plan[key] for key in sorted(plan) if key != "preview_hash"},
         sort_keys=True, separators=(",", ":"),
@@ -449,6 +599,12 @@ def start_lora(plan, receipts_dir=None, confirm=False, preview_hash=None,
     argv[argv.index("--data") + 1] = str(dataset_root)
     if plan.get("base_identity"):
         argv[argv.index("--model") + 1] = plan["base_identity"]["path"]
+    lora_config_path = None
+    if plan.get("lora_config"):
+        lora_config_path = root / (name + ".lora-config.json")
+        lora_config_path.write_text(json.dumps(plan["lora_config"], sort_keys=True, indent=2), encoding="utf-8")
+        lora_config_path.chmod(0o600)
+        argv.extend(["-c", str(lora_config_path)])
     training_argv = list(argv)
     if native_spawn:
         argv = [sys.executable, str(Path(__file__).with_name("training_runner.py")), "--result", str(result_path), "--", *argv]
@@ -461,6 +617,7 @@ def start_lora(plan, receipts_dir=None, confirm=False, preview_hash=None,
         "dataset_snapshot": str(dataset_root),
         "base_identity": plan.get("base_identity"),
         "result_path": str(result_path),
+        **({"lora_config_path": str(lora_config_path)} if lora_config_path is not None else {}),
         "repo": plan["repo"],
         "data": plan["data"],
         "iters": plan["iters"],

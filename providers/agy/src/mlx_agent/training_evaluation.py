@@ -41,15 +41,79 @@ def validate_suite(value):
     if not isinstance(prompts, list) or not 1 <= len(prompts) <= 16:
         raise ValueError("An evaluation suite must contain 1..16 prompts.")
     identities = set()
+    allowed_optional = {"expected_label", "label"}
     for entry in prompts:
-        if not isinstance(entry, dict) or set(entry) != {"id", "text", "max_tokens"}:
+        if not isinstance(entry, dict):
+            raise ValueError("Evaluation entries support id, text and max_tokens only.")
+        keys = set(entry)
+        if not {"id", "text", "max_tokens"} <= keys or not keys <= ({"id", "text", "max_tokens"} | allowed_optional):
+            raise ValueError("Evaluation entries support id, text and max_tokens only.")
+        if "expected_label" in entry and "label" in entry:
             raise ValueError("Evaluation entries support id, text and max_tokens only.")
         identity = entry["id"]
         if not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity) or identity in identities:
             raise ValueError("Evaluation prompt ids must be valid and unique.")
         identities.add(identity)
         _prompt(entry["text"], entry["max_tokens"])
+        for label_key in ("expected_label", "label"):
+            if label_key in entry:
+                label = entry[label_key]
+                if not isinstance(label, str) or not label.strip() or len(label) > 200 or any(ord(c) < 32 for c in label):
+                    raise ValueError("Evaluation label must contain 1..200 characters without controls.")
     return copy.deepcopy(value)
+
+
+def _normalize_label(text):
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    first_line = stripped.splitlines()[0].strip()
+    return first_line.lower()
+
+
+def compute_classification_metrics(expected_labels, predicted_labels, *, normalize=True):
+    """Compute automated accuracy, macro-F1, and per-label metrics for classification outputs."""
+    if not isinstance(expected_labels, (list, tuple)) or not isinstance(predicted_labels, (list, tuple)):
+        raise ValueError("Expected and predicted labels must be sequences.")
+    if not expected_labels or len(expected_labels) != len(predicted_labels):
+        raise ValueError("Expected and predicted labels must be non-empty and equal length.")
+    if any(not isinstance(item, str) for item in expected_labels) or any(not isinstance(item, str) for item in predicted_labels):
+        raise ValueError("Expected and predicted labels must be strings.")
+
+    transform = _normalize_label if normalize else (lambda s: s)
+    pairs = [(transform(exp), transform(pred)) for exp, pred in zip(expected_labels, predicted_labels)]
+    classes = sorted({exp for exp, _ in pairs})
+    class_set = set(classes)
+    total = len(pairs)
+    correct = sum(1 for exp, pred in pairs if exp == pred)
+    out_of_label = sum(1 for _, pred in pairs if pred not in class_set)
+    per_label = {}
+    for label in classes:
+        tp = sum(1 for exp, pred in pairs if exp == label and pred == label)
+        fp = sum(1 for exp, pred in pairs if exp != label and pred == label)
+        fn = sum(1 for exp, pred in pairs if exp == label and pred != label)
+        support = sum(1 for exp, _ in pairs if exp == label)
+        precision = (tp / (tp + fp)) if (tp + fp) > 0 else 0.0
+        recall = (tp / (tp + fn)) if (tp + fn) > 0 else 0.0
+        f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+        per_label[label] = {
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            "support": support,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+        }
+    macro_f1 = sum(item["f1"] for item in per_label.values()) / len(per_label)
+    return {
+        "total": total,
+        "correct": correct,
+        "accuracy": correct / total,
+        "macro_f1": macro_f1,
+        "per_label": per_label,
+        "out_of_label_predictions": out_of_label,
+    }
 
 
 def preview(receipt_path, prompt=None, max_tokens=128, prompt_suite=None):
@@ -142,21 +206,24 @@ def run(database, artifacts, request, generate=None):
             file = folder / "plan.json"
             file.write_text(json.dumps(plan))
             outputs = {}
-            for variant in ("baseline", "adapter"):
-                if generate is not None:
+            if generate is not None:
+                for variant in ("baseline", "adapter"):
                     outputs[variant] = generate(plan, variant)
-                    continue
-                destination = folder / (variant + ".json")
+            else:
+                destination = folder / "paired.json"
                 environment = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
                 result = _run_child([sys.executable, "-m", "mlx_agent.training_eval_runtime",
-                                     str(file), variant, str(destination)], environment, timeout=900,
+                                     str(file), "both", str(destination)], environment, timeout=900,
                                     pass_fds=(lease.descriptor,))
                 if result.returncode != 0:
                     raise ValueError("Local evaluation failed: " + result.stderr[-2048:])
                 if not destination.is_file() or destination.stat().st_size > 1024 * 1024:
                     raise ValueError("Evaluation produced no bounded output.")
                 output = json.loads(destination.read_text())
-                outputs[variant] = output["samples"] if "prompt_suite" in plan else output["text"]
+                if not isinstance(output, dict) or "baseline" not in output or "adapter" not in output:
+                    raise ValueError("Evaluation produced incomplete paired output.")
+                outputs["baseline"] = output["baseline"]
+                outputs["adapter"] = output["adapter"]
             if preview(request["receipt"], request.get("prompt"), request.get("max_tokens", 128), request.get("prompt_suite")) != plan:
                 raise ValueError("Evaluation inputs changed during generation; no result was accepted.")
         if "prompt_suite" in plan:
@@ -168,10 +235,38 @@ def run(database, artifacts, request, generate=None):
                     or not isinstance(value.get("text"), str) or not value["text"].strip()
                     for entry, value in zip(prompts, values)):
                     raise ValueError("Evaluation did not return every paired prompt in order.")
-            samples = [{"id": entry["id"], "prompt": entry["text"], "max_tokens": entry["max_tokens"],
-                        "outputs": {variant: outputs[variant][index]["text"] for variant in outputs}}
-                       for index, entry in enumerate(prompts)]
+            samples = []
+            labeled_expected = []
+            labeled_baseline = []
+            labeled_adapter = []
+            for index, entry in enumerate(prompts):
+                sample = {
+                    "id": entry["id"],
+                    "prompt": entry["text"],
+                    "max_tokens": entry["max_tokens"],
+                    "outputs": {variant: outputs[variant][index]["text"] for variant in outputs},
+                }
+                expected = entry.get("expected_label") if "expected_label" in entry else entry.get("label")
+                if expected is not None:
+                    sample["expected_label"] = expected
+                    labeled_expected.append(expected)
+                    labeled_baseline.append(outputs["baseline"][index]["text"])
+                    labeled_adapter.append(outputs["adapter"][index]["text"])
+                samples.append(sample)
             report = {**plan, "samples": samples, "judgment": None}
+            if labeled_expected:
+                baseline_metrics = compute_classification_metrics(labeled_expected, labeled_baseline)
+                adapter_metrics = compute_classification_metrics(labeled_expected, labeled_adapter)
+                report["metrics"] = {
+                    "baseline": baseline_metrics,
+                    "adapter": adapter_metrics,
+                    "delta": {
+                        "accuracy": adapter_metrics["accuracy"] - baseline_metrics["accuracy"],
+                        "macro_f1": adapter_metrics["macro_f1"] - baseline_metrics["macro_f1"],
+                    },
+                    "labeled_samples": len(labeled_expected),
+                    "total_samples": len(samples),
+                }
         else:
             if any(not isinstance(text, str) or not text.strip() for text in outputs.values()):
                 raise ValueError("Evaluation returned an empty response.")

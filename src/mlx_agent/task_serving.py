@@ -427,17 +427,19 @@ class TaskModelWorker(ModelWorker):
                 self.condition.notify_all()
 
     def _drain_loop(self):
+        stopped = False
         try:
             while True:
-                if self.closed:
-                    self._drain_admitted_on_close()
-                    return
-                ticket = self.admission_queue.next_admitted()
-                if ticket is None:
-                    with self.condition:
-                        ticket = self.admission_queue.next_admitted()
-                        if ticket is None:
-                            return
+                with self.condition:
+                    if self.closed:
+                        return
+                    ticket = self.admission_queue.next_admitted()
+                    if ticket is None:
+                        # Publish the empty decision before a submitter can rely on this worker.
+                        self._worker_running = False
+                        stopped = True
+                        self.condition.notify_all()
+                        return
                 identifier = ticket.payload
                 executed = False
                 try:
@@ -474,11 +476,12 @@ class TaskModelWorker(ModelWorker):
                                     self.activity_revision += 1
                         self._signal_task_done(identifier)
         finally:
-            if self.closed:
-                self._drain_admitted_on_close()
-            with self.condition:
-                self._worker_running = False
-                self.condition.notify_all()
+            if not stopped:
+                if self.closed:
+                    self._drain_admitted_on_close()
+                with self.condition:
+                    self._worker_running = False
+                    self.condition.notify_all()
 
     def submit(self, body, caller='default'):
         if set(body) != {'kind', 'parameters'} or body['kind'] not in self.config['task_kinds']:

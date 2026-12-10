@@ -64,7 +64,38 @@ def _layer_norm(x, eps=1e-6):
     return mx.fast.layer_norm(x.astype(mx.float32), None, None, eps).astype(x.dtype)
 
 
-def _block(w, name, x, mod, context, cos, sin, heads, proj=None):
+def _cross_keys_values(w, cross, context, heads, head_dim):
+    batch = context.shape[0]
+    kv = w.linear(cross + ".to_kv", context).reshape(batch, -1, 2, heads, head_dim)
+    k, v = (value.squeeze(2).transpose(0, 2, 1, 3) for value in mx.split(kv, 2, axis=2))
+    k = _head_norm(k, w[cross + ".k_rms_norm.gamma"])
+    return k, v
+
+
+class _CrossAttentionCache:
+    """Cache static DINOv3 cross-attention K/V (with k_rms_norm) for one flow model and conditioning input."""
+
+    def __init__(self, weights, context):
+        self.weights, self.context = weights, context
+        self.values = {}
+        self._typed = {}
+
+    def get(self, w, cross, context, dtype, heads, head_dim):
+        if w is not self.weights or context is not self.context:
+            raise ValueError("Cross-attention cache belongs to another conditioning input.")
+        key = (cross, dtype, heads, head_dim)
+        if key not in self.values:
+            typed = self._typed.get(dtype)
+            if typed is None:
+                typed = context.astype(dtype)
+                self._typed[dtype] = typed
+            k, v = _cross_keys_values(w, cross, typed, heads, head_dim)
+            mx.eval(k, v)
+            self.values[key] = (k, v)
+        return self.values[key]
+
+
+def _block(w, name, x, mod, context, cos, sin, heads, proj=None, context_cache=None, raw_context=None, dtype=None):
     """One shared-modulation block; with ``proj``, per-token image features add to the cross-attention output."""
     batch, tokens, channels = x.shape
     cross = name + (".cross_attn" if proj is None else ".cross_attn.cross_attn_block")
@@ -81,10 +112,11 @@ def _block(w, name, x, mod, context, cos, sin, heads, proj=None):
     x = x + h * gate_msa[:, None]
     h = w.norm(name + ".norm2", x, 1e-6)
     q = w.linear(cross + ".to_q", h).reshape(batch, tokens, heads, head_dim).transpose(0, 2, 1, 3)
-    kv = w.linear(cross + ".to_kv", context).reshape(batch, -1, 2, heads, head_dim)
-    k, v = (value.squeeze(2).transpose(0, 2, 1, 3) for value in mx.split(kv, 2, axis=2))
+    if context_cache is not None:
+        k, v = context_cache.get(w, cross, raw_context, dtype, heads, head_dim)
+    else:
+        k, v = _cross_keys_values(w, cross, context, heads, head_dim)
     q = _head_norm(q, w[cross + ".q_rms_norm.gamma"])
-    k = _head_norm(k, w[cross + ".k_rms_norm.gamma"])
     h = mx.fast.scaled_dot_product_attention(q, k, v, scale=head_dim ** -0.5)
     h = w.linear(cross + ".to_out", h.transpose(0, 2, 1, 3).reshape(batch, tokens, channels))
     if proj is not None:
@@ -95,7 +127,7 @@ def _block(w, name, x, mod, context, cos, sin, heads, proj=None):
     return x + h * gate_mlp[:, None]
 
 
-def velocity(w, config, x, t, context, rope, proj=None):
+def velocity(w, config, x, t, context, rope, proj=None, context_cache=None):
     """Predicted flow velocity for tokens ``x`` (B, N, in) at timesteps ``t`` (B,) given image tokens ``context``
     and, for projection-conditioned models, image features ``proj`` (B, N, P) aligned with the tokens.
     TRELLIS.2 blocks run in the configured dtype; input, timestep and output layers stay float32."""
@@ -106,10 +138,11 @@ def velocity(w, config, x, t, context, rope, proj=None):
     mod = w.linear("t_embedder.mlp.0", timestep_embedding(t))
     mod = w.linear("t_embedder.mlp.2", nn.silu(mod))
     mod = w.linear("adaLN_modulation.1", nn.silu(mod)).astype(dtype)
-    context = context.astype(dtype)
+    typed_context = None if context_cache is not None else context.astype(dtype)
     proj = None if proj is None else proj.astype(dtype)
     for index in range(config["num_blocks"]):
-        h = _block(w, "blocks.{0}".format(index), h, mod, context, cos, sin, config["num_heads"], proj)
+        h = _block(w, "blocks.{0}".format(index), h, mod, typed_context, cos, sin, config["num_heads"], proj,
+                   context_cache=context_cache, raw_context=context, dtype=dtype)
     return w.linear("out_layer", _layer_norm(h.astype(mx.float32), 1e-5))
 
 
@@ -139,17 +172,32 @@ def sample(w, config, noise, cond, neg_cond, rope, steps, guidance_strength, gui
     views = list(cond) if isinstance(cond, (list, tuple)) else [cond]
     x = noise
     both_proj = None if proj is None else mx.concatenate([proj, mx.zeros_like(proj)], axis=0)
+    guided_caches, unguided_caches = {}, {}
     for index, (t, t_prev) in enumerate(schedule(steps, rescale_t)):
-        cond = views[index % len(views)]
+        view_index = index % len(views)
+        view = views[view_index]
         guided = guidance_strength != 1 and guidance_interval[0] <= t <= guidance_interval[1]
+        if guided_caches and t < guidance_interval[0]:
+            guided_caches.clear()
         inputs = x if extra is None else mx.concatenate([x, extra], axis=-1)
         if guided:
+            pair = guided_caches.get(view_index)
+            if pair is None:
+                both_cond = mx.concatenate([view, neg_cond], axis=0)
+                pair = (both_cond, _CrossAttentionCache(w, both_cond))
+                guided_caches[view_index] = pair
+            both_cond, cache = pair
             both = velocity(w, config, mx.concatenate([inputs, inputs], axis=0),
                             mx.array([1000 * t, 1000 * t], dtype=mx.float32),
-                            mx.concatenate([cond, neg_cond], axis=0), rope, both_proj)
+                            both_cond, rope, both_proj, context_cache=cache)
             v = _guided(x, t, both[:1], both[1:], guidance_strength, guidance_rescale)
         else:
-            v = velocity(w, config, inputs, mx.array([1000 * t], dtype=mx.float32), cond, rope, proj)
+            cache = unguided_caches.get(view_index)
+            if cache is None:
+                cache = _CrossAttentionCache(w, view)
+                unguided_caches[view_index] = cache
+            v = velocity(w, config, inputs, mx.array([1000 * t], dtype=mx.float32), view, rope, proj,
+                         context_cache=cache)
         x = x - (t - t_prev) * v
         mx.eval(x)
     return x

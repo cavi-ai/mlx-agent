@@ -469,7 +469,7 @@ class ClassificationPortTests(unittest.TestCase):
         self.assertEqual(conversion_bits("wan", "mlx-video", self.manifests), [4, 8])
         self.assertEqual(conversion_bits("qwen2", "mlx-lm", self.manifests), [2, 3, 4, 5, 6, 8, 16, 32])
         self.assertEqual(conversion_bits("qwen2_vl", "mlx-vlm", self.manifests), [4, 5, 6, 8])
-        self.assertEqual(conversion_bits("triposg", "mlx-3d", self.manifests), [8, 32])
+        self.assertEqual(conversion_bits("triposg", "mlx-3d", self.manifests), [4, 8, 16, 32])
 
 
 TRELLIS2_FILES = [
@@ -519,10 +519,10 @@ class MeshPortTests(unittest.TestCase):
         self.assertIsNone(port_for_files([name for name in TRELLIS2_FILES if name != "texturing_pipeline.json"], self.manifests))
         self.assertIsNone(port_for_files([name for name in PIXAL3D_FILES if "ss_dec" not in name], self.manifests))
         registries = load_registries(self.manifests, root=Path(self.directory.name), find_spec=lambda name: None)
-        for port in ("trellis2", "pixal3d"):
+        for port, bits in (("trellis2", [4, 8, 16, 32]), ("pixal3d", [8, 32])):
             with self.subTest(port=port):
                 self.assertEqual(port_converter(port, "mlx-3d", self.manifests), "mlx.mlx_agent_ports.{0}.convert".format(port))
-                self.assertEqual(conversion_bits(port, "mlx-3d", self.manifests), [8, 32])
+                self.assertEqual(conversion_bits(port, "mlx-3d", self.manifests), bits)
                 self.assertEqual([(hit["backend"], hit["category"]) for hit in lookup(port, self.manifests, registries)],
                                  [("mlx-3d", "mesh_generation")])
 

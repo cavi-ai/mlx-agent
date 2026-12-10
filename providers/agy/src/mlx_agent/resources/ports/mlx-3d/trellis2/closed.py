@@ -1,12 +1,15 @@
 """A closed, outward-facing solid around a dual-grid mesh, which is open, unoriented and non-manifold."""
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 
 PAD = 3
 OCCUPANCY_KEY_MIN_ROWS = 65536
+DEFAULT_FIELD_CACHE_MAX_BYTES = 1 << 30
+HIGH_RAM_THRESHOLD_BYTES = 64 << 30
 
 
 def _unique_occupancy(rows):
@@ -41,7 +44,28 @@ def _expanded_occupancy(occupied):
     return ndimage.maximum_filter(occupied, size=5, mode="constant", cval=0)
 
 
-def reconstruction_settings(mesh=None):
+def _host_memory_bytes():
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return int(pages * page_size)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return 0
+
+
+def dynamic_field_cache_bytes(base_bytes, max_bytes=DEFAULT_FIELD_CACHE_MAX_BYTES, host_ram_bytes=None):
+    """Scale field_cache_bytes up to max_bytes (1 GiB) on >=64 GB hosts; keep base_bytes on smaller hosts."""
+    ram = _host_memory_bytes() if host_ram_bytes is None else host_ram_bytes
+    if ram >= HIGH_RAM_THRESHOLD_BYTES:
+        return max(base_bytes, max_bytes)
+    if ram >= 32 << 30:
+        return max(base_bytes, min(max_bytes, 256 << 20))
+    return base_bytes
+
+
+def reconstruction_settings(mesh=None, *, dynamic=False, host_ram_bytes=None):
     defaults = json.loads(Path(__file__).with_name("reconstruction.json").read_text(encoding="utf-8"))
     settings = {}
     for key, minimum in (("field_cache_bytes", 0), ("projection_budget_bytes", 1)):
@@ -49,6 +73,14 @@ def reconstruction_settings(mesh=None):
         if type(value) is not int or value < minimum:
             raise ValueError(f"mesh.{key} must be an integer of at least {minimum} bytes.")
         settings[key] = value
+    if dynamic:
+        has_override = isinstance(mesh, dict) and "field_cache_bytes" in mesh and mesh["field_cache_bytes"] != defaults["field_cache_bytes"]
+        if not has_override:
+            max_default = defaults.get("field_cache_max_bytes", DEFAULT_FIELD_CACHE_MAX_BYTES)
+            max_bytes = mesh.get("field_cache_max_bytes", max_default) if isinstance(mesh, dict) else max_default
+            if type(max_bytes) is not int or max_bytes < 0:
+                raise ValueError("mesh.field_cache_max_bytes must be an integer of at least 0 bytes.")
+            settings["field_cache_bytes"] = dynamic_field_cache_bytes(settings["field_cache_bytes"], max_bytes, host_ram_bytes)
     return settings
 
 
@@ -62,7 +94,7 @@ def closed_surface(vertices, faces, grid, band=0.75, *, mesh=None):
     from skimage.measure import marching_cubes
     from itertools import product
 
-    settings = reconstruction_settings(mesh)
+    settings = reconstruction_settings(mesh, dynamic=True)
     cache_budget = settings["field_cache_bytes"]
     projection_budget = settings["projection_budget_bytes"]
     triangles = np.asarray(faces, dtype=np.int64)

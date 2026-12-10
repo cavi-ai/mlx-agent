@@ -16,13 +16,18 @@ POLL_SECONDS = 0.5
 DEFAULT_QUEUE_TIMEOUT_SECONDS = 600
 # convert verb -> (task kind, CLI argument names that are task parameters)
 VERBS = {
-    "speak": ("speak", ("text", "voice", "speed", "lang_code")),
+    "speak": ("speak", ("text", "voice", "speed", "lang_code", "ref_audio", "ref_text",
+                        "instruct", "temperature", "top_p", "seed")),
     "music": ("music_generation", ("caption", "lyrics", "duration", "steps", "seed", "bpm", "time_signature",
-                                   "reference", "key", "keep_caption")),
+                                   "reference", "key", "keep_caption", "guidance", "shift", "planner_mode",
+                                   "planner_temp", "language", "lora", "task", "source", "cover_strength",
+                                   "repaint_start", "repaint_end", "tracks")),
     "generate": ("image_generation", ("prompt", "width", "height", "steps", "seed")),
     "video": ("video_generation", ("prompt", "width", "height", "frames", "steps", "seed", "fps", "denoiser_cache",
                                    "cache_memory_mib", "image", "audio", "audio_start")),
-    "mesh": ("mesh_generation", ("steps", "seed", "resolution", "guidance", "max_faces", "denoiser_cache", "cache_memory_mib")),
+    "mesh": ("mesh_generation", ("steps", "seed", "resolution", "guidance", "max_faces", "denoiser_cache",
+                                 "cache_memory_mib", "ss_steps", "slat_steps", "tex_steps", "ss_guidance",
+                                 "slat_guidance", "tex_guidance", "no_texture", "decimate_aggression")),
 }
 REMEDIATION = {
     "model_busy": "The served model is running another job; wait for it to finish and retry.",
@@ -32,10 +37,10 @@ REMEDIATION = {
 
 def execution_limit(kind):
     """Seconds an endpoint lets one job of this kind run: its backend runner's default timeout."""
-    from . import describe, generate, mesh, music, speak, video
+    from . import describe, generate, mesh, music, separate, speak, transcribe, video
     modules = {"speak": speak, "music_generation": music, "image_generation": generate,
                "video_generation": video, "image_understanding": describe, "video_understanding": describe,
-               "mesh_generation": mesh}
+               "mesh_generation": mesh, "source_separation": separate, "transcribe": transcribe}
     return modules[kind].DEFAULT_TIMEOUT_SECONDS
 
 
@@ -49,19 +54,28 @@ def request(verb, arguments):
         kind = media + "_understanding"
     elif verb == "mesh":
         kind, names = VERBS[verb]
-        parameters = {name: getattr(arguments, name) for name in names}
+        parameters = {name: getattr(arguments, name, None) for name in names}
+        if not parameters.get("no_texture"):
+            parameters.pop("no_texture", None)
         parameters["image_path"] = str(Path(arguments.image).expanduser().absolute())
-        if arguments.view:
+        if getattr(arguments, "view", None):
             parameters["views"] = [str(Path(path).expanduser().absolute()) for path in arguments.view]
-        if arguments.guide is not None:
+        if getattr(arguments, "guide", None) is not None:
             parameters["guide"] = str(Path(arguments.guide).expanduser().absolute())
-        if arguments.bbox is not None:
+        if getattr(arguments, "bbox", None) is not None:
             parameters["bbox"] = list(arguments.bbox)
     else:
         kind, names = VERBS[verb]
-        parameters = {name: getattr(arguments, name) for name in names}
-        if verb == "music" and not parameters["keep_caption"]:
-            del parameters["keep_caption"]
+        parameters = {name: getattr(arguments, name, None) for name in names}
+        if verb == "music":
+            if not parameters.get("keep_caption"):
+                parameters.pop("keep_caption", None)
+            if parameters.get("task") == "text2music":
+                parameters.pop("task", None)
+            if parameters.get("tracks") is None:
+                cli_tracks = getattr(arguments, "track", None)
+                if cli_tracks:
+                    parameters["tracks"] = list(cli_tracks)
         if verb == "video":
             for name in ("image", "audio"):
                 if parameters[name] is not None:

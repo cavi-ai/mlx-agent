@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .backends import backend_python, is_installed, load_manifests, load_registries, lookup
 from .inference_runner import InferenceError, RunnerContract, invoke
-from .media_settings import supports_adaptive_reuse
+from .media_settings import supports_adaptive_reuse, supports_per_stage_controls
 
 MESH_SCHEMA = "mesh/1"
 DEFAULT_TIMEOUT_SECONDS = 3600
@@ -23,6 +23,7 @@ RESOLUTIONS = (32, 64, 128, 256, 512)
 DEFAULTS = {"steps": 50, "resolution": 512, "guidance": 7.0}
 MAX_FACES_RANGE = (1000, 10_000_000)
 RESOLUTION_RANGE = (16, 4096)
+DECIMATE_AGGRESSION_RANGE = (1, 10)
 # The smallest bbox side keeps at least two voxels of the 32³ sparse structure.
 MAX_BOX_RATIO = 16
 # A centered GLB stores half of each extent as a float32 coordinate.
@@ -63,7 +64,8 @@ def _choices(values):
 
 def plan_mesh(model_path, image, out, steps=None, seed=42, resolution=None, guidance=None, max_faces=500_000,
               manifests=None, registries=None, root=None, denoiser_cache='off', cache_memory_mib=256, views=(),
-              guide=None, bbox=None):
+              guide=None, bbox=None, ss_steps=None, slat_steps=None, tex_steps=None,
+              ss_guidance=None, slat_guidance=None, tex_guidance=None, no_texture=False, decimate_aggression=None):
     """The backend run for one image, plus TRELLIS.2's extra ``views``, ``guide`` mesh and ``bbox`` sizes; unset
     steps, resolution and guidance take the model's own defaults."""
     model, image, target = (Path(value).expanduser().absolute() for value in (model_path, image, out))
@@ -81,8 +83,18 @@ def plan_mesh(model_path, image, out, steps=None, seed=42, resolution=None, guid
     guidance = defaults["guidance"] if guidance is None else guidance
     if not image.is_file() or image.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
         raise MeshError("invalid_arguments", "--image must be an existing PNG, JPEG or WebP file.", "Select an input image.")
+    if type(no_texture) is not bool:
+        raise MeshError("invalid_arguments", "--no-texture must be a boolean.", "Pass --no-texture or omit it.")
     if (views or guide is not None or bbox is not None) and config.get("model_type") != "trellis2":
         raise MeshError("invalid_arguments", "--view, --guide and --bbox require a TRELLIS.2 model.",
+                        "Drop them for this model.")
+    has_stage_controls = (any(value is not None for value in (ss_steps, slat_steps, tex_steps,
+                                                             ss_guidance, slat_guidance, tex_guidance,
+                                                             decimate_aggression))
+                          or no_texture)
+    if has_stage_controls and not supports_per_stage_controls(config):
+        raise MeshError("invalid_arguments",
+                        "Per-stage steps/guidance, --no-texture and --decimate-aggression require a TRELLIS.2 model.",
                         "Drop them for this model.")
     if bbox is not None:
         try:
@@ -97,7 +109,28 @@ def plan_mesh(model_path, image, out, steps=None, seed=42, resolution=None, guid
         raise MeshError("invalid_arguments", "--out must be a new .glb path in an existing directory.", "Choose a new output path.")
     if type(steps) is not int or not 1 <= steps <= 100 or type(seed) is not int or not 0 <= seed < 2**32:
         raise MeshError("invalid_arguments", "Steps must be 1..100 and seed 0..4294967295.", "Use --steps 50 --seed 42.")
-    if len(views) >= steps:
+    for flag, value in (("--ss-steps", ss_steps), ("--slat-steps", slat_steps), ("--tex-steps", tex_steps)):
+        if value is not None and (type(value) is not int or not 1 <= value <= 100):
+            raise MeshError("invalid_arguments", "{0} must be an integer 1..100.".format(flag),
+                            "Use {0} 12.".format(flag))
+    for flag, value in (("--ss-guidance", ss_guidance), ("--slat-guidance", slat_guidance),
+                        ("--tex-guidance", tex_guidance)):
+        if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or not 1 <= value <= 20):
+            raise MeshError("invalid_arguments", "{0} must be finite and between 1 and 20.".format(flag),
+                            "Use {0} 7.5.".format(flag))
+    if decimate_aggression is not None and (
+        type(decimate_aggression) is not int
+        or not DECIMATE_AGGRESSION_RANGE[0] <= decimate_aggression <= DECIMATE_AGGRESSION_RANGE[1]
+    ):
+        raise MeshError("invalid_arguments", "Decimate aggression must be 1..10.", "Use --decimate-aggression 3.")
+    active_steps = [steps]
+    if guide is None and ss_steps is not None:
+        active_steps.append(ss_steps)
+    if slat_steps is not None:
+        active_steps.append(slat_steps)
+    if not no_texture and tex_steps is not None:
+        active_steps.append(tex_steps)
+    if len(views) >= min(active_steps):
         raise MeshError("invalid_arguments", "Each image conditions one sampler step in turn; use fewer views than steps.",
                         "Raise --steps or drop views.")
     if type(resolution) is not int or resolution not in resolutions:
@@ -133,6 +166,13 @@ def plan_mesh(model_path, image, out, steps=None, seed=42, resolution=None, guid
         argv += ["--guide", str(guide)]
     if bbox is not None:
         argv += ["--bbox", *(str(float(size)) for size in bbox)]
+    for flag, value in (("--ss-steps", ss_steps), ("--slat-steps", slat_steps), ("--tex-steps", tex_steps),
+                        ("--ss-guidance", ss_guidance), ("--slat-guidance", slat_guidance),
+                        ("--tex-guidance", tex_guidance), ("--decimate-aggression", decimate_aggression)):
+        if value is not None:
+            argv += [flag, str(value)]
+    if no_texture:
+        argv.append("--no-texture")
     return {"backend": manifest["id"], "model": str(model), "out": str(target), "argv": argv}
 
 

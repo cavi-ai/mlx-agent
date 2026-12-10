@@ -10,6 +10,8 @@ from pathlib import Path
 
 PROVENANCE_NAME = "mlx-converter.json"
 UNQUANTIZED_BITS = 32
+QUANTIZED_BITS = (4, 8)
+SUPPORTED_Q_BITS = (4, 8, 16)
 PIPELINE_NAME = "Trellis2ImageTo3DPipeline"
 MODELS = {
     "ss_flow": ("sparse_structure_flow_model", "SparseStructureFlowModel"),
@@ -106,9 +108,11 @@ def _plan(base, sources):
 def _convert_tensors(path, quantize, q_bits):
     import mlx.core as mx
 
+    native_floats = (mx.bfloat16, mx.float16, mx.float32)
     converted = {}
     for name, value in mx.load(str(path)).items():
-        value = value.astype(mx.float32)
+        if mx.issubdtype(value.dtype, mx.floating) and value.dtype not in native_floats:
+            value = value.astype(mx.float32)
         if quantize and name.endswith(".weight") and value.ndim == 2 and value.shape[-1] % 64 == 0:
             packed, scales, biases = mx.quantize(value, group_size=64, bits=q_bits)
             mx.eval(packed, scales, biases)
@@ -124,8 +128,9 @@ def convert(hf_path, mlx_path, sources=None, quantize=False, q_bits=8):
     sources = {repo: Path(path).expanduser() for repo, path in (sources or {}).items()}
     if out.exists() or out.is_symlink():
         raise ValueError("The output directory already exists.")
-    if quantize and q_bits != 8:
-        raise ValueError("TRELLIS.2 conversion supports 8-bit quantization only.")
+    if quantize and q_bits not in SUPPORTED_Q_BITS:
+        raise ValueError("TRELLIS.2 conversion supports 4-bit or 8-bit quantization (or 16-bit unquantized).")
+    do_quantize = bool(quantize and q_bits in QUANTIZED_BITS)
     files, configs, settings = _plan(base, sources)
     import mlx.core as mx
     from .closed import reconstruction_settings
@@ -134,7 +139,7 @@ def convert(hf_path, mlx_path, sources=None, quantize=False, q_bits=8):
     staging = Path(tempfile.mkdtemp(prefix=".trellis2-", dir=out.parent))
     try:
         for component, path in files.items():
-            converted = _convert_tensors(path, quantize and component in QUANTIZED, q_bits)
+            converted = _convert_tensors(path, do_quantize and component in QUANTIZED, q_bits)
             mx.save_safetensors(str(staging / (component + ".safetensors")), converted)
             del converted
         sampler = settings["shape_slat_sampler"]
@@ -142,7 +147,7 @@ def convert(hf_path, mlx_path, sources=None, quantize=False, q_bits=8):
                 "guidance": sampler["guidance_strength"], "max_tokens": MAX_TOKENS, "cascade_floor": CASCADE_FLOOR,
                 **reconstruction_settings()}
         config = {"model_type": "trellis2", "components": configs, "pipeline": settings, "mesh": mesh}
-        if quantize:
+        if do_quantize:
             config["quantization"] = {"bits": q_bits, "group_size": 64}
         (staging / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         provenance = {"schema_version": "1.0", "tool": "mlx-agent.trellis2",
@@ -172,7 +177,7 @@ def main(argv=None):
     parser.add_argument("--mlx-path", required=True)
     parser.add_argument("--requires", type=_source, action="append", default=[])
     parser.add_argument("--quantize", "-q", action="store_true")
-    parser.add_argument("--q-bits", type=int, default=8, choices=(8,))
+    parser.add_argument("--q-bits", type=int, default=8, choices=SUPPORTED_Q_BITS)
     args = parser.parse_args(argv)
     convert(args.hf_path, args.mlx_path, dict(args.requires), args.quantize, args.q_bits)
     return 0

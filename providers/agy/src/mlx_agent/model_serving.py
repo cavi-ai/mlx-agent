@@ -1033,9 +1033,6 @@ def ensure_service(plan, *, root=None, timeout_seconds=120.0, discover=None, hf_
         except ModelServingError as error:
             if error.code not in ('model_already_served', 'model_load_in_progress'):
                 raise
-            rows = live_claims(claim_root, key)
-            if not rows:
-                raise
             remaining = max(0.0, deadline - clock())
             matched = wait_for_claim_ready(
                 claim_root, key, timeout_seconds=remaining, plan=plan,

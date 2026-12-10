@@ -203,6 +203,7 @@ class ManifestAndPerStageControlTests(unittest.TestCase):
         self.assertIs(kwargs["textured"], False)
         self.assertEqual(kwargs["decimate_aggression"], 6)
 
+    @unittest.skipUnless(importlib.util.find_spec("jsonschema") is not None, "requires jsonschema")
     def test_capabilities_schema_task_kinds_and_served_wire_trellis2_stage_controls(self):
         from jsonschema import Draft202012Validator, FormatChecker
 

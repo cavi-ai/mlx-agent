@@ -858,6 +858,7 @@ class NuanceAndConditioningTests(unittest.TestCase):
         self.assertFalse((out_dir / "stem.wav").exists())
         self.assertTrue((out_dir / "output.wav").is_file())
 
+    @unittest.skipUnless(importlib.util.find_spec("jsonschema") is not None, "requires jsonschema")
     def test_task_request_schema_matches_runtime_for_music_speak_and_transcribe_controls(self):
         from jsonschema import Draft202012Validator, FormatChecker
 

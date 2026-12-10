@@ -3,7 +3,7 @@
 Runs cleanly on all 3 interpreters:
   1. Stdlib-only .venv (no MLX): validates strictly lazy imports, F_NOCACHE pread_exact
      shard streaming, symlink/FIFO rejection, offline latent compilation, PEFT metadata,
-     cached Wan T5/VAE dataset encoding, and video_lab TrainerBackend conformance.
+     and cached Wan T5/VAE dataset encoding.
   2. mlx-workbench/.venv (MLX 0.31.1 Metal GPU): runs all stdlib tests + live compiled
      Apple Silicon GPU flow-matching DiT LoRA training, convergence, frozen-weight
      invariance, checkpoint/resume, PEFT .safetensors round-trip, Wan multi-batch
@@ -54,6 +54,7 @@ def _has_mlx_metal() -> bool:
 HAS_MLX_METAL = _has_mlx_metal()
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 HAS_SAFETENSORS = importlib.util.find_spec("safetensors") is not None
+HAS_VIDEO_LAB = sys.version_info >= (3, 12) and importlib.util.find_spec("pydantic") is not None
 
 
 def _sha256_str(tag: str) -> str:
@@ -80,18 +81,17 @@ def _pack_f32_2d(rows: int, cols: int, base: float) -> bytes:
 
 
 class LazyImportTests(unittest.TestCase):
-    def test_all_modules_are_strictly_stdlib_importable_without_mlx(self) -> None:
+    def test_standalone_training_modules_import_without_mlx(self) -> None:
         script = (
             "import sys; "
-            f"sys.path[:0] = [{str(SRC_ROOT)!r}, {str(PORT_AUDIO)!r}, {str(PORT_VIDEO)!r}, {str(LAB_ROOT)!r}]; "
+            f"sys.path[:0] = [{str(SRC_ROOT)!r}, {str(PORT_AUDIO)!r}, {str(PORT_VIDEO)!r}]; "
             "import acestep_lora, acestep_lora.encode_latents, acestep_lora.shard_loader, acestep_lora.trainer; "
             "import t2v.training, t2v.training_inputs; "
-            "import video_lab.trainers.mlx_dit_runtime; "
             "loaded = [m for m in sys.modules if m == 'mlx' or m.startswith('mlx.')]; "
             "assert not loaded, f'Unexpected top-level mlx imports: {loaded}'"
         )
         proc = subprocess.run(
-            [sys.executable, "-c", script],
+            [sys.executable, "-S", "-c", script],
             capture_output=True,
             text=True,
             check=False,
@@ -384,6 +384,7 @@ class WanCachedDatasetInputsTests(unittest.TestCase):
             self.assertEqual(batch.sigma.shape, (2,))
 
 
+@unittest.skipUnless(HAS_VIDEO_LAB, "Requires the optional Video Lab runtime")
 class TrainerBackendProtocolConformanceTests(unittest.TestCase):
     def test_mlx_dit_trainer_backend_conforms_to_trainer_protocol(self) -> None:
         from video_lab.trainer_protocol import (
@@ -750,6 +751,7 @@ class LiveMLXCompiledTrainingTests(unittest.TestCase):
         actual = s2.train_step(*batch)
         self.assertAlmostEqual(actual["loss"], expected["loss"], places=5)
 
+    @unittest.skipUnless(HAS_VIDEO_LAB, "Requires the optional Video Lab runtime")
     def test_mlx_dit_trainer_backend_end_to_end_protocol_validation_both_families(self) -> None:
         import mlx.core as mx
         from acestep_lora.trainer import AceStepDiTConfig, build_acestep_dit, discover_lora_targets

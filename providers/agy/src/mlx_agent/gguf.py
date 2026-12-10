@@ -229,9 +229,20 @@ def _skip_value(handle, value_type):
         return
     if item_type != _STRING:
         raise _Truncated("unsupported nested array element")
-    for _ in range(count):
-        length = struct.unpack("<Q", _read_exactly(handle, 8))[0]
-        handle.seek(length, os.SEEK_CUR)
+    # Tokenizer metadata can contain millions of strings. Advance across
+    # complete length fields in the existing file buffer before seeking.
+    unpack_length = struct.Struct("<Q").unpack_from
+    while count:
+        buffer = handle.peek(8)
+        last_prefix = len(buffer) - 8
+        offset = 0
+        while count and offset <= last_prefix:
+            offset += 8 + unpack_length(buffer, offset)[0]
+            count -= 1
+        if not offset:
+            offset = unpack_length(_read_exactly(handle, 8))[0]
+            count -= 1
+        handle.seek(offset, os.SEEK_CUR)
 
 
 def _keep(key):
@@ -1374,11 +1385,22 @@ def _root_usage(root, claimed, counted, occupied):
     base = Path(root)
     total = 0
     other = {}
-    for dirpath, _dirnames, filenames in os.walk(base, followlinks=False):
+    groups = {}
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        group = groups.pop(dirpath, None)
+        # os.walk yields parents first. Resolve a folder's group once and
+        # carry it to descendants instead of walking every file's path.
+        directory = str(Path(dirpath))
+        prefix = "" if directory == "." else os.path.join(directory, "")
+        for dirname in dirnames:
+            child = os.path.join(dirpath, dirname)
+            location = prefix + dirname
+            if group is not None or location not in occupied:
+                groups[child] = location if group is None else group
         for name in filenames:
-            location = Path(dirpath) / name
+            location = prefix + name
             try:
-                stat = location.lstat()
+                stat = os.lstat(location)
             except OSError:
                 continue
             key = "{0}:{1}".format(stat.st_dev, stat.st_ino)
@@ -1388,12 +1410,8 @@ def _root_usage(root, claimed, counted, occupied):
             total += stat.st_size
             if key in claimed:
                 continue
-            group = base
-            for part in location.relative_to(base).parts:
-                group = group / part
-                if str(group) not in occupied:
-                    break
-            other[str(group)] = other.get(str(group), 0) + stat.st_size
+            bucket = location if group is None else group
+            other[bucket] = other.get(bucket, 0) + stat.st_size
     return total, other
 
 

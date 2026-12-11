@@ -26,6 +26,7 @@ import sys
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from tempfile import TemporaryDirectory
 from unittest import mock
 
@@ -892,6 +893,83 @@ class LiveMLXCompiledTrainingTests(unittest.TestCase):
         validate_training_result(wan_req, wan_result)
         self.assertEqual(len(wan_result.checkpoints), 2)
         self.assertTrue(wan_result.frozen_parameters_unchanged)
+
+    def test_acestep_peft_config_uses_valid_null_task_type_and_xl_sft_targets(self) -> None:
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        from acestep_lora import (
+            AceStepMLXTrainingSession,
+            checkpoint_module,
+            discover_lora_targets,
+        )
+
+        class _XLStyleAttention(nn.Module):
+            def __init__(self, dim: int = 16) -> None:
+                super().__init__()
+                self.q_proj = nn.Linear(dim, dim, bias=False)
+                self.k_proj = nn.Linear(dim, dim, bias=False)
+                self.v_proj = nn.Linear(dim, dim, bias=False)
+                self.o_proj = nn.Linear(dim, dim, bias=False)
+                self.gate_proj = nn.Linear(dim, dim, bias=False)
+                self.up_proj = nn.Linear(dim, dim, bias=False)
+                self.down_proj = nn.Linear(dim, dim, bias=False)
+
+            def _impl(self, x: Any, sigma: Any, context: Any) -> Any:
+                h = self.o_proj(self.q_proj(x) + self.k_proj(context) + self.v_proj(context))
+                return self.down_proj(nn.silu(self.gate_proj(h)) * self.up_proj(h)) + sigma[:, None, None] * 0.0
+
+            def __call__(self, x: Any, sigma: Any, context: Any) -> Any:
+                return checkpoint_module(self, self._impl, x, sigma, context)
+
+        model = _XLStyleAttention(dim=16)
+        targets = discover_lora_targets(model)
+        self.assertEqual(
+            targets,
+            ("down_proj", "gate_proj", "k_proj", "o_proj", "q_proj", "up_proj", "v_proj"),
+        )
+        session = AceStepMLXTrainingSession(
+            model,
+            targets=targets,
+            rank=4,
+            alpha=8,
+            require_nonzero_grad=True,
+            compile_step=True,
+        )
+        # Valid PEFT adapter_config.json uses task_type=None (peft rejects 'AUDIO_GENERATION').
+        self.assertIsNone(session.peft_config()["task_type"])
+        clean = mx.random.normal((1, 8, 16), key=mx.random.key(101))
+        context = mx.random.normal((1, 8, 16), key=mx.random.key(102))
+        metrics = session.train_step(clean, context)
+        self.assertGreater(metrics["gradient_norm"], 0.0)
+
+    def test_require_nonzero_grad_fails_closed_on_closure_captured_mx_checkpoint(self) -> None:
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        from acestep_lora import AceStepMLXTrainingSession
+
+        class _BrokenClosureCheckpointedModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.q_proj = nn.Linear(8, 8, bias=False)
+
+            def __call__(self, x: Any, sigma: Any, context: Any) -> Any:
+                # Deliberately reproduces MLX closure-capture bug (params not threaded).
+                return mx.checkpoint(lambda h: self.q_proj(h))(x) + sigma[:, None, None] * 0.0 + context * 0.0
+
+        session = AceStepMLXTrainingSession(
+            _BrokenClosureCheckpointedModel(),
+            targets=("q_proj",),
+            rank=2,
+            alpha=4,
+            require_nonzero_grad=True,
+            compile_step=False,
+        )
+        clean = mx.random.normal((1, 4, 8), key=mx.random.key(201))
+        context = mx.random.normal((1, 4, 8), key=mx.random.key(202))
+        with self.assertRaisesRegex(ValueError, "Zero LoRA gradient norm"):
+            session.train_step(clean, context)
 
 
 if __name__ == "__main__":

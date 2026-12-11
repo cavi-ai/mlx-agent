@@ -41,6 +41,7 @@ __all__ = [
     "AceStepMLXTrainingSession",
     "TrainableLoRALinear",
     "build_acestep_dit",
+    "checkpoint_module",
     "discover_lora_targets",
     "inspect_peft_safetensors",
 ]
@@ -48,6 +49,10 @@ __all__ = [
 MAX_CHECKPOINT_BYTES: int = 512 * 1024 * 1024
 PEFT_KEY_PREFIX: str = "base_model.model."
 DEFAULT_ACESTEP_LORA_SUFFIXES: Tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
     "to_q",
     "to_k",
     "to_v",
@@ -267,14 +272,7 @@ def build_acestep_dit(
         def __call__(self, x: Any, ctx: Any, t_emb: Any) -> Any:
             if not self.use_gradient_checkpointing:
                 return self._forward_impl(x, ctx, t_emb)
-            trainable = self.trainable_parameters()
-
-            def _ckpt_fn(params: Any, x_in: Any, ctx_in: Any, t_in: Any) -> Any:
-                if params:
-                    self.update(params)
-                return self._forward_impl(x_in, ctx_in, t_in)
-
-            return mx.checkpoint(_ckpt_fn)(trainable, x, ctx, t_emb)
+            return checkpoint_module(self, self._forward_impl, x, ctx, t_emb)
 
     class _AceStepDiT(nn.Module):
         def __init__(self, c: AceStepDiTConfig) -> None:
@@ -332,6 +330,26 @@ def build_acestep_dit(
         model.update(casted)
     mx.eval(model.parameters())
     return model
+
+
+def checkpoint_module(module: Any, fn: Any, *args: Any) -> Any:
+    """Safely apply mx.checkpoint to a module call while preserving trainable parameter gradients.
+
+    MLX's mx.checkpoint only differentiates through explicit positional arguments.
+    Wrapping a Python closure that captures an nn.Module silently drops parameter
+    gradients (grad_norm == 0.0). Threading module.trainable_parameters() explicitly
+    preserves exact LoRA gradients through recomputation. Positional arguments
+    only (*args), matching mx.checkpoint's contract.
+    """
+    mx, _, _, _, _, _ = _import_mlx_training()
+    trainable = module.trainable_parameters()
+
+    def _wrapped(params: Any, *inner_args: Any) -> Any:
+        if params:
+            module.update(params)
+        return fn(*inner_args)
+
+    return mx.checkpoint(_wrapped)(trainable, *args)
 
 
 def discover_lora_targets(
@@ -398,6 +416,7 @@ class AceStepMLXTrainingSession:
         compile_step: bool = True,
         cast_base_bf16: bool = True,
         require_metal: bool = True,
+        require_nonzero_grad: bool = False,
     ) -> None:
         mx, nn, optim, tree_flatten, tree_map, tree_unflatten = _import_mlx_training()
         if require_metal and (not mx.metal.is_available() or mx.default_device() != mx.gpu):
@@ -469,6 +488,7 @@ class AceStepMLXTrainingSession:
         self.logit_normal_mean = float(logit_normal_mean)
         self.logit_normal_std = float(logit_normal_std)
         self.compile_step = bool(compile_step)
+        self.require_nonzero_grad = bool(require_nonzero_grad)
         self.steps = 0
         self._rng_step = 0
         self._failed = False
@@ -672,6 +692,11 @@ class AceStepMLXTrainingSession:
         if not math.isfinite(loss_val) or not math.isfinite(norm_val):
             self._failed = True
             raise ValueError("Non-finite ACE-Step training measurement.")
+        if self.require_nonzero_grad and norm_val <= 0.0:
+            self._failed = True
+            raise ValueError(
+                "Zero LoRA gradient norm detected (check mx.checkpoint parameter threading or frozen graph)."
+            )
 
         self.steps += 1
         self._rng_step += 1
@@ -736,11 +761,13 @@ class AceStepMLXTrainingSession:
             "lora_dropout": self.dropout,
             "r": self.rank,
             "target_modules": list(self.targets),
-            "task_type": "AUDIO_GENERATION",
+            "task_type": None,
         }
 
     def peft_safetensors_bytes(self) -> bytes:
         """Serialize PEFT adapter weights + metadata into canonical .safetensors bytes."""
+        if self._failed:
+            raise ValueError("Cannot export PEFT adapter after a failed optimizer update.")
         mx = self._mx
         weights = self.peft_adapter_weights()
         raw_tensors: Dict[str, Tuple[str, Tuple[int, ...], bytes]] = {}
@@ -757,8 +784,6 @@ class AceStepMLXTrainingSession:
         write_adapter_config: bool = True,
     ) -> Dict[str, Any]:
         """Atomically export PEFT-compatible adapter_model.safetensors (+ adapter_config.json)."""
-        if self._failed:
-            raise ValueError("Cannot export PEFT adapter after a failed optimizer update.")
         target = Path(output_path)
         if target.suffix == ".safetensors":
             weights_path = target

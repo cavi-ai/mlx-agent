@@ -38,6 +38,7 @@ from .trainer import (
     AceStepMLXTrainingSession,
     TrainableLoRALinear,
     build_acestep_dit,
+    checkpoint_module,
     discover_lora_targets,
     inspect_peft_safetensors,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "TrainableLoRALinear",
     "atomic_write_bytes",
     "build_acestep_dit",
+    "checkpoint_module",
     "compile_latent_shards",
     "discover_lora_targets",
     "evict_encoders",

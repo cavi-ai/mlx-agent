@@ -970,6 +970,8 @@ class LiveMLXCompiledTrainingTests(unittest.TestCase):
         context = mx.random.normal((1, 4, 8), key=mx.random.key(202))
         with self.assertRaisesRegex(ValueError, "Zero LoRA gradient norm"):
             session.train_step(clean, context)
+        with self.assertRaisesRegex(ValueError, "Cannot export PEFT adapter after a failed optimizer update"):
+            session.peft_safetensors_bytes()
 
 
 if __name__ == "__main__":

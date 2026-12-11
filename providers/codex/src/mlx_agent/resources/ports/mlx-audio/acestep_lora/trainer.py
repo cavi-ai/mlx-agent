@@ -766,6 +766,8 @@ class AceStepMLXTrainingSession:
 
     def peft_safetensors_bytes(self) -> bytes:
         """Serialize PEFT adapter weights + metadata into canonical .safetensors bytes."""
+        if self._failed:
+            raise ValueError("Cannot export PEFT adapter after a failed optimizer update.")
         mx = self._mx
         weights = self.peft_adapter_weights()
         raw_tensors: Dict[str, Tuple[str, Tuple[int, ...], bytes]] = {}
@@ -782,8 +784,6 @@ class AceStepMLXTrainingSession:
         write_adapter_config: bool = True,
     ) -> Dict[str, Any]:
         """Atomically export PEFT-compatible adapter_model.safetensors (+ adapter_config.json)."""
-        if self._failed:
-            raise ValueError("Cannot export PEFT adapter after a failed optimizer update.")
         target = Path(output_path)
         if target.suffix == ".safetensors":
             weights_path = target

@@ -734,9 +734,10 @@ def predict(*args):
 
     def test_pressure_does_not_retry_when_cache_evidence_is_unusable(self):
         self.fake_allocator()
-        self.assertEqual(self.wait(self.start())['state'], 'succeeded')
         controller = self.server.controller
         controller.configure({'cache_reclaim':'pressure', 'minimum_headroom_gb':1})
+        self.assertEqual(self.wait(self.start())['state'], 'succeeded')
+        self.assertFalse(controller.status()['allocator_cache']['pending'])
         process = controller.resident.process
         for mode in ('idle', 'unavailable', 'zero', 'unknown'):
             with self.subTest(mode=mode):

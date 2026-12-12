@@ -240,9 +240,9 @@ def predict(model, tokenizer, state, questions):
         self.assertEqual(status, 202, value)
         return value['id']
 
-    def wait(self, identifier):
+    def wait(self, identifier, *, timeout=8):
         import time
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             status, value = self.request('GET', '/v1/tasks/' + identifier)
             self.assertEqual(status, 200, value)
@@ -250,7 +250,8 @@ def predict(model, tokenizer, state, questions):
                     and self.server.controller.model_state not in ('loading', 'unloading')):
                 return value
             time.sleep(.02)
-        self.fail('The synthetic task did not finish before its deadline.')
+        self.fail(f'The synthetic task {identifier} did not settle within {timeout} seconds: '
+                  f'{self.server.controller.store.get(identifier)}')
 
     def test_measured_job_breach_reports_cap_error_and_releases_only_its_worker(self):
         from mlx_agent.memory_budget import process_snapshot
@@ -339,8 +340,9 @@ def predict(model, tokenizer, state, questions):
         controller.guard_agent_budget()
         self.assertEqual(self.wait(identifier)['error']['code'], 'job_memory_cap_exceeded')
         self.assertIsNotNone(worker.poll())
-        # The guard released only its worker; the same endpoint admits and runs the next job.
-        record = self.wait(self.start())
+        # The replacement is a cold worker. Allow startup on a busy runner and
+        # still require a completed result and released request accounting.
+        record = self.wait(self.start(), timeout=20)
         self.assertEqual(record['state'], 'succeeded', record)
         self.assertEqual(self.request('GET', '/v1/tasks/' + record['id'] + '/result')[0], 200)
 

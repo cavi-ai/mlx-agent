@@ -581,7 +581,7 @@ def _write_receipt(root, receipt, filename, expected=None):
     from .conversion_monitor import receipt_lock
     path = Path(root) / filename
     with receipt_lock(path):
-        if expected is not None and _read_receipt(path) != expected:
+        if expected is not None and _read_receipt(path, expected.get("kind", CONVERT_RECEIPT_KIND)) != expected:
             return False
         content = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         _atomic_in_directory(root, filename, content, 0o600)

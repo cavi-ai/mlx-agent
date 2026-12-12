@@ -4,6 +4,48 @@ import json
 from pathlib import Path
 
 
+def _unique_fields(items):
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("Duplicate tensor metadata field.")
+    return fields
+
+
+def valid_tensor_file(path):
+    """Validate all byte spans using the same shape rules as expert loading."""
+    from .ssd_moe_index import SAFETENSORS_DTYPE_NBYTES, SsdMoeIndexError, _parse_tensor_entry
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            length = int.from_bytes(stream.read(8), "little")
+            if not 0 < length <= min(16 * 1024 * 1024, size - 8):
+                return False
+            raw = stream.read(length)
+        if len(raw) != length or not raw.startswith(b"{"):
+            return False
+        header = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+        metadata = header.pop("__metadata__", {})
+        if not isinstance(metadata, dict) or any(not isinstance(v, str) for v in metadata.values()):
+            return False
+        spans = []
+        for key, value in header.items():
+            dtype, _, offset, count = _parse_tensor_entry(
+                key, value, data_base=8 + length, file_size=size, real_path=str(path))
+            if dtype not in SAFETENSORS_DTYPE_NBYTES:
+                return False
+            spans.append((offset, count))
+        end = 0
+        for offset, count in sorted(spans):
+            if offset != end:
+                return False
+            end += count
+        return bool(spans) and end == size - length - 8
+    except (OSError, ValueError, RecursionError, SsdMoeIndexError):
+        return False
+
+
 def read_trained_adapter(receipt_path):
     from .jit_serve import model_fingerprint
     from .lora import adapter_identity

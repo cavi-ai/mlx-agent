@@ -768,8 +768,12 @@ def _add_bench_arguments(parser):
     run.add_argument("--base-url", default=None, help="loopback origin of the runtime (default: its standard port)")
     run.add_argument("--workload", default="chat", choices=WORKLOADS,
                      help="chat, prefix (repeated 16k-token prefix), prefill (32k-token prompts), "
-                          "concurrent (parallel streams) or cold (first request to an unloaded JIT endpoint)")
-    run.add_argument("--concurrency", type=int, default=CONCURRENCY_DEFAULT, help="streams per run for --workload concurrent (2-8)")
+                          "concurrent (parallel streams), replay (multi-turn sessions) or cold (first request to an unloaded JIT endpoint)")
+    run.add_argument("--concurrency", type=int, default=CONCURRENCY_DEFAULT, help="concurrent streams (2-8) or replay sessions (1, 2, 4)")
+    run.add_argument("--seed", type=int, default=42, help="synthetic replay workload seed")
+    run.add_argument("--turns", type=int, default=3, help="conversation turns per replay session (1-8)")
+    run.add_argument("--ttft-budget-ms", type=float, help="required first-token target for replay")
+    run.add_argument("--latency-budget-ms", type=float, help="required total request target for replay")
     run.add_argument("--receipts-dir", default=None, help="serve receipts base of the JIT endpoint for --workload cold")
     run.add_argument("--json", action="store_true")
     aggregate = actions.add_parser(
@@ -835,8 +839,10 @@ def _run_bench(arguments):
         if arguments.workload == "cold":
             _require_unloaded_jit(arguments.base_url or _BENCH_ORIGINS[arguments.runtime], arguments.receipts_dir)
         chip = None
+        ram = None
         try:
             host, _ = HostInventory.inspect(_http_json_get)
+            ram = host.ram_gb
             chip = host.chip
         except Exception:
             chip = None
@@ -849,10 +855,14 @@ def _run_bench(arguments):
             chip=chip,
             workload=arguments.workload,
             concurrency=arguments.concurrency,
+            seed=arguments.seed, turns=arguments.turns, ttft_budget_ms=arguments.ttft_budget_ms,
+            latency_budget_ms=arguments.latency_budget_ms, host_ram_gib=ram,
         )
         # Runtime-measured evidence is the chat probe; other workloads are diagnostics.
         evidence = measurement.to_evidence(role=arguments.role).to_dict() if arguments.workload == "chat" else None
         data = {"measurement": measurement.to_dict(), "evidence": evidence}
+        if arguments.base_url:
+            data["base_url"] = arguments.base_url
         if arguments.export:
             from . import __version__
             from .bench import append_export, export_record
@@ -890,6 +900,8 @@ def _run_bench(arguments):
             print("  method:  {0}".format(measurement.measurement_method))
             if arguments.workload != "chat":
                 details = measurement.to_dict()
+                if arguments.workload == "replay":
+                    print("  replay: " + json.dumps(details["replay"], sort_keys=True))
                 for label, key, unit in (("first ttft", "first_ttft_ms", " ms"), ("cached", "cached_tokens", " tokens"),
                                          ("prompt", "prompt_tokens", " tokens"), ("aggregate", "aggregate_end_to_end_toks", " tok/s")):
                     if details.get(key) is not None:

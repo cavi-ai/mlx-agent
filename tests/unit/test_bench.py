@@ -494,3 +494,45 @@ class BenchWorkloadTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReplayTests(unittest.TestCase):
+    def test_replay_counts_only_in_budget_successes(self):
+        from mlx_agent.bench import replay_summary
+        rows = [dict(status="success", ttft_ms=4, elapsed_ms=10),
+                dict(status="success", ttft_ms=6, elapsed_ms=10),
+                dict(status="success", ttft_ms=1, elapsed_ms=30),
+                dict(status="timeout"), dict(status="failed"), dict(status="skipped")]
+        result = replay_summary(rows, 2.0, 5, 20)
+        self.assertEqual(result["sample_count"], 5)
+        self.assertEqual(result["failures"], 2)
+        self.assertEqual(result["timeouts"], 1)
+        self.assertEqual(result["within_budget"], 1)
+        self.assertEqual(result["goodput_requests_per_second"], .5)
+        self.assertIsNone(result["p95_ms"])
+        self.assertEqual(replay_summary(rows * 10, 10, 5, 20)["p95_ms"], 30)
+
+    def test_repeatable_sessions_have_private_history_and_bounded_failure(self):
+        from mlx_agent.bench import measure_runtime
+        import json
+        prompts = []
+        class Runtime(FakeStreamingRuntime):
+            def stream_generate(self, model, prompt, max_tokens, timeout):
+                prompts.append(prompt)
+                if len(prompts) == 3:
+                    raise TimeoutError
+                yield {"message": {"content": "synthetic answer"}}
+        def replay():
+            return measure_runtime("org/model", Runtime(["org/model"]), runs=2, workload="replay",
+                                   concurrency=1, seed=7, turns=2, ttft_budget_ms=20, latency_budget_ms=100)
+        first = replay().to_dict()
+        seen = list(prompts)
+        prompts.clear()
+        self.assertEqual(replay().to_dict()["replay"]["sample_count"], 3)
+        self.assertEqual(prompts, seen)
+        self.assertIn("synthetic answer", seen[1])
+        self.assertNotIn("synthetic answer", json.dumps(first))
+        self.assertEqual(first["replay"]["timeouts"], 1)
+        self.assertEqual(first["replay"]["skipped"], 1)
+        self.assertIsNone(first["peak_mem_gb"])
+        self.assertIsNone(first["replay"]["host_ram_gib"])

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Hold compute ownership through training and fusion startup, verify tensor layouts before completion, and report cancellation only after the training group exits.
+- Recover task admission after a failed worker start and prevent dispatch while model maintenance is active.
+- Stream training snapshots, release the first model before an evaluation reload and count discarded expert reads.
+- Measure concurrent multi-turn workloads with `bench run --workload replay` and explicit response-time targets.
+
 - Reuse prompt prefixes across requests on a JIT MLX-VLM endpoint with `--prefix-cache-gib`; the cache stays in worker memory within that budget.
 - Train MLX-LM adapters from prompt/completion JSONL pairs. Use `lora inspect` to check both dataset splits and `--mask-prompt` to train on the answer tokens.
 - Inspect local SafeTensors MoE expert sizes with `serve inspect-ssd-moe`. Set `--ssd-moe-expert-memory-gb` to stream experts through a bounded cache on a compatible MLX-LM load-on-request endpoint.

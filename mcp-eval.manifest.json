@@ -241,8 +241,7 @@
       "tool": "mlx_agent_capabilities",
       "arguments": {},
       "grace_seconds": 1,
-      "reason": "full-battery",
-      "require_honored": false
+      "reason": "full-battery"
     },
     {
       "id": "large-payload",

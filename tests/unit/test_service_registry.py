@@ -14,6 +14,97 @@ from mlx_agent.service_registry import MAX_INDEX_FILES, MAX_ROOTS, register_rece
 
 
 class ServiceRegistryTests(unittest.TestCase):
+    def test_inventory_batches_across_directories_and_keeps_local_status_fields(self):
+        batches = []
+        birth = "Thu Dec  3 01:02:03 2026"
+
+        def observe(pids, **kwargs):
+            batches.append(sorted(pids))
+            return {pid: f"{birth} python --model example/model --port {8100 + pid - 1200}" for pid in pids}
+
+        with TemporaryDirectory() as folder, patch("mlx_agent.serve.MAX_RECEIPTS", 2), \
+             patch("mlx_agent.serve.os.kill", return_value=None), \
+             patch("mlx_agent.process_table.identities", side_effect=observe):
+            roots = self._routing_roots(folder, 3)
+            found = discover_services(roots, registry=roots[0] / "index", process_roots=[])
+        self.assertEqual(batches, [[1200, 1201], [1202]])
+        self.assertEqual(found["errors"], [])
+        self.assertEqual([row["receipts_dir"] for row in found["services"]], list(map(str, roots)))
+        self.assertEqual([row["port"] for row in found["services"]], [8100, 8101, 8102])
+        for row in found["services"]:
+            self.assertTrue(row["alive"] and row["argv_match"])
+            self.assertEqual(row["process_started_at"], birth)
+
+    def test_inventory_reports_invalid_pid_without_losing_valid_receipts(self):
+        with TemporaryDirectory() as folder:
+            root, = self._routing_roots(folder, 1)
+            directory = root / ".mlx-agent-receipts" / "serve"
+            receipt = json.loads((directory / "8100.json").read_text())
+            for port, pid in enumerate((2**80, 0, -9), start=8101):
+                (directory / f"{port}.json").write_text(json.dumps(dict(receipt, port=port, pid=pid)))
+            found = discover_services([root], registry=root / "index", process_roots=[])
+        self.assertEqual([row["port"] for row in found["services"]], [8100])
+        self.assertEqual({error["source"] for error in found["errors"]}, {str(root)})
+        self.assertTrue(all("PID" in error["message"] for error in found["errors"]))
+
+    def test_inventory_retries_only_missing_process_and_refreshes_between_scans(self):
+        birth = "Thu Dec  3 01:02:03 2026"
+        command = "python --model example/model --port "
+        rows = {1200: birth + " " + command + "8100"}
+        with TemporaryDirectory() as folder, patch("mlx_agent.serve.os.kill", return_value=None), \
+             patch("mlx_agent.process_table.identities", return_value=rows) as batch, \
+             patch("mlx_agent.serve.subprocess.run") as fallback:
+            roots = self._routing_roots(folder, 2)
+            fallback.side_effect = [subprocess.CompletedProcess([], 0, value) for value in (command + "8101", birth)]
+            first = discover_services(roots, registry=roots[0] / "index", process_roots=[])
+            self.assertTrue(all(row["argv_match"] for row in first["services"]))
+            self.assertEqual([call.args[0][2] for call in fallback.call_args_list], ["1201", "1201"])
+            rows[1201] = birth + " unrelated process"
+            second = discover_services(roots, registry=roots[0] / "index", process_roots=[])
+        self.assertEqual(batch.call_count, 2)
+        self.assertEqual([row["argv_match"] for row in second["services"]], [True, False])
+
+    def test_inventory_limits_count_real_receipts_and_bound_unrelated_files(self):
+        with TemporaryDirectory() as folder, patch("mlx_agent.serve.MAX_RECEIPTS", 1):
+            root, = self._routing_roots(folder, 1)
+            directory = root / ".mlx-agent-receipts" / "serve"
+            options = dict(registry=root / "index", process_roots=[])
+            (directory / "other.json").write_text("{}")
+            self.assertEqual(discover_services([root], **options)["errors"], [])
+            second = directory / "8101.json"
+            second.write_text((directory / "8100.json").read_text())
+            found = discover_services([root], **options)
+            self.assertEqual(len(found["services"]), 1)
+            self.assertIn("receipt limit", found["errors"][0]["message"])
+            for i in range(9):
+                (directory / f"{i}.log").touch()
+            limited = discover_services([root], **options)
+            self.assertIn("scan limit", limited["errors"][0]["message"])
+
+    def test_inventory_reserves_verification_time_when_a_directory_is_slow(self):
+        from mlx_agent import serve
+
+        read = serve._read_receipt
+
+        def slow_read(path, **kwargs):
+            if roots[1] in path.parents:
+                clock.return_value += 7
+            return read(path, **kwargs)
+
+        observed = {1200: "Mon Nov 23 08:00:00 2026 python --model example/model --port 8100",
+                    1201: "Mon Nov 23 08:00:00 2026 python --model example/model --port 8101"}
+        with TemporaryDirectory() as folder, patch("time.monotonic", return_value=100) as clock, \
+             patch.object(serve, "_read_receipt", side_effect=slow_read), \
+             patch("mlx_agent.serve.os.kill", return_value=None), \
+             patch("mlx_agent.process_table.identities", return_value=observed) as identities:
+            roots = self._routing_roots(folder, 2)
+            directory = roots[1] / ".mlx-agent-receipts" / "serve"
+            (directory / "8102.json").write_text((directory / "8101.json").read_text())
+            found = discover_services(roots, registry=roots[0] / "index", process_roots=[])
+        self.assertEqual([row["port"] for row in found["services"]], [8100, 8101])
+        self.assertEqual([error["source"] for error in found["errors"]], [str(roots[1])])
+        self.assertEqual(identities.call_args.kwargs["timeout"], 1)
+
     def test_routing_discovery_checks_receipt_identity_in_one_batch_without_status(self):
         birth = "Mon Nov 23 08:00:00 2026"
         with TemporaryDirectory() as folder:

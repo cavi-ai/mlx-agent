@@ -57,6 +57,34 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         self.wfile.write(value)
 
 
+class RefreshRecoveryTests(unittest.TestCase):
+    def test_worker_start_failure_recovers_and_respects_cache_expiry(self):
+        import time
+        from unittest.mock import patch
+
+        from mlx_agent.front_door import FrontDoorServer, GatewayError, MAX_STALE_SECONDS, REFRESH_SECONDS
+
+        # Exercise the refresh coordinator without binding an HTTP port.
+        front = FrontDoorServer.__new__(FrontDoorServer)
+        front.condition = threading.Condition()
+        front.digest = DIGEST
+        front.discover = lambda: {"services": []}
+        front.table = {"cached": {}}
+        front.loaded_at = front.attempted_at = time.monotonic() - REFRESH_SECONDS - 1
+        front.refreshing = front.degraded = False
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            self.assertIn("cached", front.routes())
+            self.assertFalse(front.refreshing)
+            self.assertTrue(front.degraded)
+            front.loaded_at -= MAX_STALE_SECONDS
+            with self.assertRaises(GatewayError) as caught:
+                front.routes()
+            self.assertEqual(caught.exception.code, "route_discovery_unavailable")
+        front.attempted_at -= REFRESH_SECONDS + 1
+        self.assertEqual(front.routes(wait=True), {})
+        self.assertFalse(front.refreshing or front.degraded)
+
+
 class FrontDoorTests(unittest.TestCase):
     def setUp(self):
         from mlx_agent.front_door import FrontDoorServer

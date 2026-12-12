@@ -759,11 +759,11 @@ def _pid_alive(pid):
     return True
 
 
-def _pid_command(pid):
+def _pid_command(pid, *, timeout=5):
     try:
         result = subprocess.run(
             ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -772,10 +772,10 @@ def _pid_command(pid):
     return result.stdout.strip() or None
 
 
-def _pid_start(pid):
+def _pid_start(pid, *, timeout=2):
     try:
         result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart="],
-                                capture_output=True, text=True, timeout=2, env=dict(os.environ, LC_ALL="C"))
+                                capture_output=True, text=True, timeout=timeout, env=dict(os.environ, LC_ALL="C"))
         return (result.stdout.strip() or None) if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1135,6 +1135,9 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
 
     timed_out = False
 
+    def remaining_timeout(limit):
+        return limit if deadline is None else max(0, min(limit, deadline - time.monotonic()))
+
     def expired():
         nonlocal timed_out
         if not timed_out and deadline is not None and time.monotonic() >= deadline:
@@ -1165,9 +1168,17 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
         pid = receipt["pid"]
         started, command = observed.get(pid, (None, None)) if alive else (None, None)
         if alive and command is None:
-            command = pid_command(pid)
             if pid_command is _pid_command:
-                started = _pid_start(pid)
+                timeout = remaining_timeout(5)
+                if not timeout:
+                    expired()
+                    break
+                command = _pid_command(pid, timeout=timeout)
+                if timeout := remaining_timeout(2):
+                    started = _pid_start(pid, timeout=timeout)
+                expired()
+            else:
+                command = pid_command(pid)
         entries.append({
             "receipt": str(path),
             "repo": receipt["repo"],
@@ -1202,11 +1213,13 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
         if receipt.get("jit"):
             entries[-1]["jit"] = True
             if alive and entries[-1]["argv_match"]:
+                timeout = remaining_timeout(2)
+                if not timeout:
+                    expired()
+                    entries[-1]["model_state"] = "unknown"
+                    continue
                 try:
-                    if deadline is None:
-                        entries[-1].update(_jit_control(receipt, root, "status"))
-                    else:
-                        entries[-1].update(_jit_control(receipt, root, "status", timeout=max(0.1, min(2, deadline - time.monotonic()))))
+                    entries[-1].update(_jit_control(receipt, root, "status", timeout=timeout))
                 except ServeError:
                     entries[-1]["model_state"] = "unknown"
             else:

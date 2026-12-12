@@ -357,22 +357,29 @@ class FrontDoorHandler(GatewayHandler):
                 connection.close()
 
 
+def key_configuration(api_key_file, api_key_sha256):
+    """Resolve exactly one router key source before opening a listener."""
+    from .inference_auth import configuration_digest
+
+    try:
+        digest = configuration_digest(key_file=api_key_file, key_sha256=api_key_sha256)
+        if digest is None:
+            raise ValueError("Missing key source.")
+    except (OSError, ValueError):
+        raise FrontDoorError("front_door_key_unavailable", "The front door API key is unavailable.",
+                             "Pass an owned private key file or a lowercase SHA-256 key digest.") from None
+    if api_key_file is not None:
+        return {"access_key_file": str(Path(api_key_file).absolute()), "access_key_sha256": digest}
+    return {"api_key_sha256": digest}
+
+
 def _listen(args, parent):
     """Bind the listener, naming the startup step that failed."""
-    from .inference_auth import configuration_digest
     from .service_registry import discover_services
     if args.watch_parent and parent <= 1:
         raise FrontDoorError("front_door_parent_unavailable", "--watch-parent requires a live parent.",
                              "Start the front door from the process that owns it.")
-    try:
-        if args.api_key_file:
-            path = str(Path(args.api_key_file).absolute())
-            config = {"access_key_file": path, "access_key_sha256": configuration_digest(key_file=path)}
-        else:
-            config = {"api_key_sha256": configuration_digest(key_sha256=args.api_key_sha256)}
-    except (OSError, ValueError):
-        raise FrontDoorError("front_door_key_unavailable", "The front door API key is unavailable.",
-                             "Pass an owned private key file or a lowercase SHA-256 key digest.") from None
+    config = key_configuration(args.api_key_file, args.api_key_sha256)
     receipts = [str(Path(value).absolute()) for value in args.receipts_dir]
     try:
         return FrontDoorServer(("127.0.0.1", args.port), config,

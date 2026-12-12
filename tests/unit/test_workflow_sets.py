@@ -1,6 +1,7 @@
 """Workflow definitions are private, bounded and previewed without activation."""
 import copy
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,6 +9,65 @@ from unittest.mock import patch
 
 from mlx_agent import workflow_sets as workflows
 from mlx_agent.residency import MemoryRegistry
+
+
+class PreviewOwnershipTests(unittest.TestCase):
+    def test_unclaimed_members_share_one_scan_and_next_preview_sees_new_ownership(self):
+        from mlx_agent import model_serving, serve, serve_profiles
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
+             patch('mlx_agent.service_registry.live_receipt_roots', return_value=[]) as scan:
+            root = Path(folder).resolve()
+            serve_profiles.save_profile('small', {'min_headroom_gb': 2, 'idle_timeout': 0,
+                                                   'keep_loaded': True, 'unload_under_pressure': False}, root)
+            members = {}
+            for i, role in enumerate(('first', 'second', 'third')):
+                model = root / role
+                model.mkdir()
+                (model / 'config.json').write_text('{"model_type":"qwen2"}')
+                (model / 'model.safetensors').write_bytes(b'fixture')
+                members[role] = {'path': str(model), 'port': 8100 + i, 'runtime': 'mlx_lm', 'profile': 'small'}
+            definition = {'schema': workflows.SCHEMA, 'name': 'demo', 'members': members}
+
+            def actions():
+                result = workflows.preview_workflow(definition, receipts_dir=root)
+                return [result['members'][role]['action'] for role in members]
+
+            self.assertEqual(actions(), ['start', 'start', 'start'])
+            self.assertEqual(scan.call_count, 1)
+            claim = model_serving.acquire(members['second']['path'])
+            try:
+                scan.reset_mock()
+                self.assertEqual(actions(), ['start', 'blocked', 'start'])
+                self.assertEqual(scan.call_count, 1)
+            finally:
+                claim.release()
+
+            # Newly discovered stopped JIT state is uncertain only for its own artifact.
+            other = root / 'legacy'
+            directory = other / '.mlx-agent-receipts/serve'
+            directory.mkdir(parents=True)
+            scan.return_value = [str(other)]
+            receipt = {'kind': 'serve', 'runtime': 'mlx_lm', 'pid': 12345, 'port': 8123, 'repo': None,
+                       'argv': ['server'], 'jit': True, 'path': members['third']['path']}
+            path = directory / '8123.json'
+            path.write_text(json.dumps(receipt))
+            config_path = directory / '8123.jit-config.json'
+            config_path.write_text(json.dumps({'local_path': receipt['path'], 'control_token': 'a' * 32}))
+            with patch('mlx_agent.serve.os.kill', side_effect=ProcessLookupError), \
+                 patch('mlx_agent.serve._jit_config', wraps=serve._jit_config) as config:
+                self.assertEqual(actions(), ['start', 'start', 'blocked'])
+                config.assert_called_once()
+                config_path.write_text('{}')
+                scan.reset_mock()
+                self.assertEqual(actions(), ['blocked', 'blocked', 'blocked'])
+                self.assertEqual(scan.call_count, 1)
+            path.write_text(json.dumps(dict(receipt, pid=-1)))
+            scan.reset_mock()
+            self.assertEqual(actions(), ['blocked', 'blocked', 'blocked'])
+            self.assertEqual(scan.call_count, 1)
+            scan.return_value = []
+            self.assertEqual(actions(), ['start', 'start', 'start'])
 
 
 class WorkflowTests(unittest.TestCase):

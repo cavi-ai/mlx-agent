@@ -198,14 +198,20 @@ separately from services found elsewhere.
 ## Front door
 
 `serve front-door` puts one authenticated loopback port in front of every
-discovered route that verifies the same API key:
+discovered route that verifies the same API key. MLX Agent can manage the
+shared key from the CLI. Choose an existing private directory outside the
+model tree and create the file once.
 
 ```bash
-mlx-agent serve front-door --port 8090 --api-key-file /absolute/private/model.key
+key_file=/absolute/private/model.key
+mlx-agent serve key create --api-key-file "$key_file" --json
+mlx-agent serve key inspect --api-key-file "$key_file" --json
+mlx-agent serve front-door --port 8090 --api-key-file "$key_file"
 ```
 
-Start each route with the same key, through `--api-key-file` or
-`--api-key-sha256`. The front door lists only live JIT gateways and typed
+Pass the same `--api-key-file` to each route's `serve start` preview and
+confirmed launch. A client that already manages the secret can pass its
+verification digest with `--api-key-sha256`. The front door lists only live JIT gateways and typed
 endpoints whose receipts record that key digest. Routes without a key, with
 another key or with a changed process are never listed or forwarded to.
 Repeat `--receipts-dir PATH` to include locations outside the service index.
@@ -791,15 +797,34 @@ printed `launchctl bootstrap` command yourself. JIT does not support direct
 
 ## API key authentication
 
+Use `serve key create` for a new key or `serve key inspect` for an existing
+file. To bring an existing key from a credential manager into a new file,
+pipe it to `serve key import` on standard input. For an existing service,
+provide its reviewed SHA-256 digest to guard against importing the wrong key.
+
+```bash
+mlx-agent serve key import --api-key-file "$key_file" --expected-sha256 "$digest" --json < "$private_source"
+mlx-agent serve key inspect --api-key-file "$key_file" --expected-sha256 "$digest" --json
+```
+
+Creation and import write a new owner-only file with mode `0600` and refuse
+to replace any entry. Import requires redirected or piped input. All three
+commands return only the file path and `api_key_sha256` in their result data.
+An optional frontend can use this digest for its launch request. Clients still
+need the original key to authenticate. A digest cannot recover the secret.
+
+To rotate, create a separate file, review the new route previews, and switch
+the routes, front door and clients together. Creating or importing a file
+leaves running services unchanged.
+
 Add `--api-key-file /absolute/private/key` to both preview and confirmation
 for a supervised loopback endpoint. The file must be an owned regular file
 readable only by its owner, containing a 32–256 character URL-safe API key.
 Keep it outside the model directory. Clients send `Authorization: Bearer KEY`
 or `x-api-key: KEY`; never put the key in URLs or command arguments.
 
-The native app instead keeps generated keys in Keychain and passes the
-verification digest with `--api-key-sha256`. Select one credential source.
-Plans, receipts and process arguments contain the digest, never the API key.
+Select one credential source per launch. Plans, receipts and process
+arguments can contain the digest or file reference. Keep the raw key private.
 Authentication requires JIT for chat runtimes and is also available for typed
 model endpoints. Omitting it preserves existing local access.
 

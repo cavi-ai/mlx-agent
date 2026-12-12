@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import secrets
 import statistics
@@ -44,7 +45,7 @@ BENCH_PROMPT = (
 RUNS_MIN, RUNS_MAX, RUNS_DEFAULT = 1, 10, 3
 GEN_TOKENS_MIN, GEN_TOKENS_MAX, GEN_TOKENS_DEFAULT = 16, 2048, 128
 TIMEOUT_DEFAULT = 120.0
-WORKLOADS = ("chat", "prefix", "prefill", "concurrent", "cold")
+WORKLOADS = ("chat", "prefix", "prefill", "concurrent", "cold", "replay")
 PROMPT_TOKEN_TARGETS = {"prefix": 16384, "prefill": 32768}
 CONCURRENCY_MIN, CONCURRENCY_MAX, CONCURRENCY_DEFAULT = 2, 8, 4
 # About 20 tokens a line with common tokenizers; results report the server's own prompt count.
@@ -86,9 +87,11 @@ class BenchMeasurement:
     concurrency: Optional[int] = None
     aggregate_decode_toks: Optional[float] = None
     aggregate_end_to_end_toks: Optional[float] = None
+    replay: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
+            **({"replay": self.replay} if self.replay is not None else {}),
             "probe_id": BENCH_PROBE_ID,
             "outcome": "measured",
             "workload": self.workload,
@@ -156,6 +159,10 @@ def validate_bench_bounds(runs, gen_tokens, timeout):
 def validate_workload(workload, runs, concurrency):
     if workload not in WORKLOADS:
         raise ValueError("workload must be one of: {0}".format(", ".join(WORKLOADS)))
+    if workload == "replay":
+        if type(concurrency) is not int or concurrency not in (1, 2, 4):
+            raise ValueError("replay concurrency must be 1, 2 or 4")
+        return
     if (not isinstance(concurrency, int) or isinstance(concurrency, bool)
             or not CONCURRENCY_MIN <= concurrency <= CONCURRENCY_MAX):
         raise ValueError("concurrency must be between {0} and {1}".format(CONCURRENCY_MIN, CONCURRENCY_MAX))
@@ -184,10 +191,17 @@ def _filler(tokens):
 
 def measure_runtime(repo, runtime, runs=RUNS_DEFAULT, gen_tokens=GEN_TOKENS_DEFAULT,
                     timeout=TIMEOUT_DEFAULT, chip=None, clock=time.monotonic,
-                    now=None, workload="chat", concurrency=CONCURRENCY_DEFAULT):
+                    now=None, workload="chat", concurrency=CONCURRENCY_DEFAULT, *,
+                    seed=42, turns=3, ttft_budget_ms=None, latency_budget_ms=None, host_ram_gib=None):
     """Measure one already-served model; never starts or downloads anything."""
     validate_bench_bounds(runs, gen_tokens, timeout)
     validate_workload(workload, runs, concurrency)
+    if workload == "replay":
+        if type(seed) is not int or not 0 <= seed <= 2147483647 or type(turns) is not int or not 1 <= turns <= 8:
+            raise ValueError("Use a nonnegative 31-bit seed and 1 to 8 replay turns")
+        if any(type(value) not in (int, float) or not 1 <= value <= 600000
+               for value in (ttft_budget_ms, latency_budget_ms)):
+            raise ValueError("Replay requires first-token and total latency budgets in milliseconds (1–600000)")
     if not isinstance(repo, str) or not repo.strip():
         raise BenchError(
             "invalid_repo",
@@ -216,6 +230,10 @@ def measure_runtime(repo, runtime, runs=RUNS_DEFAULT, gen_tokens=GEN_TOKENS_DEFA
             "The model is not served by the {0} runtime.".format(runtime_name),
             "Load the model in the runtime first; bench never downloads models.",
         )
+
+    if workload == "replay":
+        return _replay(repo, runtime_name, stream_generate, runs, gen_tokens, timeout, concurrency, seed,
+                       turns, ttft_budget_ms, latency_budget_ms, chip, host_ram_gib, clock, now)
 
     deadline = clock() + float(timeout)
     session = secrets.token_hex(4)
@@ -309,17 +327,89 @@ def measure_runtime(repo, runtime, runs=RUNS_DEFAULT, gen_tokens=GEN_TOKENS_DEFA
     )
 
 
+def replay_summary(samples, elapsed, ttft_budget_ms, latency_budget_ms):
+    """Report observed completion latencies and successful requests per wall-clock second."""
+    complete = [s for s in samples if s["status"] == "success"]
+    skipped = sum(s["status"] == "skipped" for s in samples)
+    eligible = sum(s["ttft_ms"] <= ttft_budget_ms and s["elapsed_ms"] <= latency_budget_ms for s in complete)
+
+    def percentiles(key):
+        values = sorted(s[key] for s in complete)
+        return (statistics.median(values) if values else None,
+                values[math.ceil(.95 * len(values)) - 1] if len(values) >= 20 else None)
+
+    p50, p95 = percentiles("elapsed_ms")
+    first_p50, first_p95 = percentiles("ttft_ms")
+    return {"planned": len(samples), "sample_count": len(samples) - skipped, "skipped": skipped,
+            "successes": len(complete), "failures": len(samples) - skipped - len(complete),
+            "timeouts": sum(s["status"] == "timeout" for s in samples),
+            "ttft_budget_ms": ttft_budget_ms, "latency_budget_ms": latency_budget_ms,
+            "within_budget": eligible, "wall_ms": round(elapsed * 1000, 3),
+            "goodput_requests_per_second": round(eligible / elapsed, 6) if elapsed > 0 else None,
+            "p50_ms": p50, "p95_ms": p95, "ttft_p50_ms": first_p50, "ttft_p95_ms": first_p95}
+
+
+def _replay(repo, runtime_name, stream, runs, gen_tokens, timeout, concurrency, seed, turns,
+            ttft_budget, latency_budget, chip, host_ram_gib, clock, now):
+    """Run bounded synthetic conversations. Keep response history only inside its session."""
+    start = clock()
+    deadline = start + timeout
+
+    def conversation(session):
+        rng = random.Random(seed + session)
+        history = "Summarize the following synthetic log. Session {0}.\n".format(session)
+        rows = []
+        failed = False
+        for turn in range(turns):
+            row = {"session": session, "turn": turn, "status": "skipped"}
+            rows.append(row)
+            remaining = deadline - clock()
+            if failed or remaining <= 0:
+                continue
+            history += "User: Queue depth {0}. Describe the trend in one sentence.\nAssistant:".format(rng.randrange(100))
+            answer = []
+            try:
+                sample = _timed_run(stream, repo, gen_tokens, remaining, clock, history, answer=answer)
+                if sample["ttft_ms"] is None:
+                    raise ValueError("No response text")
+                row.update(sample, status="success")
+                history += " " + "".join(answer)[:2048] + "\n"
+            except Exception as error:
+                failed = True
+                timed_out = (isinstance(error, TimeoutError) or getattr(error, "code", None) == "measurement_timeout"
+                             or clock() >= deadline)
+                row["status"] = "timeout" if timed_out else "failed"
+        return rows
+
+    samples = []
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        for run in range(runs):
+            sessions = range(run * concurrency, (run + 1) * concurrency)
+            for rows in pool.map(conversation, sessions):
+                samples.extend(rows)
+    summary = replay_summary(samples, clock() - start, ttft_budget, latency_budget)
+    summary.update(seed=seed, turns=turns, host_ram_gib=host_ram_gib,
+                   host_memory_source="hw.memsize" if host_ram_gib is not None else None,
+                   peak_memory_source=None)
+    return BenchMeasurement(repo=repo, runtime=runtime_name, runs=runs, prompt_tokens=None, gen_tokens=gen_tokens,
+                            ttft_ms=summary["ttft_p50_ms"], elapsed_ms=summary["p50_ms"], decode_toks=None,
+                            prefill_toks=None, spread_pct=None, chip=chip, samples=samples, replay=summary,
+                            workload="replay", concurrency=concurrency, measurement_method="client_wall_clock",
+                            measured_at=now() if callable(now) else _utc_now())
+
+
 def _measurement_timeout():
     return BenchError("measurement_timeout", "The benchmark measurement deadline was exceeded.",
                       "Use fewer runs or a larger timeout for this local model.")
 
 
-def _timed_run(stream_generate, repo, gen_tokens, timeout, clock, prompt=BENCH_PROMPT):
+def _timed_run(stream_generate, repo, gen_tokens, timeout, clock, prompt=BENCH_PROMPT, *, answer=None):
     started = clock()
     deadline = started + timeout
     first_content_at = None
     content_events = 0
     usage = {}
+    history_remaining = 2048
     for event in stream_generate(repo, prompt, gen_tokens, timeout=timeout):
         observed = clock()
         if observed > deadline:
@@ -329,6 +419,10 @@ def _timed_run(stream_generate, repo, gen_tokens, timeout, clock, prompt=BENCH_P
         text = _stream_event_text(event)
         if text:
             content_events += 1
+            if answer is not None and history_remaining:
+                chunk = text[:history_remaining]
+                answer.append(chunk)
+                history_remaining -= len(chunk)
             if first_content_at is None:
                 first_content_at = observed
         usage.update(_stream_event_usage(event))

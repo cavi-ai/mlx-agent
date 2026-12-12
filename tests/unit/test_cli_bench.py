@@ -134,3 +134,18 @@ class BenchCliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReplayCliTests(unittest.TestCase):
+    def test_replay_has_samples_without_chat_evidence(self):
+        args = ["bench", "run", "--repo", "org/model", "--runtime", "mlx_lm", "--workload", "replay",
+                "--concurrency", "2", "--turns", "2", "--seed", "41", "--runs", "1",
+                "--ttft-budget-ms", "200", "--latency-budget-ms", "1000", "--json"]
+        with patch.object(cli, "_bench_runtime_client", return_value=FakeStreamingRuntime(["org/model"])):
+            code, raw = run(args)
+        self.assertEqual(code, 0)
+        data = json.loads(raw)["data"]
+        self.assertIsNone(data["evidence"])
+        self.assertEqual(data["measurement"]["replay"]["sample_count"], 4)
+        self.assertEqual(data["measurement"]["replay"]["seed"], 41)
+        self.assertEqual(run(args + ["--export", "unexpected.jsonl"])[0], 2)

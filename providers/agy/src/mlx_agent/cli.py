@@ -1019,9 +1019,49 @@ def _add_serve_launch_arguments(subparser, *, max_tokens_default, include_launch
     subparser.add_argument("--json", action="store_true")
 
 
-def _add_serve_arguments(parser):
-    from .serve import MAX_TOKENS_DEFAULT
+def _add_serve_key_arguments(actions):
+    key = actions.add_parser("key", help="manage private API key files for model routes and the front door")
+    key_actions = key.add_subparsers(dest="key_command", required=True)
+    for name, help_text in (
+        ("create", "generate a new private key file"),
+        ("import", "save an existing key from piped standard input to a new file"),
+        ("inspect", "check the file and report its verification digest"),
+    ):
+        command = key_actions.add_parser(name, help=help_text)
+        command.add_argument("--api-key-file", required=True, help="path to the private serving key")
+        if name != "create":
+            command.add_argument("--expected-sha256", help="require a match with this existing key digest")
+        command.add_argument("--json", action="store_true")
+
+
+def _add_serve_status_arguments(actions):
+    status = actions.add_parser("status", help="cross-check serve receipts against live processes")
+    status.add_argument("--receipts-dir", default=None)
+    status.add_argument("--json", action="store_true")
+
+
+def _add_serve_discover_arguments(actions):
+    discover = actions.add_parser("discover", help="find engine services across registered and live receipt locations")
+    discover.add_argument("--receipts-dir", action="append", default=[])
+    discover.add_argument("--json", action="store_true")
+
+
+# These commands do not need launch options, runtime probes or the SSD MoE index.
+# Keep the full parser for help, unknown commands and callers inspecting the CLI.
+_SERVE_FOCUSED_PARSERS = {
+    "key": _add_serve_key_arguments,
+    "status": _add_serve_status_arguments,
+    "discover": _add_serve_discover_arguments,
+}
+
+
+def _add_serve_arguments(parser, selected=None):
     actions = parser.add_subparsers(dest="serve_command", required=True)
+    if selected in _SERVE_FOCUSED_PARSERS:
+        _SERVE_FOCUSED_PARSERS[selected](actions)
+        return
+
+    from .serve import MAX_TOKENS_DEFAULT
     tailnet = actions.add_parser("tailnet", help="share an authenticated managed endpoint over Tailscale")
     tailnet_actions = tailnet.add_subparsers(dest="tailnet_command", required=True)
     tailnet_start = tailnet_actions.add_parser("start", help="review and supervise one sharing session")
@@ -1038,18 +1078,7 @@ def _add_serve_arguments(parser):
     tailnet_stop = tailnet_actions.add_parser("stop", help="stop the owned share")
     tailnet_stop.add_argument("--expected-share-id")
     tailnet_stop.add_argument("--json", action="store_true")
-    key = actions.add_parser("key", help="manage private API key files for model routes and the front door")
-    key_actions = key.add_subparsers(dest="key_command", required=True)
-    for name, help_text in (
-        ("create", "generate a new private key file"),
-        ("import", "save an existing key from piped standard input to a new file"),
-        ("inspect", "check the file and report its verification digest"),
-    ):
-        command = key_actions.add_parser(name, help=help_text)
-        command.add_argument("--api-key-file", required=True, help="path to the private serving key")
-        if name != "create":
-            command.add_argument("--expected-sha256", help="require a match with this existing key digest")
-        command.add_argument("--json", action="store_true")
+    _add_serve_key_arguments(actions)
     service = actions.add_parser("protected-service", help="run an authenticated private-worker gateway in the foreground")
     service.add_argument("--describe", action="store_true")
     service.add_argument("--model")
@@ -1107,9 +1136,7 @@ def _add_serve_arguments(parser):
     policy.add_argument("--receipts-dir", default=None)
     policy.add_argument("--json", action="store_true")
     _add_memory_arguments(policy, clear_budget=True)
-    status = actions.add_parser("status", help="cross-check serve receipts against live processes")
-    status.add_argument("--receipts-dir", default=None)
-    status.add_argument("--json", action="store_true")
+    _add_serve_status_arguments(actions)
     duplication = actions.add_parser("duplication-policy", help="inspect or update the host model duplication policy")
     selection = duplication.add_mutually_exclusive_group()
     selection.add_argument("--allow-model", action="append", metavar="MODEL")
@@ -1167,9 +1194,7 @@ def _add_serve_arguments(parser):
             action.add_argument("--preview-hash", required=True)
         action.add_argument("--receipts-dir", default=None)
         action.add_argument("--json", action="store_true")
-    discover = actions.add_parser("discover", help="find engine services across registered and live receipt locations")
-    discover.add_argument("--receipts-dir", action="append", default=[])
-    discover.add_argument("--json", action="store_true")
+    _add_serve_discover_arguments(actions)
     from .ssd_moe_cli import add_inspect_ssd_moe_subcommand
     add_inspect_ssd_moe_subcommand(actions)
 
@@ -1379,9 +1404,6 @@ def _run_serve(arguments):
         ServeError, configure_serve_memory, ensure_serve, reclaim_serve_cache, default_model_present, load_recipes, plan_start, resolve_serve_runtime,
         start_serve, status_serve, stop_serve, unload_serve, wired_port_claim,
     )
-    from .model_serving import ModelServingError
-    from .inference_runner import InferenceError
-    from .task_contracts import TaskError
     operation = "serve-{0}".format(arguments.serve_command)
     try:
         if arguments.serve_command == "duplication-policy":
@@ -1664,10 +1686,17 @@ def _run_serve(arguments):
                 outcome["status"], served_model, receipt["port"], receipt["pid"], receipt.get("log_path", "")
             ),
         )
-    except (ServeError, ModelServingError) as error:
-        result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation, data=error.data)
-    except (InferenceError, TaskError) as error:
-        result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation)
+    except RuntimeError as error:
+        # Loading inference backends just to name their exceptions slows every status poll.
+        from .model_serving import ModelServingError
+        from .inference_runner import InferenceError
+        from .task_contracts import TaskError
+        if isinstance(error, (ServeError, ModelServingError)):
+            result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation, data=error.data)
+        elif isinstance(error, (InferenceError, TaskError)):
+            result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation)
+        else:
+            raise
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
         result = ResultEnvelope.fail(
             operation,
@@ -3370,7 +3399,7 @@ def converter_main(argv=None):
     return _run_convert(parser.parse_args(argv))
 
 
-def build_parser(command=None):
+def build_parser(command=None, *, serve_command=None):
     """Build the parser; given a command name, only that command's arguments are defined."""
     def wanted(name):
         return command is None or command == name
@@ -3394,7 +3423,8 @@ def build_parser(command=None):
          _add_blueprint_arguments),
         ("wire", "render, apply, inspect, or roll back runtime wiring", _add_wire_arguments),
         ("bench", "measure a locally served model without downloading it", _add_bench_arguments),
-        ("serve", "preview and launch a local MLX server (confirmation-gated)", _add_serve_arguments),
+        ("serve", "preview and launch a local MLX server (confirmation-gated)",
+         lambda parser: _add_serve_arguments(parser, serve_command)),
         ("fleet", "render or apply a one-shot per-role router configuration", _add_fleet_arguments),
         ("watch", "snapshot and diff owned models against Hugging Face", _add_watch_arguments),
         ("convert", "preview and quantize a cached model (confirmation-gated)", _add_convert_arguments),
@@ -3448,8 +3478,9 @@ def main(argv=None):
     if raw and raw[0] == "lab":
         from .lab import run
         return run(raw[1:])
-    parser = build_parser(raw[0] if raw and not raw[0].startswith("-") else None)
-    arguments = parser.parse_args(argv)
+    command = raw[0] if raw and not raw[0].startswith("-") else None
+    parser = build_parser(command, serve_command=raw[1] if command == "serve" and len(raw) > 1 else None)
+    arguments = parser.parse_args(raw)
     if arguments.command == "task":
         from .task_cli import run
         return run(arguments)

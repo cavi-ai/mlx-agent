@@ -24,6 +24,7 @@ from .transactions import (
 MAX_ROOTS = 32
 MAX_INDEX_FILES = 256
 MAX_RECORD_BYTES = 16_384
+ROUTING_VERIFY_RESERVE_SECONDS = 1
 _LIVE_GATEWAY_SCRIPTS = ('/mlx_agent/jit_serve.py', '/mlx_agent/task_serve.py')
 
 
@@ -287,6 +288,11 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
         errors.append({'source': str(registry or registry_root()), 'message': str(error)})
     roots = list(dict.fromkeys([str(value) for value in receipts_dirs] + indexed +
                               (live_receipt_roots(errors=errors) if process_roots is None else list(process_roots))))
+    scan_deadline = deadline
+    if routing_only:
+        # Leave time for ps to verify receipts collected before a slow directory.
+        remaining = max(0, deadline - time.monotonic())
+        scan_deadline -= min(ROUTING_VERIFY_RESERVE_SECONDS, remaining / 2)
     if len(roots) > MAX_ROOTS:
         errors.append({'source': 'discovery', 'message': 'Service location limit reached; narrow registered locations.'})
     services = []
@@ -294,18 +300,20 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
     seen = set()
     for value in roots[:MAX_ROOTS]:
         try:
+            if routing_only and time.monotonic() >= scan_deadline:
+                raise TimeoutError('Service routing discovery timed out.')
             root = str(_safe_root(value))
             if root in seen:
                 continue
             seen.add(root)
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= scan_deadline:
                 raise TimeoutError('Service discovery deadline reached')
             if inspect is None:
                 receipts = Path(root) / '.mlx-agent-receipts/serve'
                 if receipts.exists() or receipts.is_symlink():
                     _assert_safe_directory(receipts)
             if routing_only:
-                candidates = routing_candidates(root, deadline)
+                candidates = routing_candidates(root, scan_deadline)
                 if not candidates:
                     continue
                 if sum(len(rows) for _, rows in pending) + len(candidates) > MAX_RECEIPTS:

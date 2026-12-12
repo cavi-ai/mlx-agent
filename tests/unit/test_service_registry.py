@@ -75,6 +75,7 @@ class ServiceRegistryTests(unittest.TestCase):
         self.assertEqual(batches, [[1200, 1201], [1202]])
         self.assertEqual(found["errors"], [])
         self.assertEqual([r["port"] for r in found["services"]], [8100, 8101, 8102])
+        self.assertTrue(all(r["process_started_at"] == "Mon Nov 23 08:00:00 2026" for r in found["services"]))
 
     def test_failed_routing_batch_isolates_bad_sources_and_keeps_verified_routes(self):
         def observe(pids, **kwargs):
@@ -103,6 +104,30 @@ class ServiceRegistryTests(unittest.TestCase):
         batch.assert_called_once()
         self.assertEqual(found["services"], [])
         self.assertCountEqual([e["source"] for e in found["errors"]], list(map(str, roots)))
+
+    def test_slow_receipt_directory_leaves_time_to_verify_other_routes(self):
+        from mlx_agent import serve
+
+        read_receipt = serve._read_receipt
+
+        def read(path):
+            if roots[1] in path.parents:
+                clock.return_value += 7
+            return read_receipt(path)
+
+        observed = {1200: "Mon Nov 23 08:00:00 2026 python --model example/model --port 8100"}
+        with TemporaryDirectory() as folder, patch("time.monotonic", return_value=100) as clock, \
+             patch.object(serve, "_read_receipt", side_effect=read), \
+             patch.object(serve, "_pid_alive", return_value=True), \
+             patch("mlx_agent.process_table.identities", return_value=observed) as identities:
+            roots = self._routing_roots(folder, 2)
+            directory = roots[1] / ".mlx-agent-receipts" / "serve"
+            (directory / "8102.json").write_text((directory / "8101.json").read_text())
+            found = discover_services(roots, registry=roots[0] / "index", process_roots=[], routing_only=True)
+
+        self.assertEqual([r["port"] for r in found["services"]], [8100])
+        self.assertEqual([e["source"] for e in found["errors"]], [str(roots[1])])
+        self.assertEqual(identities.call_args.kwargs["timeout"], 1)
 
     def test_malformed_routing_receipts_do_not_interrupt_identity_checks(self):
         from mlx_agent.serve import routing_receipts

@@ -756,8 +756,10 @@ class TaskQueueTests(unittest.TestCase):
             "    with order_log.open('a') as f: f.write(state + '\\n')\n"
             "    if state.startswith('hold'):\n"
             f"        marker = Path({str(self.gate)!r})\n"
-            "        deadline = time.monotonic() + 8\n"
-            "        while not marker.exists() and time.monotonic() < deadline:\n"
+            "        deadline = time.monotonic() + 60\n"
+            "        while not marker.exists():\n"
+            "            if time.monotonic() >= deadline:\n"
+            "                raise TimeoutError('Test did not release the held task')\n"
             "            time.sleep(0.01)\n"
             "    return {'answers': {'route': state}}\n"
         )
@@ -852,6 +854,18 @@ class TaskQueueTests(unittest.TestCase):
             headers,
         )
 
+    def _wait_for_hold(self, identifier, state):
+        # The worker records its input just before waiting for the release file.
+        deadline = time.monotonic() + 15
+        while not self.order_log.exists() or not self.order_log.stat().st_size:
+            record = self.server.controller.store.get(identifier)
+            self.assertIn(record["state"], ("starting", "running"), record)
+            if time.monotonic() >= deadline:
+                self.fail(f"Worker never reached {state}: {record}")
+            time.sleep(0.02)
+        self.assertEqual(self.order_log.read_text().splitlines(), [state])
+        self.assertEqual(self.server.controller.store.get(identifier)["state"], "running")
+
     def test_concurrent_tasks_queue_fairly_expose_eta_keep_schema_valid_and_cap_with_429(self):
         # 1st task starts active and holds
         s1, h1, r1 = self._submit("hold-1", agent="setup")
@@ -862,12 +876,7 @@ class TaskQueueTests(unittest.TestCase):
         self.assertIn("x-mlx-estimated-wait-ms", h1)
         self.assertIn("x-mlx-active-requests", h1)
 
-        # Wait until task 1 is actually running
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if self.server.controller.store.get(r1["id"])["state"] == "running":
-                break
-            time.sleep(0.02)
+        self._wait_for_hold(r1["id"], "hold-1")
 
         # Submit 4 queued tasks (fills max_queued_tasks=4): 3 from agent-a, 1 from agent-b
         s2, h2, r2 = self._submit("A1", agent="agent-a")
@@ -1017,11 +1026,7 @@ class TaskQueueTests(unittest.TestCase):
     def test_systemone_coordinates_cleanly_with_active_task_without_409(self):
         s1, _, r1 = self._submit("hold-sys", agent="task-caller")
         self.assertEqual(s1, 202)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if self.server.controller.store.get(r1["id"])["state"] == "running":
-                break
-            time.sleep(0.02)
+        self._wait_for_hold(r1["id"], "hold-sys")
 
         def call_systemone():
             return self._req(
@@ -1142,12 +1147,7 @@ class TaskQueueTests(unittest.TestCase):
         with mock.patch.object(controller.resident, "_start", side_effect=counted_start):
             s1, _, r1 = self._submit("hold-warm", agent="agent-1")
             self.assertEqual(s1, 202, r1)
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                if controller.store.get(r1["id"])["state"] == "running":
-                    break
-                time.sleep(0.02)
-            self.assertEqual(controller.store.get(r1["id"])["state"], "running")
+            self._wait_for_hold(r1["id"], "hold-warm")
 
             # Queue a second task while the first is running
             s2, _, r2 = self._submit("after-warm", agent="agent-2")

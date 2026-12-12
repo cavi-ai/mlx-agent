@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Speed up front door refreshes by checking processes in batches across service directories and sharing retirement checks across routes for the same model.
 - Create, import and verify private API key files for the front door and model routes with `serve key`.
 - Accept SafeTensors files with null metadata so valid MLX training and fusion outputs pass verification.
 - Hold compute ownership through training and fusion startup, verify tensor layouts before completion, and report cancellation only after the training group exits.

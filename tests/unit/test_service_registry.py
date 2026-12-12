@@ -502,6 +502,79 @@ class ServiceRegistryTests(unittest.TestCase):
             finally:
                 process.terminate(); process.wait(timeout=5)
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'Native gateway discovery uses libproc.')
+    def test_native_discovery_recognizes_only_live_gateway_arguments_without_ps(self):
+        with TemporaryDirectory(prefix='gateway space ') as folder:
+            script = '/fixture/mlx_agent/task_serve.py'
+            config = str(Path(folder) / '.mlx-agent-receipts/serve/19082.jit-config.json')
+            child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()', script, '--config', config],
+                                     stdin=subprocess.PIPE, start_new_session=True)
+            # Isolate the scan from other applications that might require a ps fallback.
+            with patch('mlx_agent.process_table.darwin_user_pids', return_value=[child.pid]), \
+                 patch('mlx_agent.service_registry.subprocess.run', side_effect=FileNotFoundError('no ps')):
+                errors = []
+                try:
+                    self.assertEqual(live_receipt_roots(errors=errors), [folder])
+                finally:
+                    child.communicate(timeout=5)
+                self.assertEqual(live_receipt_roots(errors=errors), [])
+                self.assertFalse(errors)
+
+    @patch('mlx_agent.process_table.darwin_argument_buffer', bytearray)
+    @patch('sys.platform', 'darwin')
+    def test_native_scan_rechecks_owner_and_never_uses_over_budget_arguments(self):
+        def argv(root):
+            return b'python\0/app/mlx_agent/jit_serve.py\0--config\0/' + root + b'/.mlx-agent-receipts/serve/1.jit-config.json\0'
+
+        commands = {1: argv(b'first'), 2: argv(b'next')}
+        with patch('mlx_agent.process_table.darwin_user_pids', return_value=[1, 2]), \
+             patch('mlx_agent.process_table.darwin_arguments', side_effect=lambda pid, _: commands[pid]):
+            with patch('mlx_agent.process_table.darwin_process_uid', side_effect=[os.getuid(), os.getuid() + 1]):
+                errors = []
+                self.assertEqual(live_receipt_roots(errors=errors), ['/first'])
+                self.assertFalse(errors)
+            for bound, limit in [('MAX_PROCESS_ROWS', 1), ('MAX_PROCESS_CHARS', len(commands[1]))]:
+                with self.subTest(bound=bound), patch('mlx_agent.service_registry.' + bound, limit), \
+                     patch('mlx_agent.process_table.darwin_process_uid', return_value=os.getuid()):
+                    errors = []
+                    self.assertEqual(live_receipt_roots(errors=errors), ['/first'])
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn('scan limit', errors[0]['message'])
+
+    @patch('mlx_agent.process_table.darwin_argument_buffer', bytearray)
+    @patch('sys.platform', 'darwin')
+    def test_unreadable_live_process_and_failed_fallback_preserve_prior_gateways(self):
+        command = b'python\0/app/mlx_agent/jit_serve.py\0--config\0/good/.mlx-agent-receipts/serve/1.jit-config.json\0'
+        with patch('mlx_agent.process_table.darwin_user_pids', return_value=[1, 2]), \
+             patch('mlx_agent.process_table.darwin_arguments', side_effect=[command, PermissionError()]), \
+             patch('mlx_agent.process_table.darwin_process_uid', return_value=os.getuid()), \
+             patch('subprocess.run', side_effect=OSError('fallback unavailable')):
+            errors = []
+            self.assertEqual(live_receipt_roots(errors=errors), ['/good'])
+            self.assertEqual(errors, [{'source': 'local processes', 'message': 'fallback unavailable'}])
+
+    @patch('mlx_agent.process_table.darwin_argument_buffer', bytearray)
+    def test_unavailable_native_scan_falls_back_only_within_remaining_budget(self):
+        config = '/legacy/.mlx-agent-receipts/serve/1.jit-config.json'
+        argv = ['python', '/engine/mlx_agent/task_serve.py', '--config', config]
+        output = f"42 {os.getuid()} {' '.join(argv)}\n"
+        for elapsed in (1.5, 2.0):
+            with self.subTest(elapsed=elapsed), patch('sys.platform', 'darwin'), \
+                 patch('mlx_agent.process_table.darwin_user_pids', side_effect=PermissionError()), \
+                 patch('mlx_agent.service_registry.time.monotonic', side_effect=[0, elapsed, elapsed]), \
+                 patch('mlx_agent.service_registry._process_arguments', return_value=argv), \
+                 patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, output)) as run:
+                errors = []
+                found = live_receipt_roots(errors=errors)
+                if elapsed < 2:
+                    self.assertEqual(found, ['/legacy'])
+                    self.assertFalse(errors)
+                    self.assertEqual(run.call_args.kwargs['timeout'], 2 - elapsed)
+                else:
+                    run.assert_not_called()
+                    self.assertEqual(found, [])
+                    self.assertIn('timed out', errors[0]['message'])
+
 
     def test_independent_roots_survive_concurrent_registration(self):
         with TemporaryDirectory() as folder:

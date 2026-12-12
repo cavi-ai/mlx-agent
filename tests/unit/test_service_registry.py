@@ -38,6 +38,8 @@ class ServiceRegistryTests(unittest.TestCase):
         return roots, identities
 
     def test_claims_get_a_fresh_identity_batch_and_reject_changed_owners(self):
+        from mlx_agent import model_serving
+
         batches = []
 
         def observe(pids, **kwargs):
@@ -48,8 +50,8 @@ class ServiceRegistryTests(unittest.TestCase):
             changed[1201] = rows[1201].replace("2026", "2027")
             changed[1202] = rows[1202].replace("example/model", "another/model")
             path = roots[3] / ".mlx-agent-receipts/serve/8103.json"
-            path.write_text(json.dumps(dict(json.loads(path.read_text()), api_key_sha256="a" * 64)))
-            from mlx_agent import model_serving
+            digest = hashlib.sha256(b"changed receipt").hexdigest()
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), api_key_sha256=digest)))
             key = hashlib.sha256(str(roots[4]).encode()).hexdigest()
             state = model_serving.state_root()
             claims = model_serving._read_claims(state, key)

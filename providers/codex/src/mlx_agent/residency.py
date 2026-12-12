@@ -80,9 +80,19 @@ class MemoryRegistry:
         return not observed or observed == identity
 
     def _prune(self, rows):
-        for key, row in list(rows.items()):
+        mine = list(self.owner) if self.owner is not None else None
+        others = [(key, row) for key, row in rows.items() if row['owner'] != mine]
+        observed = {}
+        if len(others) > 1 and self.inspector is process_identity and self.alive is process_alive:
+            from .process_table import identities
+            try:
+                observed = identities({row['owner'][0] for _, row in others})
+            except (OSError, ValueError, SubprocessError):
+                pass
+        for key, row in others:
             owner = row['owner']
-            if self.owner is not None and owner == list(self.owner):
+            # Only a positive match can skip the individual owner and worker checks.
+            if observed.get(owner[0]) == owner[1]:
                 continue
             try:
                 if self._live(*owner):

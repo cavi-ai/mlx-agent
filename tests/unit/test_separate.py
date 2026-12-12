@@ -98,6 +98,26 @@ class SeparateTests(unittest.TestCase):
         self.assertEqual((result["prompt"], result["sample_rate"]), ("drums", 48000))
         self.assertTrue((self.package / "mlx_agent_ports" / "sam_audio" / "__init__.py").is_file())
 
+    def test_anchor_contract_preserves_signs_and_rejects_a_text_only_result(self):
+        spans = [["-", 0.0, 0.25], ["+", 0.25, 1]]
+        plan = self.plan(self.model("sam_audio"), prompt="clap", anchors=spans)
+        self.assertEqual(json.loads(plan["argv"][-1].removeprefix("--anchors=")), spans)
+        from mlx_agent.separate import CONTRACT
+        result = {"path": str(self.out), "rest": None}
+        self.assertFalse(CONTRACT.accept(result, plan))
+        self.assertFalse(CONTRACT.accept(dict(result, anchors=[spans[1]]), plan))
+        self.assertTrue(CONTRACT.accept(dict(result, anchors=spans), plan))
+
+    def test_anchors_refuse_ambiguous_or_unsupported_input(self):
+        sam = self.model("sam_audio")
+        for anchors in ([], "1,2", [["?", 0, 1]], [["+", True, 1]], [["-", 0, float("nan")]],
+                        [["+", -0.1, 0.2]], [["+", 1, 1]], [["-", 0, 11]],
+                        [["+", 1, 2], ["-", 0, 1.1]], [["+", 10 ** 400, 1]]):
+            with self.subTest(anchors=anchors), self.assertRaises(SeparateError):
+                self.plan(sam, prompt="clap", anchors=anchors)
+        with self.assertRaisesRegex(SeparateError, "SAM-Audio"):
+            self.plan(self.model("mel_band_roformer"), anchors=[["+", 0, 1]])
+
     def test_dash_prefixed_prompt_reaches_the_runner(self):
         plan = self.plan(self.model("sam_audio"), prompt="-drums")
         name = "mlx_audio.mlx_agent_ports.sam_audio"

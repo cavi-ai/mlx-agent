@@ -339,6 +339,11 @@ absolute `audio_path`. Optional `part` is `stem` (default: the vocals or the
 prompted sound) or `rest` (everything else); SAM-Audio needs a `prompt` such as
 `drums`, and Mel-Band-RoFormer takes none.
 
+For a SAM-Audio excerpt up to 10 seconds, include
+`"anchors": [["+",0.5,0.85],["-",1.0,1.35]]` alongside `prompt` in
+`parameters`. The same [time span rules](local-inference.md) apply when
+selecting either the stem or the remainder.
+
 ```json
 {
   "schema": "task-request/2",

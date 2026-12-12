@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Create, import and verify private API key files for the front door and model routes with `serve key`.
 - Hold compute ownership through training and fusion startup, verify tensor layouts before completion, and report cancellation only after the training group exits.
 - Recover task admission after a failed worker start and prevent dispatch while model maintenance is active.
 - Stream training snapshots, release the first model before an evaluation reload and count discarded expert reads.

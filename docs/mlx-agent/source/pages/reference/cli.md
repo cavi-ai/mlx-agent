@@ -39,6 +39,8 @@ python3 scripts/mlx-agent intake fetch --help
 | `convert transcribe/separate/decide/generate/speak/music/describe/video/mesh` | Execute supported local inference tasks. |
 | `task capabilities/start/status/list/result/cancel/verify-model` | Manage durable local classification and media tasks. See [Durable inference tasks](../lifecycle/tasks.md). |
 | `serve start/status/stop` | Launch and inspect receipt-owned local servers. |
+| `serve key create/import/inspect` | Manage [private serving keys](../lifecycle/serve.md#api-key-authentication) and verify their digests. |
+| `serve front-door` | Route requests through one authenticated loopback port to models that share its key. |
 | `serve tailnet start/status/stop` | Review and supervise an authenticated Tailnet share. |
 | `serve duplication-policy` | Inspect or set exact model exceptions for duplicate serving. |
 | `serve discover` | Find services across registered receipt locations and installed runtime inventories. |

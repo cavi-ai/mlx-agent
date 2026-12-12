@@ -60,6 +60,55 @@ class TaskSchemaTests(unittest.TestCase):
                        dict(image_understanding, parameters={"image_path": "/images/a.gif", "prompt": "x", "fps": 1.0})))
         self.assert_parity("task-request.schema.json", validate_request, values)
 
+    def test_source_separation_request_schema_matches_runtime_for_time_anchors(self):
+        schema = json.loads((ROOT / "schemas" / "task-request.schema.json").read_text())
+        validator = Draft202012Validator(schema)
+        audio = {"audio_path": "/audio/input.wav"}
+        prompt = dict(audio, prompt="drums")
+        spans = [["+", 0, 0.5], ["-", 0.5, 10]]
+        max_spans = [["+", i / 8, (i + 1) / 8] for i in range(64)]
+        request = {"schema": "task-request/2", "kind": "source_separation", "model_path": "/models/local"}
+
+        valid = {
+            "vocal separation": audio,
+            "text-only separation": prompt,
+            "timed separation": dict(prompt, anchors=spans),
+            "timed remainder": dict(prompt, part="rest", anchors=max_spans),
+        }
+        for case, parameters in valid.items():
+            with self.subTest(case=case):
+                candidate = dict(request, parameters=parameters)
+                validator.validate(candidate)
+                self.assertEqual(validate_request(candidate), candidate)
+
+        invalid = {
+            "missing prompt": dict(audio, anchors=spans),
+            "blank prompt": dict(prompt, prompt=" \t", anchors=spans),
+            "null anchors": dict(prompt, anchors=None),
+            "empty anchors": dict(prompt, anchors=[]),
+            "too many spans": dict(prompt, anchors=max_spans + [["-", 8, 9]]),
+            "anchor object": dict(prompt, anchors=[{"sign": "+", "start": 0, "end": 1}]),
+            "short span": dict(prompt, anchors=[["+", 0]]),
+            "long span": dict(prompt, anchors=[["+", 0, 1, 2]]),
+            "unknown sign": dict(prompt, anchors=[["?", 0, 1]]),
+            "boolean endpoint": dict(prompt, anchors=[["+", False, 1]]),
+            "string endpoint": dict(prompt, anchors=[["+", 0, "1"]]),
+            "start before zero": dict(prompt, anchors=[["+", -0.5, 1]]),
+            "end after ten": dict(prompt, anchors=[["-", 0, 10.5]]),
+            "duplicate span": dict(prompt, anchors=[spans[0], spans[0]]),
+        }
+        for case, parameters in invalid.items():
+            with self.subTest(case=case):
+                candidate = dict(request, parameters=parameters)
+                self.assertFalse(validator.is_valid(candidate))
+                with self.assertRaises(TaskError):
+                    validate_request(candidate)
+
+        legacy = dict(request, schema="task-request/1", parameters=dict(prompt, anchors=spans))
+        self.assertFalse(validator.is_valid(legacy))
+        with self.assertRaises(TaskError):
+            validate_request(legacy)
+
     def test_task_run_schema_matches_runtime(self):
         with TemporaryDirectory() as directory:
             store = TaskStore(Path(directory).resolve() / "tasks")

@@ -57,11 +57,22 @@ class TrainingLifecycleTests(unittest.TestCase):
             members.return_value = []
             self.assertEqual(lora.status_lora(self.root, pid_alive=lambda _: False)[0]["state"], "cancelled")
 
+    def test_mlx_null_metadata_is_valid_for_adapters_and_fused_shards(self):
+        adapter = _make_adapter(self.root)
+        tensor = adapter / "adapters.safetensors"
+        fields = {"weight": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}
+        for metadata, valid in ((None, True), ({"format": "mlx"}, True), ([], False), ({"n": 1}, False)):
+            with self.subTest(metadata=metadata):
+                header = json.dumps({"__metadata__": metadata, **fields}).encode()
+                tensor.write_bytes(len(header).to_bytes(8, "little") + header + b"1234")
+                self.assertEqual(bool(lora.adapter_identity(adapter)), valid)
+                self.assertEqual(bool(fuse.fused_model_identity(adapter)), valid)
+
     def test_bad_tensor_shape_cannot_be_certified(self):
         adapter = _make_adapter(self.root)
         tensor = adapter / "adapters.safetensors"
         for fields in (
-            {"x": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}},
+            {"__metadata__": None, "x": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}},
             {"x": {"dtype": "I16", "shape": [1], "data_offsets": [0, 2]}},
             {key: {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]} for key in ("x", "y")},
         ):

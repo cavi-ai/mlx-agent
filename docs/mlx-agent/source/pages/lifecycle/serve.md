@@ -2,9 +2,13 @@
 
 ## Shared instruction prefixes
 
-A supervised MLX-LM endpoint can reuse a verified leading system instruction and its tool definitions across requests. Set `--shared-prefix-cache-mib` to 16–2048 with `--jit` and `--api-key-file` on both preview and confirmed launch. The key authorizes one project endpoint; everyone holding it shares this prefix cache.
+A supervised MLX-LM endpoint can reuse a verified leading system instruction and its tool definitions across requests. Set `--shared-prefix-cache-mib` to 16–2048 with `--jit` and `--api-key-file` on both preview and confirmed launch. Everyone holding the endpoint key shares this prefix cache.
 
-The budget is included in memory admission. Prefixes stay in worker memory and are released when the worker unloads. Requests without a supported instruction boundary use ordinary generation. The supported runtime is MLX-LM 0.31.3 with MLX 0.32.0; the reviewed runtime files must match the serving preview.
+Reuse requires an exact match of the verified system tokens on the same worker. You can change the user message while keeping the same instructions. If a change to the instructions or tool definitions changes those tokens, the worker processes the new prefix in full. Requests without a supported instruction boundary use ordinary generation. Shared prefixes are unavailable when serving an adapter or a training receipt.
+
+The worker keeps up to 128 prefixes within the configured KV cache budget. It skips any single prefix larger than the budget. If adding a prefix would exceed either limit, the worker evicts the least recently used prefixes first. Memory admission includes the cache budget, and unloading the worker releases the cache.
+
+The supported runtime is MLX-LM 0.31.3 with MLX 0.32.0. The runtime and cache implementation must match the serving preview. Preview again after upgrading either one.
 
 ## Prompt prefix cache
 

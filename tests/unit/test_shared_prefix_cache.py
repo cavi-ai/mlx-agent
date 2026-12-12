@@ -8,31 +8,6 @@ class Cache:
         self.offset, self.nbytes = offset, nbytes
 
 
-class Native:
-    def __init__(self):
-        self.entries = {}
-        self.nbytes = 0
-
-    def __len__(self):
-        return len(self.entries)
-
-    def insert_cache(self, model, tokens, state, **kwargs):
-        self.entries[tuple(tokens)] = state
-        self.nbytes = sum(sum(c.nbytes for c in s) for s in self.entries.values())
-
-    def fetch_nearest_cache(self, model, tokens):
-        for key, state in self.entries.items():
-            if tokens[:len(key)] == list(key):
-                import copy
-                return copy.deepcopy(state), tokens[len(key):]
-        return None, tokens
-
-    def trim_to(self, **kwargs):
-        if kwargs.get('n_bytes') == 0:
-            self.entries.clear()
-            self.nbytes = 0
-
-
 class PrefixCacheTests(unittest.TestCase):
  def test_eligible_prefix_only_exact_pre_user_segment(self):
     assert eligible_prefix([1, 2, 3, 4], [[1, 2], [3, 4]], ['system', 'user'], [1, 2, 9],
@@ -44,17 +19,56 @@ class PrefixCacheTests(unittest.TestCase):
 
 
  def test_cache_only_admits_authorized_prefix_and_isolates_returned_state(self):
-    native = Native()
-    cache = PrefixCache(native, Cache, 16)
+    cache = PrefixCache(Cache, 16)
     cache.insert_cache('model', [1, 2, 3], [Cache(3)], cache_type='assistant')
+    cache.insert_cache('model', [1, 3], [Cache(2)], cache_type=SystemSegment((1, 2)))
+    self.assertEqual(len(cache), 0)
     cache.insert_cache('model', [1, 2], [Cache(2)], cache_type=SystemSegment((1, 2)))
-    result, rest = cache.fetch_nearest_cache('model', ScopedPrompt([1, 2, 9], (1, 2)))
-    assert rest == [9]
+    prompt = ScopedPrompt([1, 2, 9], (1, 2))
+    result, rest = cache.fetch_nearest_cache('model', prompt)
+    self.assertEqual(rest, [9])
     result[0].offset = 20
-    assert native.entries[(1, 2)][0].offset == 2
-    assert cache.fetch_nearest_cache('model', [5, 2, 9]) == (None, [5, 2, 9])
     cache.insert_cache('model', [1, 2], [Cache(3)], cache_type=SystemSegment((1, 2)))
-    assert native.entries[(1, 2)][0].offset == 2
+    self.assertEqual(cache.fetch_nearest_cache('model', prompt)[0][0].offset, 2)
+    self.assertEqual(cache.fetch_nearest_cache('other', prompt), (None, prompt))
+    for tokens in (list(prompt), ScopedPrompt([5, 2, 9], (1, 2)),
+                   ScopedPrompt([1, 2, 9], (1,)), ScopedPrompt([1, 2, 3, 9], (1, 2, 3))):
+        self.assertEqual(cache.fetch_nearest_cache('model', tokens), (None, tokens))
+
+ def test_hits_keep_hot_instructions_resident_under_byte_pressure(self):
+    cache = PrefixCache(Cache, 16)
+    first, second, third = (1,), (1, 2), (1, 3)
+
+    def save(prefix, size=8):
+        cache.insert_cache('m', list(prefix), [Cache(len(prefix), size)], cache_type=SystemSegment(prefix))
+
+    def lookup(prefix):
+        return cache.fetch_nearest_cache('m', ScopedPrompt([*prefix, 9], prefix))[0]
+
+    save(first)
+    save(second)
+    self.assertIsNotNone(lookup(first))
+    save(third)
+    self.assertIsNone(lookup(second))
+    self.assertIsNotNone(lookup(first))
+    save(first, 17)
+    self.assertEqual(lookup(first)[0].nbytes, 8)
+    save(first, 4)
+    self.assertEqual(cache.stats_by_type()['system'], {'n_sequences': 2, 'n_bytes': 12})
+    cache.trim_to(n_bytes=8)
+    self.assertIsNone(lookup(third))
+    self.assertEqual(cache.nbytes, 4)
+    cache.trim_to(n_bytes=-1)
+    self.assertEqual((len(cache), cache.nbytes), (0, 0))
+
+ def test_entry_limit_and_runtime_trim_discard_oldest_first(self):
+    cache = PrefixCache(Cache, 4096)
+    for token in range(129):
+        cache.insert_cache('m', [token], [Cache(1)], cache_type=SystemSegment((token,)))
+    self.assertEqual((len(cache), cache.nbytes), (128, 1024))
+    cache.trim_to(n_sequences=1)
+    self.assertEqual((len(cache), cache.nbytes), (1, 8))
+    self.assertIsNotNone(cache.fetch_nearest_cache('m', ScopedPrompt([128, 9], (128,)))[0])
 
 class PolicyTests(unittest.TestCase):
  def test_scope_requires_key_and_valid_budget(self):

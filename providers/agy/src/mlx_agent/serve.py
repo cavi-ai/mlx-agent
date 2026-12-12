@@ -748,6 +748,8 @@ def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.s
 
 
 def _pid_alive(pid):
+    if type(pid) is not int or not 0 < pid < 2**31:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -1034,7 +1036,14 @@ def ensure_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
     )
 
 
-def _read_receipt(path):
+def _status_warning(root, errors, message):
+    if errors is not None:
+        warning = {"source": str(root.absolute().parent.parent), "message": message}
+        if warning not in errors:
+            errors.append(warning)
+
+
+def _read_receipt(path, *, errors=None):
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as source:
@@ -1049,7 +1058,8 @@ def _read_receipt(path):
         return None
     if not isinstance(value, dict) or value.get("kind") != SERVE_RECEIPT_KIND:
         return None
-    if not isinstance(value.get("pid"), int) or isinstance(value.get("pid"), bool):
+    if type(value.get("pid")) is not int or not 0 < value["pid"] < 2**31:
+        _status_warning(Path(path).parent, errors, "Invalid service PID in receipt")
         return None
     if not isinstance(value.get("argv"), list) or not isinstance(value.get("port"), int):
         return None
@@ -1079,7 +1089,7 @@ def routing_candidates(receipts_dir, deadline):
                 if not re.fullmatch(r"[0-9]{1,5}\.json", entry.name):
                     continue
                 receipt = _read_receipt(root / entry.name)
-                if (receipt is not None and 0 < receipt["pid"] < 2**31
+                if (receipt is not None
                         and entry.name == f'{receipt["port"]}.json'
                         and (receipt.get("jit") or receipt.get("runtime") == "tasks")):
                     receipts.append(receipt)
@@ -1113,8 +1123,9 @@ def verify_routing_receipts(receipts, deadline):
     return routes
 
 
-def _status_identities(pids, deadline):
+def status_identities(candidates, deadline):
     """Read start times and commands together, falling back per PID on a missing or malformed row."""
+    pids = {row["pid"] for _, row, alive in candidates if alive}
     if not pids:
         return {}
     from .process_table import identities
@@ -1135,13 +1146,49 @@ def _status_identities(pids, deadline):
     return result
 
 
+def status_candidates(receipts_dir, deadline, errors, pid_alive=_pid_alive):
+    """Yield one directory's status inputs in stable receipt order."""
+    root = receipts_root(receipts_dir)
+    if not root.is_dir():
+        return
+    paths = []
+    with os.scandir(root) as directory:
+        for index, entry in enumerate(directory):
+            if errors is not None and index >= MAX_RECEIPTS * 8:
+                _status_warning(root, errors, "Service receipt directory exceeds the discovery scan limit")
+                break
+            if entry.name.endswith(".json"):
+                paths.append(root / entry.name)
+    count = 0
+    for path in sorted(paths):
+        if deadline is not None and time.monotonic() >= deadline:
+            _status_warning(root, errors, "Service status deadline reached")
+            break
+        receipt = _read_receipt(path, errors=errors)
+        if receipt is None:
+            continue
+        if count >= MAX_RECEIPTS:
+            _status_warning(root, errors, "Service status receipt limit reached")
+            break
+        count += 1
+        yield path, receipt, pid_alive(receipt["pid"])
+        if count == MAX_RECEIPTS and errors is None:
+            break
+
+
 def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_command, deadline=None, errors=None):
     """Cross-check serve receipts against live processes; read-only."""
-    root = receipts_root(receipts_dir)
-    entries = []
-    if not root.is_dir():
-        return entries
+    pending = status_candidates(receipts_dir, deadline, errors, pid_alive)
+    observed = {}
+    if pid_command is _pid_command:
+        pending = list(pending)
+        observed = status_identities(pending, deadline)
+    return status_entries(pending, observed, deadline, errors, pid_command)
 
+
+def status_entries(pending, observed, deadline, errors, pid_command=_pid_command):
+    """Describe one directory's services using the current discovery pass's process snapshot."""
+    entries = []
     timed_out = False
 
     def remaining_timeout(limit):
@@ -1151,27 +1198,11 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
         nonlocal timed_out
         if not timed_out and deadline is not None and time.monotonic() >= deadline:
             timed_out = True
-            if errors is not None:
-                errors.append({"source": str(root.absolute().parent.parent), "message": "Service status deadline reached"})
+            _status_warning(root, errors, "Service status deadline reached")
         return timed_out
 
-    def candidates():
-        count = 0
-        for path in sorted(root.glob("*.json")):
-            if count >= MAX_RECEIPTS or expired():
-                break
-            receipt = _read_receipt(path)
-            if receipt is not None:
-                count += 1
-                yield path, receipt, pid_alive(receipt["pid"])
-
-    pending = candidates()
-    observed = {}
-    if pid_command is _pid_command:
-        pending = list(pending)
-        live = {row["pid"] for _, row, alive in pending if alive and row["pid"] > 0}
-        observed = _status_identities(live, deadline)
     for path, receipt, alive in pending:
+        root = path.parent
         if pid_command is _pid_command and expired():
             break
         pid = receipt["pid"]

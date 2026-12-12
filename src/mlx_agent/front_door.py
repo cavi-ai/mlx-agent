@@ -174,7 +174,13 @@ class FrontDoorServer(ThreadingHTTPServer):
             interval = REFRESH_RETRY_SECONDS if refresh else REFRESH_SECONDS
             if not self.refreshing and elapsed >= interval:
                 self.refreshing = True
-                threading.Thread(target=self._refresh_routes, daemon=True).start()
+                try:
+                    threading.Thread(target=self._refresh_routes, daemon=True).start()
+                except (RuntimeError, OSError):
+                    # No worker will reset the flags. Keep the previous table's original expiry.
+                    self.refreshing = False
+                    self.degraded = True
+                    self.attempted_at = now
             expired = self.table is None or now - self.loaded_at > MAX_STALE_SECONDS
             if self.refreshing and (wait or expired):
                 self.condition.wait_for(lambda: not self.refreshing, timeout=REFRESH_WAIT_SECONDS)

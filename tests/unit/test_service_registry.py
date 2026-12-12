@@ -98,6 +98,31 @@ class ServiceRegistryTests(unittest.TestCase):
             self.assertEqual([call.args[0][2] for call in fallback.call_args_list], ["1201", "1201"])
             self.assertEqual([call.kwargs["timeout"] for call in fallback.call_args_list], [0.5, 0.5])
 
+    def test_slow_claim_read_leaves_time_to_verify_collected_owners(self):
+        from mlx_agent import model_serving
+
+        receipt_source = model_serving._receipt_source
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
+             patch("mlx_agent.serve.os.kill", return_value=None), \
+             patch("time.monotonic", return_value=100) as clock:
+            roots, rows = self._claimed_roots(folder, 3)
+
+            def read(item):
+                if item["pid"] == 1201:
+                    clock.return_value = 107.5
+                if item["pid"] == 1202:
+                    clock.return_value = 108
+                return receipt_source(item)
+
+            with patch.object(model_serving, "_receipt_source", side_effect=read), \
+                 patch("mlx_agent.process_table.identities", return_value=rows) as observe:
+                found = discover_services(roots, process_roots=[])
+
+        self.assertEqual([item["service_id"] is not None for item in found["services"]],
+                         [True, True, False])
+        self.assertEqual([error["source"] for error in found["errors"]], [str(roots[2])])
+        self.assertEqual(observe.call_args.kwargs["timeout"], 0.5)
+
     def test_claim_verification_cannot_run_past_the_inventory_deadline(self):
         with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
              patch("mlx_agent.serve.os.kill", return_value=None), \

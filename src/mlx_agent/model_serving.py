@@ -525,9 +525,10 @@ def resolve_receipt_endpoint(item):
 def attach_receipt_endpoints(items, deadline, errors):
     """Recheck ready owners in one fresh snapshot after reading the claims for this batch."""
     from .serve import process_identities, retry_identity
+    from .service_registry import VERIFY_RESERVE_SECONDS
 
-    def expired(item):
-        if time.monotonic() < deadline:
+    def expired(item, cutoff=deadline):
+        if time.monotonic() < cutoff:
             return False
         error = {'source': item['receipts_dir'], 'message': 'Service ownership verification deadline reached'}
         if error not in errors:
@@ -541,10 +542,13 @@ def attach_receipt_endpoints(items, deadline, errors):
 
     failures = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError)
     pending = []
+    # Verify collected claims before starting more receipt reads near the deadline.
+    remaining = max(0, deadline - time.monotonic())
+    claim_cutoff = deadline - min(VERIFY_RESERVE_SECONDS, remaining / 2)
     for item in items:
         item['service_id'] = None
         item.pop('endpoint', None)
-        if expired(item):
+        if expired(item, claim_cutoff if pending else deadline):
             continue
         try:
             endpoint, claim = _receipt_source(item)

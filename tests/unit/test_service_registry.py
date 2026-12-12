@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -45,6 +46,107 @@ class ServiceRegistryTests(unittest.TestCase):
             control.assert_not_called()
             self.assertEqual(found["errors"], [])
             self.assertEqual([entry["port"] for entry in found["services"]], [8091])
+
+    def _routing_roots(self, folder, count):
+        roots = [Path(folder).resolve() / str(i) for i in range(count)]
+        for i, root in enumerate(roots):
+            receipts = root / ".mlx-agent-receipts" / "serve"
+            receipts.mkdir(parents=True)
+            port = 8100 + i
+            (receipts / f"{port}.json").write_text(json.dumps({
+                "kind": "serve", "runtime": "tasks", "pid": 1200 + i, "port": port,
+                "repo": "example/model", "argv": ["python", "--model", "example/model", "--port", str(port)],
+            }))
+        return roots
+
+    def test_routing_batches_across_roots_without_exceeding_the_receipt_limit(self):
+        batches = []
+
+        def observe(pids, **kwargs):
+            batches.append(list(pids))
+            return {pid: f"Mon Nov 23 08:00:00 2026 python --model example/model --port {8100 + (pid - 1200)}"
+                    for pid in batches[-1]}
+
+        with TemporaryDirectory() as folder, patch("mlx_agent.serve.MAX_RECEIPTS", 2), \
+             patch("mlx_agent.serve._pid_alive", return_value=True), \
+             patch("mlx_agent.process_table.identities", side_effect=observe):
+            roots = self._routing_roots(folder, 3)
+            found = discover_services(roots, registry=roots[0] / "index", process_roots=[], routing_only=True)
+        self.assertEqual(batches, [[1200, 1201], [1202]])
+        self.assertEqual(found["errors"], [])
+        self.assertEqual([r["port"] for r in found["services"]], [8100, 8101, 8102])
+        self.assertTrue(all(r["process_started_at"] == "Mon Nov 23 08:00:00 2026" for r in found["services"]))
+
+    def test_failed_routing_batch_isolates_bad_sources_and_keeps_verified_routes(self):
+        def observe(pids, **kwargs):
+            if 1201 in pids:
+                raise OSError("process unavailable")
+            return {1200: "Mon Nov 23 08:00:00 2026 python --model example/model --port 8100"}
+
+        with TemporaryDirectory() as folder, patch("mlx_agent.serve._pid_alive", return_value=True), \
+             patch("mlx_agent.process_table.identities", side_effect=observe):
+            roots = self._routing_roots(folder, 2)
+            missing = roots[0] / "missing"
+            found = discover_services([*roots, missing], registry=roots[0] / "index", process_roots=[], routing_only=True)
+        self.assertEqual([r["port"] for r in found["services"]], [8100])
+        self.assertCountEqual([e["source"] for e in found["errors"]], [str(roots[1]), str(missing)])
+
+    def test_routing_retries_share_the_original_discovery_deadline(self):
+        def timeout(pids, **kwargs):
+            clock.return_value += 8
+            raise subprocess.TimeoutExpired("ps", kwargs["timeout"])
+
+        with TemporaryDirectory() as folder, patch("mlx_agent.serve._pid_alive", return_value=True), \
+             patch("time.monotonic", return_value=100) as clock, \
+             patch("mlx_agent.process_table.identities", side_effect=timeout) as batch:
+            roots = self._routing_roots(folder, 2)
+            found = discover_services(roots, registry=roots[0] / "index", process_roots=[], routing_only=True)
+        batch.assert_called_once()
+        self.assertEqual(found["services"], [])
+        self.assertCountEqual([e["source"] for e in found["errors"]], list(map(str, roots)))
+
+    def test_slow_receipt_directory_leaves_time_to_verify_other_routes(self):
+        from mlx_agent import serve
+
+        read_receipt = serve._read_receipt
+
+        def read(path):
+            if roots[1] in path.parents:
+                clock.return_value += 7
+            return read_receipt(path)
+
+        observed = {1200: "Mon Nov 23 08:00:00 2026 python --model example/model --port 8100"}
+        with TemporaryDirectory() as folder, patch("time.monotonic", return_value=100) as clock, \
+             patch.object(serve, "_read_receipt", side_effect=read), \
+             patch.object(serve, "_pid_alive", return_value=True), \
+             patch("mlx_agent.process_table.identities", return_value=observed) as identities:
+            roots = self._routing_roots(folder, 2)
+            directory = roots[1] / ".mlx-agent-receipts" / "serve"
+            (directory / "8102.json").write_text((directory / "8101.json").read_text())
+            found = discover_services(roots, registry=roots[0] / "index", process_roots=[], routing_only=True)
+
+        self.assertEqual([r["port"] for r in found["services"]], [8100])
+        self.assertEqual([e["source"] for e in found["errors"]], [str(roots[1])])
+        self.assertEqual(identities.call_args.kwargs["timeout"], 1)
+
+    def test_malformed_routing_receipts_do_not_interrupt_identity_checks(self):
+        from mlx_agent.serve import routing_receipts
+
+        def observe(pids, **kwargs):
+            self.assertCountEqual(pids, [1200, 1201])
+            return {1200: "Mon Nov 23 08:00:00 2026 python --model example/model --port 8100",
+                    1201: "Mon Nov 23 08:00:00 2026 python --model example/model --port 8101"}
+
+        with TemporaryDirectory() as folder, patch("mlx_agent.serve._pid_alive", return_value=True), \
+             patch("mlx_agent.process_table.identities", side_effect=observe):
+            root, = self._routing_roots(folder, 1)
+            directory = root / ".mlx-agent-receipts" / "serve"
+            receipt = json.loads((directory / "8100.json").read_text())
+            (directory / "8101.json").write_text(json.dumps(dict(
+                receipt, pid=1201, port=8101, jit=True, argv=["python", "--config"])))
+            (directory / "8102.json").write_text(json.dumps(dict(receipt, pid=2**80, port=8102)))
+            routes = routing_receipts(root, time.monotonic() + 5)
+        self.assertEqual([r["port"] for r in routes], [8100])
 
     def test_enumeration_stops_after_bounded_entries_even_for_non_json(self):
         from mlx_agent import service_registry as registry_module

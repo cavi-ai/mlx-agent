@@ -24,6 +24,7 @@ from .transactions import (
 MAX_ROOTS = 32
 MAX_INDEX_FILES = 256
 MAX_RECORD_BYTES = 16_384
+ROUTING_VERIFY_RESERVE_SECONDS = 1
 _LIVE_GATEWAY_SCRIPTS = ('/mlx_agent/jit_serve.py', '/mlx_agent/task_serve.py')
 
 
@@ -258,9 +259,26 @@ def live_receipt_roots(process_rows=None, errors=None):
     return roots
 
 
+def _routing_batch(groups, deadline, errors):
+    """Share one process lookup across roots, isolating a failed lookup by source."""
+    from .serve import verify_routing_receipts
+    if len(groups) > 1:
+        try:
+            return verify_routing_receipts([row for _, rows in groups for row in rows], deadline)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+    routes = []
+    for source, rows in groups:
+        try:
+            routes.extend(verify_routing_receipts(rows, deadline))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            errors.append({'source': source, 'message': str(error)})
+    return routes
+
+
 def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspect=None, *, routing_only=False):
     """Read authoritative receipts without adopting or changing any service."""
-    from .serve import routing_receipts, status_serve
+    from .serve import MAX_RECEIPTS, routing_candidates, status_serve
     errors = []
     deadline = time.monotonic() + 8
     try:
@@ -270,24 +288,38 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
         errors.append({'source': str(registry or registry_root()), 'message': str(error)})
     roots = list(dict.fromkeys([str(value) for value in receipts_dirs] + indexed +
                               (live_receipt_roots(errors=errors) if process_roots is None else list(process_roots))))
+    scan_deadline = deadline
+    if routing_only:
+        # Leave time for ps to verify receipts collected before a slow directory.
+        remaining = max(0, deadline - time.monotonic())
+        scan_deadline -= min(ROUTING_VERIFY_RESERVE_SECONDS, remaining / 2)
     if len(roots) > MAX_ROOTS:
         errors.append({'source': 'discovery', 'message': 'Service location limit reached; narrow registered locations.'})
     services = []
+    pending = []
     seen = set()
     for value in roots[:MAX_ROOTS]:
         try:
+            if routing_only and time.monotonic() >= scan_deadline:
+                raise TimeoutError('Service routing discovery timed out.')
             root = str(_safe_root(value))
             if root in seen:
                 continue
             seen.add(root)
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= scan_deadline:
                 raise TimeoutError('Service discovery deadline reached')
             if inspect is None:
                 receipts = Path(root) / '.mlx-agent-receipts/serve'
                 if receipts.exists() or receipts.is_symlink():
                     _assert_safe_directory(receipts)
             if routing_only:
-                services.extend(routing_receipts(root, deadline))
+                candidates = routing_candidates(root, scan_deadline)
+                if not candidates:
+                    continue
+                if sum(len(rows) for _, rows in pending) + len(candidates) > MAX_RECEIPTS:
+                    services.extend(_routing_batch(pending, deadline, errors))
+                    pending.clear()
+                pending.append((str(value), candidates))
                 continue
             entries = inspect(root) if inspect else status_serve(root, deadline=deadline, errors=errors)
             for entry in entries:
@@ -306,5 +338,7 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
                 services.append(item)
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append({'source': str(value), 'message': str(error)})
+    if pending:
+        services.extend(_routing_batch(pending, deadline, errors))
     return {'schema_version': 1, 'services': services, 'errors': errors,
             'capabilities': {'scoped_doctor': True, 'scoped_watch': True, 'model_update_preparation': True, 'model_storage_admission': True, 'expected_pid_stop': True}}

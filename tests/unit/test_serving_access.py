@@ -1,5 +1,7 @@
 import hashlib
+import json
 import os
+import subprocess
 import sys
 import time
 import warnings
@@ -7,8 +9,77 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from mlx_agent.serving_access import read_access_key
+from mlx_agent.front_door import FrontDoorError, key_configuration
 from mlx_agent.serve import plan_start, load_recipes, ServeError
+from mlx_agent.serving_access import create_access_key, read_access_key
+
+
+class ServingKeyCliTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name).resolve() / 'router.key'
+
+    def command(self, action, *args, data=b'', success=True):
+        script = Path(__file__).resolve().parents[2] / 'scripts' / 'mlx-agent'
+        call = subprocess.run(
+            [sys.executable, str(script), 'serve', 'key', action,
+             '--api-key-file', str(self.path), '--json', *args],
+            input=data, capture_output=True, timeout=10,
+        )
+        self.assertEqual(call.returncode, 0 if success else 2, call.stderr)
+        if data.strip():
+            self.assertNotIn(data.strip(), call.stdout + call.stderr)
+        if self.path.is_file():
+            self.assertNotIn(self.path.read_bytes().strip(), call.stdout + call.stderr)
+        result = json.loads(call.stdout)
+        self.assertEqual(result['status'], 'ok' if success else 'error')
+        return result['data'] if success else result['error']
+
+    def test_create_and_verify_a_private_router_key_without_printing_it(self):
+        created = self.command('create')
+        key = self.path.read_bytes().strip()
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        digest = hashlib.sha256(key).hexdigest()
+        self.assertEqual(created, {'api_key_file': str(self.path), 'api_key_sha256': digest})
+        self.assertEqual(self.command('inspect', '--expected-sha256', digest), created)
+        router = key_configuration(str(self.path), None)
+        self.assertEqual(router['access_key_sha256'], digest)
+        self.assertEqual(key_configuration(None, digest), {'api_key_sha256': digest})
+        self.assertNotIn(key.decode(), str(router))
+        self.command('inspect', '--expected-sha256', '0' * 64, success=False)
+        self.path.chmod(0o640)
+        self.command('inspect', success=False)
+        with self.assertRaises(FrontDoorError):
+            key_configuration(str(self.path), None)
+
+    def test_router_requires_one_explicit_source(self):
+        for file, digest in ((None, None), ('', None), ('/missing', 'a' * 64)):
+            with self.subTest(file=file), self.assertRaises(FrontDoorError):
+                key_configuration(file, digest)
+
+    def test_import_checks_the_digest_before_publication_and_never_replaces_a_key(self):
+        secret = b'a-private-key-passed-through-standard-input'
+        digest = hashlib.sha256(secret).hexdigest()
+        self.command('import', '--expected-sha256', '0' * 64, data=secret, success=False)
+        self.assertFalse(self.path.exists())
+        imported = self.command('import', '--expected-sha256', digest, data=secret + b'\n')
+        self.assertEqual(imported['api_key_sha256'], digest)
+        self.command('create', success=False)
+        self.command('import', data=b'different' * 6, success=False)
+        self.assertEqual(read_access_key(self.path), (secret.decode(), digest))
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_refuses_invalid_input_and_dangling_links(self):
+        for data in (b'', b'too-short', b'x' * 64 + b'\n' + b'y' * 64, b'x' * 513):
+            with self.subTest(length=len(data)):
+                self.command('import', data=data, success=False)
+                self.assertFalse(self.path.exists())
+        target = self.path.with_name('elsewhere.key')
+        self.path.symlink_to(target)
+        self.command('create', success=False)
+        self.assertTrue(self.path.is_symlink())
+        self.assertFalse(target.exists())
 
 
 class ServingAccessTests(unittest.TestCase):
@@ -57,14 +128,15 @@ class ServingAccessTests(unittest.TestCase):
             (model / 'config.json').write_text('{}')
             (model / 'model.safetensors').write_bytes(b'fixture')
             key = root / 'access-key'
-            key.write_text('access-key-for-local-inference-0123456789')
-            key.chmod(0o600)
+            digest = create_access_key(key)
             args = dict(repo=None, runtime='mlx_lm', recipes=load_recipes(), path=str(model),
                         jit=True, api_key_file=str(key), receipts_dir=str(root))
             plan = plan_start(**args)
             self.assertIn('private_worker', plan)
             self.assertEqual(plan['readiness'], 'http://127.0.0.1:8080/_mlx/status')
-            self.assertNotIn(key.read_text(), str(plan))
+            self.assertEqual(plan['api_key_sha256'], digest)
+            self.assertEqual(key_configuration(key, None)['access_key_sha256'], digest)
+            self.assertNotIn(key.read_text().strip(), str(plan))
             key.write_text('different-key-for-local-inference-0123456789')
             self.assertNotEqual(plan_start(**args)['preview_hash'], plan['preview_hash'])
             with self.assertRaises(ServeError):

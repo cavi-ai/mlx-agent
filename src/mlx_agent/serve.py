@@ -1109,7 +1109,7 @@ def verify_routing_receipts(receipts, deadline):
         if (expected is not None and (not isinstance(expected, str) or birth != " ".join(expected.split()))
                 or not _argv_matches(receipt, identity[5])):
             continue
-        routes.append(dict(receipt, alive=True, argv_match=True))
+        routes.append(dict(receipt, process_started_at=expected or birth, alive=True, argv_match=True))
     return routes
 
 

@@ -57,6 +57,21 @@ class SamAudioPortTests(unittest.TestCase):
                 self.assertEqual((wav.getnchannels(), wav.getframerate(), wav.getnframes()), (1, 48000, length))
                 self.assertEqual(np.frombuffer(wav.readframes(length), dtype="<i2").tolist(), expected)
 
+    @unittest.skipUnless(HAS_MLX_AUDIO, "the backend processor is required")
+    def test_signed_anchors_on_the_backend_grid_and_guard_against_dropped_frames(self):
+        from mlx_audio.sts.models.sam_audio.processor import SAMAudioProcessor
+
+        processor = SAMAudioProcessor(audio_hop_length=1920, audio_sampling_rate=48000)
+        model = types.SimpleNamespace(processor=processor, audio_codec=types.SimpleNamespace(
+            wav_idx_to_feature_idx=processor.wav_to_feature_idx))
+        options = self.port._anchor_options(model, [["-", 0, 0.08], ["+", 0.12, 0.2]], 9600, 48000)
+        self.assertEqual(options["anchor_ids"].tolist(), [[0, 3, 2, 1]])
+        self.assertEqual(options["anchor_alignment"].tolist(), [[2, 2, 0, 3, 3]])
+        for frames, span, reason in ((480001, [0, 1], "10 seconds"),
+                                     (9600, [0, 0.21], "beyond"), (9600, [0.01, 0.02], "no codec frames")):
+            with self.subTest(span=span), self.assertRaisesRegex(ValueError, reason):
+                self.port._anchor_options(model, [["+", *span]], frames, 48000)
+
     def test_a_checkpoint_without_its_text_encoder_beside_it_is_refused(self):
         checkpoint = self.root / "sam-audio-base"
         checkpoint.mkdir()

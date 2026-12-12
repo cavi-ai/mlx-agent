@@ -19,7 +19,7 @@ from .inference_runner import InferenceError
 from .music import plan_music, run_music, validate_parameters as validate_music
 from .mesh import MeshError, plan_mesh, run_mesh, validate_bbox, validate_glb
 from .segment import plan_segment, run_segment
-from .separate import plan_separate, run_separate
+from .separate import plan_separate, run_separate, validate_anchors
 from .speak import _safe_ref_audio, plan_speak, run_speak
 from .task_contracts import (MEDIA_REQUEST_SCHEMA, MEDIA_RUN_SCHEMA, REQUEST_SCHEMA, RUN_SCHEMA, TaskError,
                              absolute_path, encoded, finite_number)
@@ -172,10 +172,17 @@ def _validate_transcribe(parameters):
 
 
 def _validate_separation(parameters):
-    _require_keys(parameters, ("audio_path",), ("part", "prompt"),
-                  "Separation parameters need audio_path and optional part and prompt.")
+    _require_keys(parameters, ("audio_path",), ("part", "prompt", "anchors"),
+                  "Separation parameters need audio_path and optional part, prompt and anchors.")
     _require_absolute(parameters, "audio_path")
     _require_string(parameters, "prompt")
+    if "anchors" in parameters:
+        if not parameters.get("prompt", "").strip():
+            raise _invalid("Time anchors require a sound prompt.")
+        try:
+            validate_anchors(parameters["anchors"])
+        except ValueError as error:
+            raise _invalid(str(error)) from error
     if parameters.get("part", "stem") not in ("stem", "rest"):
         raise _invalid("part must be stem or rest.")
     return parameters
@@ -354,12 +361,13 @@ def _plan_transcribe(model, parameters, output, media, directory):
 
 
 def _plan_separation(model, parameters, output, media, directory):
-    part, prompt = parameters.get("part", "stem"), parameters.get("prompt")
+    part = parameters.get("part", "stem")
+    options = _options(parameters, ("prompt", "anchors"))
     if part == "stem":
-        plan = plan_separate(model, media, output, prompt=prompt)
+        plan = plan_separate(model, media, output, **options)
     else:
         # Skip writing stem.wav to disk when only the remainder is requested.
-        plan = plan_separate(model, media, str(Path(directory) / "stem.wav"), rest=output, prompt=prompt)
+        plan = plan_separate(model, media, str(Path(directory) / "stem.wav"), rest=output, **options)
         plan["argv"] = [*plan["argv"], "--skip-stem"]
     return {**plan, "part": part}
 

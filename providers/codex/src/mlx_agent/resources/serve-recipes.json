@@ -65,6 +65,7 @@
       ],
       "default_port": 8080,
       "readiness": "http://127.0.0.1:{port}/v1/models",
+      "path_readiness": "http://127.0.0.1:{port}/health",
       "install_hint": "pip install mlx-lm"
     },
     "mlx-vlm": {

@@ -2374,6 +2374,7 @@ def _add_convert_arguments(parser):
     separate.add_argument("--rest", default=None, help="new absolute .wav path for the mix minus the stem")
     separate.add_argument("--prompt", default=None,
                           help="the sound to separate, such as drums (text-prompted models such as SAM-Audio)")
+    separate.add_argument("--anchors", help='SAM-Audio time spans in seconds, e.g. [["+",0,0.5],["-",1,2]] (clips up to 10s)')
     separate.add_argument("--timeout", type=int, default=1800, help="seconds before the backend run is stopped")
     separate.add_argument("--json", action="store_true")
     decide = actions.add_parser(
@@ -2566,8 +2567,13 @@ def _run_convert(arguments):
         if arguments.convert_command == "separate":
             if not 1 <= arguments.timeout <= 7200:
                 raise ValueError("--timeout must be 1..7200 seconds")
+            anchors = None
+            if arguments.anchors is not None:
+                anchors = json.loads(arguments.anchors)
+                if anchors is None:
+                    raise ValueError("--anchors must be a JSON array of signed time spans.")
             plan = plan_separate(arguments.path, arguments.audio, arguments.out, rest=arguments.rest,
-                                 prompt=arguments.prompt)
+                                 prompt=arguments.prompt, anchors=anchors)
             result = admitted_run("separate", run_separate, plan, timeout=arguments.timeout)
             return _emit_serve_result(
                 ResultEnvelope.ok(operation, result), arguments.json, human=result["path"],

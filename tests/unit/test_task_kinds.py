@@ -33,6 +33,17 @@ class TaskKindTests(unittest.TestCase):
                 self.assertEqual(kind.output is None, kind.output_check is None)
                 self.assertEqual(kind.request_schema, REQUEST_SCHEMA if kind.legacy else MEDIA_REQUEST_SCHEMA)
 
+    def test_timed_separation_retains_rest_request_and_refuses_invalid_cues(self):
+        request = dict(schema=MEDIA_REQUEST_SCHEMA, kind="source_separation",
+                       model_path=str(self.root / "model"))
+        parameters = dict(audio_path=str(self.root / "mix.wav"), part="rest",
+                          prompt="drums", anchors=[["+", 1, 2], ["-", 0, 1]])
+        self.assertEqual(validate_request(dict(request, parameters=parameters))["parameters"], parameters)
+        for invalid in ({"anchors": None}, {"anchors": [["+", 0, 1], ["-", 0.5, 1]]},
+                        {"prompt": " "}, {"anchors": [["+", False, 2]]}):
+            with self.subTest(invalid=invalid), self.assertRaises(TaskError):
+                validate_request(dict(request, parameters={**parameters, **invalid}))
+
     def test_capabilities_list_every_kind_in_table_order(self):
         tasks = capabilities()["tasks"]
         self.assertEqual([task["kind"] for task in tasks], list(KINDS))

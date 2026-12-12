@@ -376,6 +376,24 @@ class StartServeTests(unittest.TestCase):
         self.assertEqual(receipt["path"], str(model_dir))
         self.assertIn(str(model_dir), receipt["argv"])
 
+    def test_local_mlx_lm_starts_without_a_hub_model_list(self):
+        model_dir = self.root / "converted"
+        model_dir.mkdir()
+        plan = _plan(repo=None, path=str(model_dir))
+        health = "http://127.0.0.1:8080/health"
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.status = 200
+
+        def open_health(request, timeout):
+            self.assertEqual(request.full_url, health)
+            return response
+
+        with unittest.mock.patch("mlx_agent.inference_auth.loopback_opener") as opener:
+            opener.return_value.open.side_effect = open_health
+            receipt = self._start(plan, readiness=None)["receipt"]
+        self.assertEqual(receipt["path"], str(model_dir))
+        self.assertEqual(receipt["readiness"], health)
+
     def test_port_gate(self):
         with self.assertRaises(ServeError) as caught:
             self._start(_plan(), port_free=lambda port: False)

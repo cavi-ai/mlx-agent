@@ -586,6 +586,34 @@
               "required": false
             },
             {
+              "name": "seed",
+              "flag": "--seed",
+              "kind": "option",
+              "type": "integer",
+              "required": false
+            },
+            {
+              "name": "turns",
+              "flag": "--turns",
+              "kind": "option",
+              "type": "integer",
+              "required": false
+            },
+            {
+              "name": "ttft_budget_ms",
+              "flag": "--ttft-budget-ms",
+              "kind": "option",
+              "type": "number",
+              "required": false
+            },
+            {
+              "name": "latency_budget_ms",
+              "flag": "--latency-budget-ms",
+              "kind": "option",
+              "type": "number",
+              "required": false
+            },
+            {
               "name": "receipts_dir",
               "flag": "--receipts-dir",
               "kind": "option",

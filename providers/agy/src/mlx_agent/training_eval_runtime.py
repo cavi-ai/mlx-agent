@@ -42,6 +42,9 @@ def generate_paired_outputs(plan, load, generate, make_sampler, seed, apply_adap
         if apply_adapter is not None:
             raise
         single_load = False
+    if not single_load:
+        # Leave the exception handler before reloading so the traceback releases the base.
+        del model, tokenizer
         adapted_model, tokenizer = load(plan["base_path"], adapter_path=plan["adapter_path"])
     adapter_samples = _run_prompts(adapted_model, tokenizer, plan, generate, make_sampler, seed)
     if "prompt_suite" in plan:

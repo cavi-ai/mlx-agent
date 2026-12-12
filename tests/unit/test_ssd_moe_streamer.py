@@ -530,6 +530,30 @@ class TestExpertStreamerLifecycleAndIO(unittest.TestCase):
             with self.assertRaises(SsdMoeStreamerError):
                 streamer.get_experts(0, [0], raw=True)
 
+    def test_completed_predictions_count_once_even_if_the_route_changes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            index, expected = _make_packed_synthetic_checkpoint(tmpdir, num_layers=1, num_experts=4)
+            size = index.per_expert_bytes
+            with ExpertStreamer(index, ram_budget_bytes=4 * size, io_workers=2, direct_io=False) as streamer:
+                streamer.prefetch_layer(0, [0, 1], raw=True)
+                for future in streamer._inflight.values():
+                    future.result(timeout=2)
+                result = streamer.get_experts(0, [0, 2], raw=True)
+                for eid in result:
+                    self.assertEqual(result[eid].gate_proj.weight, expected[(0, eid, "gate_proj")])
+                self.assertEqual(streamer.stats.bytes_read_ssd, 3 * size)
+                streamer.get_experts(0, [0, 2], raw=True)
+                stats = streamer.stats.to_dict()
+                self.assertEqual(stats["bytes_read_ssd"], 3 * size)
+                self.assertEqual(stats["prefetch_useful_bytes"], size)
+                self.assertEqual(stats["prefetch_discarded_bytes"], size)
+                self.assertEqual(stats["demand_read_bytes"], size)
+                self.assertEqual(stats["io_wait_ms"], 0)
+                self.assertGreaterEqual(stats["fetch_ms"], stats["io_wait_ms"])
+                streamer.prefetch_layer(0, [3], raw=True)
+                streamer.wait_all_prefetches()
+                self.assertEqual(streamer.stats.prefetch_discarded_bytes, 2 * size)
+
     def test_prefetch_does_not_buffer_more_experts_than_io_depth(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             index, _ = _make_packed_synthetic_checkpoint(tmpdir, num_layers=2, num_experts=4)

@@ -17,6 +17,7 @@ python3 scripts/mlx-agent bench aggregate --exports ./bench-exports --out ./aggr
 | `prefix` | About 16k tokens of shared context, then a different question | `first_ttft_ms` for the warm-up, timed `ttft_ms`, and server-reported `cached_tokens` |
 | `prefill` | About 32k tokens that share no prefix with other runs | `ttft_ms`, `prefill_toks`, `prompt_tokens` |
 | `concurrent` | `--concurrency` streams at once (2–8, default 4) | Available per-stream rates; `aggregate_end_to_end_toks`, every stream's reported tokens over the round's wall time |
+| `replay` | One, two or four synthetic multi-turn sessions | Request counts, goodput and latency percentiles |
 | `cold` | One request, without warm-up, to an owned JIT endpoint whose model is unloaded | `ttft_ms` including the model load |
 
 ```bash
@@ -38,6 +39,24 @@ worker's `/v1/models` lists. Only `chat` emits evidence and accepts `--export`.
 Concurrent throughput is unavailable if any stream lacks completion counts.
 The older `aggregate_decode_toks` field remains `null`: round wall time does
 not establish aggregate server decode timing.
+
+## Replay conversations
+
+```bash
+python3 scripts/mlx-agent bench run --repo <repo> --runtime mlx_lm --workload replay --seed 42 --runs 3 --turns 3 --concurrency 4 --ttft-budget-ms 500 --latency-budget-ms 5000 --json
+```
+
+Set both latency targets before comparing configurations. Each run starts a
+fresh set of sessions without a warm-up. The seed fixes the synthetic user
+inputs. Each follow-up includes up to 2,048 characters from each previous
+answer in that session. The report omits conversation text.
+
+`replay.sample_count` counts attempts, including timeouts. A failed request
+ends its session and later turns count as skipped. Goodput counts successful
+requests meeting both targets per second of total wall time. Percentiles use
+successful attempts. The 95th percentile stays null below 20 successes.
+`host_ram_gib` describes installed memory. Peak memory remains null without
+a runtime measurement. Replay is diagnostic and cannot be exported as chat evidence.
 
 ## Coding workload
 

@@ -475,6 +475,9 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                     str(Path(__file__).with_name("vision_runtime.py").resolve()),
                     "--runtime-executable", values["executable"],
                     "--expected-vision-fingerprint", vision_profile["fingerprint"]] + native_argv[1:]
+    readiness = recipe["readiness"]
+    if has_path:
+        readiness = recipe.get("path_readiness", readiness)
     plan = {
         "repo": repo.strip() if has_repo else None,
         "path": local_path,
@@ -483,7 +486,7 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
         "max_tokens": max_tokens,
         "adapter_path": str(adapter_path) if adapter_path is not None else None,
         "argv": argv,
-        "readiness": recipe["readiness"].format(port=selected_port),
+        "readiness": readiness.format(port=selected_port),
         "bind": "127.0.0.1",
     }
     if shared_prefix_cache_mib is not None:

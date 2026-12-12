@@ -527,6 +527,24 @@ class StatusAndStopTests(unittest.TestCase):
         self.assertIsNone(services[1]["process_started_at"])
         self.assertEqual([call.args[0][2] for call in ps.call_args_list], ["4243", "4243"])
 
+    def test_status_bounds_missing_identity_retries_by_deadline(self):
+        self._start_one()
+        current = 10
+        errors = []
+
+        def ps(command, **kwargs):
+            nonlocal current
+            current += 0.25
+            return subprocess.CompletedProcess(command, 1)
+
+        with unittest.mock.patch("mlx_agent.serve.time.monotonic", side_effect=lambda: current), \
+             unittest.mock.patch("mlx_agent.process_table.identities", return_value={}), \
+             unittest.mock.patch("mlx_agent.serve.subprocess.run", side_effect=ps) as read:
+            services = status_serve(str(self.root), pid_alive=lambda _: True, deadline=10.5, errors=errors)
+        self.assertEqual([call.kwargs["timeout"] for call in read.call_args_list], [0.5, 0.25])
+        self.assertFalse(services[0]["argv_match"])
+        self.assertEqual(len(errors), 1)
+
     def test_status_does_not_start_more_lookups_after_batch_timeout(self):
         self._start_one()
         errors = []

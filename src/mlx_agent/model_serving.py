@@ -718,14 +718,17 @@ def verify_private_worker(selector, descriptor):
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
         raise _unknown() from None
 
-def live_claims(root, key):
-    """Read currently live claims for one model key under the per-key lock without creating state."""
+def live_claims(root, key, *, retiring_only=False):
+    """Read live claims under the model lock, optionally probing only retiring services."""
     claim_root = Path(root) if root is not None else state_root()
     if not os.path.lexists(claim_root):
         return []
     _state_dir(claim_root)
     with _lock(claim_root, key):
-        return [row for row in _read_claims(claim_root, key) if _live(row)]
+        rows = _read_claims(claim_root, key)
+        if retiring_only:
+            rows = [row for row in rows if row['kind'] == 'service' and row.get('retiring')]
+        return [row for row in rows if _live(row)]
 
 
 def _private_json_file(path):

@@ -258,9 +258,26 @@ def live_receipt_roots(process_rows=None, errors=None):
     return roots
 
 
+def _routing_batch(groups, deadline, errors):
+    """Share one process lookup across roots, isolating a failed lookup by source."""
+    from .serve import verify_routing_receipts
+    if len(groups) > 1:
+        try:
+            return verify_routing_receipts([row for _, rows in groups for row in rows], deadline)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+    routes = []
+    for source, rows in groups:
+        try:
+            routes.extend(verify_routing_receipts(rows, deadline))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            errors.append({'source': source, 'message': str(error)})
+    return routes
+
+
 def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspect=None, *, routing_only=False):
     """Read authoritative receipts without adopting or changing any service."""
-    from .serve import routing_receipts, status_serve
+    from .serve import MAX_RECEIPTS, routing_candidates, status_serve
     errors = []
     deadline = time.monotonic() + 8
     try:
@@ -273,6 +290,7 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
     if len(roots) > MAX_ROOTS:
         errors.append({'source': 'discovery', 'message': 'Service location limit reached; narrow registered locations.'})
     services = []
+    pending = []
     seen = set()
     for value in roots[:MAX_ROOTS]:
         try:
@@ -287,7 +305,13 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
                 if receipts.exists() or receipts.is_symlink():
                     _assert_safe_directory(receipts)
             if routing_only:
-                services.extend(routing_receipts(root, deadline))
+                candidates = routing_candidates(root, deadline)
+                if not candidates:
+                    continue
+                if sum(len(rows) for _, rows in pending) + len(candidates) > MAX_RECEIPTS:
+                    services.extend(_routing_batch(pending, deadline, errors))
+                    pending.clear()
+                pending.append((str(value), candidates))
                 continue
             entries = inspect(root) if inspect else status_serve(root, deadline=deadline, errors=errors)
             for entry in entries:
@@ -306,5 +330,7 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
                 services.append(item)
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append({'source': str(value), 'message': str(error)})
+    if pending:
+        services.extend(_routing_batch(pending, deadline, errors))
     return {'schema_version': 1, 'services': services, 'errors': errors,
             'capabilities': {'scoped_doctor': True, 'scoped_watch': True, 'model_update_preparation': True, 'model_storage_admission': True, 'expected_pid_stop': True}}

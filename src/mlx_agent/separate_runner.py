@@ -19,6 +19,7 @@ def main(argv=None):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--rest", default=None)
     parser.add_argument("--prompt", default=None)
+    parser.add_argument("--anchors", default=None, type=json.loads)
     parser.add_argument("--skip-stem", action="store_true")
     arguments = parser.parse_args(argv)
     if arguments.skip_stem and arguments.rest is None:
@@ -30,6 +31,8 @@ def main(argv=None):
     options = {}
     if arguments.prompt is not None:
         options["prompt"] = arguments.prompt
+    if arguments.anchors is not None:
+        options["anchors"] = arguments.anchors
     if arguments.skip_stem:
         params = inspect.signature(port.generate).parameters
         if "skip_stem" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):

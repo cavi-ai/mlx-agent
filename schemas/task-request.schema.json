@@ -115,10 +115,25 @@
         }}}},
         {"if": {"properties": {"kind": {"const": "source_separation"}}}, "then": {"properties": {"parameters": {
           "type": "object", "additionalProperties": false, "required": ["audio_path"],
+          "dependentRequired": {"anchors": ["prompt"]},
+          "if": {"required": ["anchors"]},
+          "then": {"properties": {"prompt": {"pattern": "\\S"}}},
           "properties": {
             "audio_path": {"type": "string", "pattern": "^/[^\\u0000-\\u001f]*$"},
             "part": {"enum": ["stem", "rest"]},
-            "prompt": {"type": "string", "minLength": 1, "maxLength": 500}
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 500},
+            "anchors": {
+              "description": "SAM-Audio time spans in seconds. The runtime requires each end to follow its start and rejects overlapping spans.",
+              "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
+              "items": {
+                "type": "array", "minItems": 3, "items": false,
+                "prefixItems": [
+                  {"enum": ["+", "-"]},
+                  {"type": "number", "minimum": 0, "exclusiveMaximum": 10},
+                  {"type": "number", "exclusiveMinimum": 0, "maximum": 10}
+                ]
+              }
+            }
           }
         }}}},
         {"if": {"properties": {"kind": {"const": "speak"}}}, "then": {"properties": {"parameters": {

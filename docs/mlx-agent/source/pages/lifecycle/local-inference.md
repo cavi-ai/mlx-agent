@@ -66,9 +66,18 @@ separate the sound `--prompt` names, one line of up to 500 characters such as
 is read from a folder of that name beside the checkpoint, such as
 `/absolute/local/t5-base` from `google-t5/t5-base`. `--out` receives the stem and
 the optional `--rest` receives the model's residual, both as new absolute 48 kHz
-mono `.wav` paths the length of the mix. Mixes longer than 10 seconds run in
+`.wav` paths the length of the mix. Each input channel is processed separately.
+Mixes longer than 10 seconds run in
 10-second windows with 3 seconds of crossfaded overlap. Vocal checkpoints refuse
 `--prompt`; SAM-Audio checkpoints require it.
+
+For SAM-Audio clips up to 10 seconds, add
+`--anchors '[["+",0.5,0.85],["-",1.0,1.35]]'` to the prompted command.
+Mark where the sound is present with `+` and absent with `-`. Times are
+seconds from the start of the provided clip. Use 1–64 non-overlapping spans
+inside the clip. Each span must reach at least one codec frame. Longer clips
+require cropping because the chunked decoder would discard the timing.
+The result reports the accepted spans. Always listen to the stem and residual.
 
 ## Music
 

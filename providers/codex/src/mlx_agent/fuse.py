@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import struct
-import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -80,41 +78,6 @@ def _fuse_base_identity(snapshot):
     }
 
 
-def _validate_safetensors_file(path):
-    """Validate safetensors framing and tensor data_offsets without loading weights."""
-    if path.is_symlink() or not path.is_file():
-        return False
-    size = path.stat().st_size
-    if size <= 8:
-        return False
-    with path.open("rb") as stream:
-        prefix = stream.read(8)
-        if len(prefix) != 8:
-            return False
-        length = struct.unpack("<Q", prefix)[0]
-        if length == 0 or length > 16 * 1024 * 1024 or length + 8 >= size:
-            return False
-        header_bytes = stream.read(length)
-        if len(header_bytes) != length:
-            return False
-    header = json.loads(header_bytes.decode("utf-8"))
-    if not isinstance(header, dict):
-        return False
-    entries = [value for key, value in header.items() if key != "__metadata__"]
-    if not entries:
-        return False
-    payload_size = size - 8 - length
-    for value in entries:
-        if not isinstance(value, dict):
-            return False
-        offsets = value.get("data_offsets")
-        if not isinstance(offsets, list) or len(offsets) != 2 or any(type(x) is not int for x in offsets):
-            return False
-        if not 0 <= offsets[0] < offsets[1] <= payload_size:
-            return False
-    return True
-
-
 def fused_model_identity(output):
     """Verify fused model safetensors headers and return immutable content identities."""
     root = Path(output)
@@ -124,9 +87,10 @@ def fused_model_identity(output):
         shards = sorted(root.glob("*.safetensors"))
         if not shards or len(shards) > 256:
             return None
+        from .training_artifacts import valid_tensor_file
         shard_names = set()
         for shard in shards:
-            if not _validate_safetensors_file(shard):
+            if not valid_tensor_file(shard):
                 return None
             shard_names.add(shard.name)
         config = root / "config.json"
@@ -172,6 +136,7 @@ def plan_fuse(repo, adapter, out=None, hf_cache=None):
             "Pass --repo as publisher/model exactly as it appears in the Hugging Face cache.",
         )
     validate_adapter(adapter)
+    from .lora import adapter_identity
     from .convert import cached_snapshot
 
     snapshot = cached_snapshot(repo, hf_cache)
@@ -182,6 +147,7 @@ def plan_fuse(repo, adapter, out=None, hf_cache=None):
         "repo": repo,
         "base_identity": base,
         "adapter": str(adapter),
+        "adapter_identity": adapter_identity(adapter),
         "out": str(out),
         "argv": [
             EXECUTABLE,
@@ -197,13 +163,12 @@ def plan_fuse(repo, adapter, out=None, hf_cache=None):
 
 def start_fuse(plan, receipts_dir=None, confirm=False, preview_hash=None,
                which=None, model_present=None, spawn=None, now=_utc_now,
-               pid_alive=None):
+               pid_alive=None, *, compute_lease=None):
     """Execute a reviewed fuse plan; the only mutating entry point."""
-    from .serve import _default_spawn, _default_which
+    from .serve import _default_which
+    from .training_runner import launch_training
 
     which = which or _default_which
-    native_spawn = spawn is None
-    spawn = spawn or _default_spawn
     pid_alive = pid_alive or _pid_alive
     root = receipts_root(receipts_dir, FUSE_RECEIPT_KIND)
 
@@ -250,6 +215,11 @@ def start_fuse(plan, receipts_dir=None, confirm=False, preview_hash=None,
                 "Wait for it to finish (fuse status) before starting another.",
             )
 
+    from .lora import adapter_identity
+    if plan.get("adapter_identity") != adapter_identity(plan["adapter"]):
+        raise FuseError("preview_stale", "Adapter changed after preview.", "Review a fresh fusion plan.")
+    if spawn is None and not plan.get("adapter_identity"):
+        raise FuseError("adapter_invalid", "The adapter weights are missing or invalid.", "Review a completed adapter.")
     if plan.get("base_identity"):
         from .jit_serve import model_fingerprint
 
@@ -268,37 +238,25 @@ def start_fuse(plan, receipts_dir=None, confirm=False, preview_hash=None,
     argv = list(plan["argv"])
     if plan.get("base_identity"):
         argv[argv.index("--model") + 1] = plan["base_identity"]["path"]
-    fuse_argv = list(argv)
-    if native_spawn:
-        argv = [
-            sys.executable,
-            str(Path(__file__).with_name("training_runner.py")),
-            "--result",
-            str(result_path),
-            "--",
-            *argv,
-        ]
-    pid = spawn(argv, str(log_path))
     receipt = {
         "schema_version": FUSE_RECEIPT_SCHEMA_VERSION,
         "kind": FUSE_RECEIPT_KIND,
         "run_id": run_id,
-        "runner": "training_runner" if native_spawn else "custom",
+        "runner": "training_runner" if spawn is None else "custom",
         "base_identity": plan.get("base_identity"),
         "result_path": str(result_path),
         "repo": plan["repo"],
         "adapter": plan["adapter"],
+        "adapter_identity": plan.get("adapter_identity"),
         "out": plan["out"],
-        "argv": fuse_argv,
-        "pid": pid,
+        "argv": argv,
         "log_path": str(log_path),
         "started_at": now(),
         "preview_hash": plan["preview_hash"],
         "completed_at": None,
         "exit_status": None,
     }
-    _write_receipt(root, receipt, name + ".json")
-    return {"status": "started", "receipt": receipt}
+    return launch_training(receipt, root, name + ".json", spawn, _write_receipt, compute_lease)
 
 
 def status_fuse(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_command,
@@ -314,6 +272,8 @@ def status_fuse(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comman
             continue
         entry = {
             "receipt": str(path),
+            "run_id": receipt.get("run_id"),
+            "preview_hash": receipt.get("preview_hash"),
             "repo": receipt["repo"],
             "adapter": receipt.get("adapter"),
             "out": receipt["out"],

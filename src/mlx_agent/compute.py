@@ -341,6 +341,9 @@ def admitted_run(operation, launch, plan, **kwargs):
 def guarded_start(operation, launch, *args, **kwargs):
     """Start a detached job without a memory reservation; it owns the host until it exits."""
     with ComputeLease(operation) as lease:
+        if operation in ("lora", "fuse"):
+            # The runner must own the group before the receipt can release it.
+            return launch(*args, compute_lease=lease, **kwargs)
         observed_conversion = operation == "convert" and bool(args and args[0].get("require_completion"))
         if observed_conversion:
             kwargs["wait_for_compute_lease"] = True

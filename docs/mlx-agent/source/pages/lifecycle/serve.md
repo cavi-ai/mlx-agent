@@ -164,6 +164,12 @@ Standalone managed inference reports when another model operation is in progress
 or returns the existing service details. If ownership cannot be established,
 inspect the existing service and its processes before retrying.
 
+Workflow previews share one scan of existing services across roles that lack a
+current claim. Each role still checks its own claim. Starting a model checks
+ownership again using receipts, gateway configuration and process identity.
+These checks work even when a gateway cannot report its memory state.
+Use `serve discover` to inspect that state.
+
 To allow multiple instances of a specific local model, review and confirm an exact
 path or cached repository selector. The policy applies to the current user and
 leaves authentication and memory admission in effect:

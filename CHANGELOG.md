@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Scan for existing services once per workflow preview. Model ownership checks no longer wait for gateway status requests.
 - Speed up service discovery and route refreshes on macOS by scanning the current user's gateway arguments directly. Fall back to `ps` within the same time limit.
 - Recheck service owners in batches during `serve discover`. Withhold endpoint IDs when ownership changes during a scan and report incomplete gateway scans.
 - Speed up `serve discover` across receipt directories. Report invalid process IDs and incomplete scans, keep healthy services visible, and retry front door refreshes after a worker fails to start.

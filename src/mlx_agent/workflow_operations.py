@@ -5,12 +5,13 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from functools import cache
 
 from . import served, workflow_activation as activation, workflow_sets
 from .jit_serve import available_memory_bytes
 from .memory_policy import reservation
 from .residency import MemoryRegistry
-from .serve import receipts_root
+from .serve import load_serve_backends, receipts_root
 from .serve_profiles import load_profile
 from .task_contracts import MAX_REQUEST_BYTES, task_id
 from .transactions import _assert_safe_directory
@@ -32,13 +33,14 @@ def stage(name, roles, *, receipts_dir=None):
     if workflow_sets._hash(definition) != record['definition_hash']:
         raise ValueError('Workflow definition changed.')
     selected, forecasts, profiles = {}, {}, {}
+    load_backends = cache(load_serve_backends)
     for role in roles:
         member = record['members'].get(role)
         if role not in definition['members'] or not isinstance(member, dict) or member.get('state') != 'active':
             raise ValueError('Workflow role is missing or not active: ' + role)
         member_definition = definition['members'][role]
         profiles[role] = load_profile(member_definition['profile'], receipts_dir)
-        plan = workflow_sets._member_plan(member_definition, receipts_dir)
+        plan = workflow_sets._member_plan(member_definition, receipts_dir, load_backends=load_backends)
         if plan['preview_hash'] != member['member_plan_hash']:
             raise ValueError('Workflow member plan changed: ' + role)
         identity = _role_identity(activation.resolve_workflow_role(name, role, receipts_dir=receipts_dir, expected_plan=plan))

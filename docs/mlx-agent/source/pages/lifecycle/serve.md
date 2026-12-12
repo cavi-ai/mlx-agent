@@ -187,6 +187,14 @@ include another known location. Discovery is read-only; each result includes its
 receipt location, process identity and reported model residency. An unloaded JIT
 gateway can remain available to clients.
 
+Each discovery pass checks process start times and commands in batches of up
+to 50 receipts across locations. It retries missing process details individually
+within the same deadline. Each location retains its own ownership checks.
+Invalid process IDs and incomplete scans appear in `errors` alongside the
+services found. Discovery examines up to 400 directory entries and reports
+up to 50 service receipts per location. Other files count toward the scan
+limit. Resolve any reported errors before starting another copy of a model.
+
 Discovery skips missing registered receipt directories before applying its
 32-location limit. Explicit locations and live gateway locations are still
 checked, and corrupt or unsafe registrations remain errors. The index scan is
@@ -232,7 +240,9 @@ Responses, including event streams, are relayed as they arrive.
 
 Route discovery refreshes at most once per cache interval during normal traffic.
 The front door serves the last complete table during a refresh or brief discovery
-failure. If a route refuses a connection, the front door can refresh and connect
+failure. If a refresh worker cannot start, a subsequent request can retry after
+the refresh interval. The previous table still expires after 30 seconds.
+If a route refuses a connection, the front door can refresh and connect
 to its replacement before sending the request. A request already sent is never
 replayed.
 

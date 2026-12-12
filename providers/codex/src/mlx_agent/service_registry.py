@@ -24,7 +24,7 @@ from .transactions import (
 MAX_ROOTS = 32
 MAX_INDEX_FILES = 256
 MAX_RECORD_BYTES = 16_384
-ROUTING_VERIFY_RESERVE_SECONDS = 1
+VERIFY_RESERVE_SECONDS = 1
 _LIVE_GATEWAY_SCRIPTS = ('/mlx_agent/jit_serve.py', '/mlx_agent/task_serve.py')
 
 
@@ -276,9 +276,40 @@ def _routing_batch(groups, deadline, errors):
     return routes
 
 
+def _add_services(services, root, entries):
+    from .model_serving import resolve_receipt_endpoint
+    for entry in entries:
+        receipt = Path(entry['receipt'])
+        if receipt.parent.resolve() != Path(root) / '.mlx-agent-receipts/serve':
+            raise ValueError('Receipt is outside its service location')
+        item = dict(entry, receipts_dir=root)
+        try:
+            endpoint = resolve_receipt_endpoint(item)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+            endpoint = None
+        item['service_id'] = endpoint['service_id'] if endpoint else None
+        if endpoint:
+            item['endpoint'] = endpoint
+        services.append(item)
+
+
+def _status_batch(groups, deadline, errors):
+    """Share process observations while keeping status and ownership checks local to each root."""
+    from .serve import status_entries, status_identities
+    observed = status_identities((row for _, rows in groups for row in rows), deadline)
+    services = []
+    for root, rows in groups:
+        try:
+            entries = status_entries(rows, observed, deadline, errors)
+            _add_services(services, root, entries)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            errors.append({'source': root, 'message': str(error)})
+    return services
+
+
 def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspect=None, *, routing_only=False):
     """Read authoritative receipts without adopting or changing any service."""
-    from .serve import MAX_RECEIPTS, routing_candidates, status_serve
+    from .serve import MAX_RECEIPTS, routing_candidates, status_candidates
     errors = []
     deadline = time.monotonic() + 8
     try:
@@ -289,10 +320,11 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
     roots = list(dict.fromkeys([str(value) for value in receipts_dirs] + indexed +
                               (live_receipt_roots(errors=errors) if process_roots is None else list(process_roots))))
     scan_deadline = deadline
-    if routing_only:
+    verify_batch = _routing_batch if routing_only else _status_batch
+    if routing_only or inspect is None:
         # Leave time for ps to verify receipts collected before a slow directory.
         remaining = max(0, deadline - time.monotonic())
-        scan_deadline -= min(ROUTING_VERIFY_RESERVE_SECONDS, remaining / 2)
+        scan_deadline -= min(VERIFY_RESERVE_SECONDS, remaining / 2)
     if len(roots) > MAX_ROOTS:
         errors.append({'source': 'discovery', 'message': 'Service location limit reached; narrow registered locations.'})
     services = []
@@ -300,45 +332,33 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
     seen = set()
     for value in roots[:MAX_ROOTS]:
         try:
-            if routing_only and time.monotonic() >= scan_deadline:
-                raise TimeoutError('Service routing discovery timed out.')
+            if time.monotonic() >= scan_deadline:
+                raise TimeoutError('Service routing discovery timed out.' if routing_only
+                                   else 'Service discovery deadline reached')
             root = str(_safe_root(value))
             if root in seen:
                 continue
             seen.add(root)
             if time.monotonic() >= scan_deadline:
                 raise TimeoutError('Service discovery deadline reached')
-            if inspect is None:
+            if inspect is None or routing_only:
                 receipts = Path(root) / '.mlx-agent-receipts/serve'
                 if receipts.exists() or receipts.is_symlink():
                     _assert_safe_directory(receipts)
-            if routing_only:
-                candidates = routing_candidates(root, scan_deadline)
-                if not candidates:
-                    continue
-                if sum(len(rows) for _, rows in pending) + len(candidates) > MAX_RECEIPTS:
-                    services.extend(_routing_batch(pending, deadline, errors))
-                    pending.clear()
-                pending.append((str(value), candidates))
+            if inspect is not None and not routing_only:
+                _add_services(services, root, inspect(root))
                 continue
-            entries = inspect(root) if inspect else status_serve(root, deadline=deadline, errors=errors)
-            for entry in entries:
-                receipt = Path(entry['receipt'])
-                if receipt.parent.resolve() != Path(root) / '.mlx-agent-receipts/serve':
-                    raise ValueError('Receipt is outside its service location')
-                item = dict(entry, receipts_dir=root)
-                from .model_serving import resolve_receipt_endpoint
-                try:
-                    endpoint = resolve_receipt_endpoint(item)
-                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
-                    endpoint = None
-                item['service_id'] = endpoint['service_id'] if endpoint else None
-                if endpoint:
-                    item['endpoint'] = endpoint
-                services.append(item)
+            candidates = (routing_candidates(root, scan_deadline) if routing_only
+                          else list(status_candidates(root, scan_deadline, errors)))
+            if not candidates:
+                continue
+            if sum(len(rows) for _, rows in pending) + len(candidates) > MAX_RECEIPTS:
+                services.extend(verify_batch(pending, deadline, errors))
+                pending.clear()
+            pending.append((str(value) if routing_only else root, candidates))
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append({'source': str(value), 'message': str(error)})
     if pending:
-        services.extend(_routing_batch(pending, deadline, errors))
+        services.extend(verify_batch(pending, deadline, errors))
     return {'schema_version': 1, 'services': services, 'errors': errors,
             'capabilities': {'scoped_doctor': True, 'scoped_watch': True, 'model_update_preparation': True, 'model_storage_admission': True, 'expected_pid_stop': True}}

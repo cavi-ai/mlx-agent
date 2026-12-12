@@ -128,6 +128,29 @@ class RegistryTests(unittest.TestCase):
         self.registry.set_headroom('a',20)
         self.reserve('b',resident=10,workspace=0,headroom=0,available=35)
 
+    def test_prune_batches_foreign_owners_and_rechecks_missing_or_changed_identities(self):
+        from unittest.mock import patch
+        registry = self.Registry(self.root, owner=(10, 'mine'))
+        rows = {str(pid): {'owner': [pid, identity], 'worker': None, 'phase': 'reserved'}
+                for pid, identity in ((10, 'mine'), (11, 'live'), (12, 'changed'), (13, 'missing'))}
+        with patch('mlx_agent.process_table.identities', return_value={11: 'live', 12: 'other'}) as batch, \
+             patch.object(registry, '_live', side_effect=lambda pid, identity: pid != 13) as live:
+            registry._prune(rows)
+        batch.assert_called_once()
+        self.assertCountEqual(batch.call_args.args[0], [11, 12, 13])
+        self.assertEqual([call.args for call in live.call_args_list], [(12, 'changed'), (13, 'missing')])
+        self.assertCountEqual(rows, ['10', '11', '12'])
+
+    def test_unavailable_owner_snapshot_cannot_reclaim_unknown_workers(self):
+        from unittest.mock import patch
+        rows = {'a': {'owner': [11, 'old'], 'phase': 'resident',
+                      'worker': {'pid': 41, 'identity': 'worker', 'pgid': 41}},
+                'b': {'owner': [12, 'old'], 'phase': 'reserved', 'worker': None}}
+        with patch('mlx_agent.process_table.identities', side_effect=OSError('unavailable')), \
+             patch.object(self.registry, '_live', side_effect=[False, OSError('unknown'), False]):
+            self.registry._prune(rows)
+        self.assertEqual(list(rows), ['a'])
+
     def test_dead_owner_recovery_retains_live_or_unknown_workers_and_ambiguous_launches(self):
         alive={11:True,12:True,41:True}
         identities={11:'old',12:'new',41:'worker'}

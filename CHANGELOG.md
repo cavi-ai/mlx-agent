@@ -9,6 +9,7 @@
 - Stream training snapshots, release the first model before an evaluation reload and count discarded expert reads.
 - Measure concurrent multi-turn workloads with `bench run --workload replay` and explicit response-time targets.
 - Reduce startup time for serving key and inventory commands. `serve status` reads process start times and command lines in one batch, with a separate lookup for any missing process.
+- Keep frequently used MLX-LM system instructions cached under memory pressure and skip partial matches. Check resident model owners in batches during memory admission.
 
 - Reuse prompt prefixes across requests on a JIT MLX-VLM endpoint with `--prefix-cache-gib`; the cache stays in worker memory within that budget.
 - Train MLX-LM adapters from prompt/completion JSONL pairs. Use `lora inspect` to check both dataset splits and `--mask-prompt` to train on the answer tokens.

@@ -1,4 +1,6 @@
 """Source-bound instruction-prefix reuse for the private MLX-LM worker."""
+from collections import OrderedDict
+from copy import deepcopy
 import hashlib
 import importlib.metadata
 import json
@@ -77,38 +79,65 @@ def eligible_prefix(prompt, segments, types, rendered, messages):
 
 
 class PrefixCache:
-    def __init__(self, native, cache_type, max_bytes):
-        self.native, self.cache_type, self.max_bytes = native, cache_type, max_bytes
+    """Keep only complete verified system segments, ordered by their last use."""
+
+    def __init__(self, cache_type, max_bytes):
+        self.cache_type, self.max_bytes = cache_type, max_bytes
+        self._entries = OrderedDict()
+        self.nbytes = 0
 
     def __len__(self):
-        return len(self.native)
+        return len(self._entries)
 
     def fetch_nearest_cache(self, model, tokens):
-        if not isinstance(tokens, ScopedPrompt) or tokens[:len(tokens.prefix)] != list(tokens.prefix):
+        if not isinstance(tokens, ScopedPrompt):
             return None, tokens
-        cache, rest = self.native.fetch_nearest_cache(model, list(tokens.prefix))
-        if cache is None or rest:
+        prefix = tokens.prefix
+        if not prefix or len(tokens) <= len(prefix) or tuple(tokens[:len(prefix)]) != prefix:
             return None, tokens
-        return cache, list(tokens[len(tokens.prefix):])
+        key = model, prefix
+        entry = self._entries.get(key)
+        if entry is None:
+            return None, tokens
+        self._entries.move_to_end(key)
+        # Generation advances the returned layers in place.
+        return deepcopy(entry[0]), tokens[len(prefix):]
 
     def insert_cache(self, model, tokens, state, *, cache_type='assistant'):
-        if (not isinstance(cache_type, SystemSegment) or tuple(tokens) != cache_type.prefix or not state
-                or any(type(c) is not self.cache_type or c.offset != len(tokens) for c in state)
-                or sum(c.nbytes for c in state) > self.max_bytes):
+        if (not isinstance(cache_type, SystemSegment) or not tokens or tuple(tokens) != cache_type.prefix
+                or not state or any(type(c) is not self.cache_type or c.offset != len(tokens) for c in state)):
             return
-        self.native.insert_cache(model, tokens, state, cache_type='system')
+        size = sum(c.nbytes for c in state)
+        if size > self.max_bytes:
+            return
+        key = model, cache_type.prefix
+        previous = self._entries.pop(key, None)
+        if previous is not None:
+            self.nbytes -= previous[1]
+        self._entries[key] = state, size
+        self.nbytes += size
+        self.trim_to()
 
-    def __getattr__(self, name):
-        return getattr(self.native, name)
+    def trim_to(self, *, n_sequences=None, n_bytes=None):
+        limit = 128 if n_sequences is None else max(0, n_sequences)
+        budget = self.max_bytes if n_bytes is None else max(0, n_bytes)
+        while len(self) > limit or self.nbytes > budget:
+            _, (_, size) = self._entries.popitem(last=False)
+            self.nbytes -= size
+
+    def stats_by_type(self):
+        return {'assistant': {'n_sequences': 0, 'n_bytes': 0},
+                'user': {'n_sequences': 0, 'n_bytes': 0},
+                'system': {'n_sequences': len(self), 'n_bytes': self.nbytes}}
 
 
 def install(server, budget):
-    from mlx_lm.models.cache import KVCache, LRUPromptCache
+    from mlx_lm.models.cache import KVCache
     original = server.ResponseGenerator
 
     class ResponseGenerator(original):
         def __init__(self, provider, unused):
-            super().__init__(provider, PrefixCache(LRUPromptCache(max_size=128, max_bytes=budget), KVCache, budget))
+            super().__init__(provider, PrefixCache(KVCache, budget))
 
         def _tokenize(self, tokenizer, request, args):
             prompt, segments, types, initial = super()._tokenize(tokenizer, request, args)
@@ -137,7 +166,7 @@ def install(server, budget):
         def _serve_single(self, request):
             # Single requests have no native segment boundary callback.
             original_cache = self.prompt_cache
-            self.prompt_cache = PrefixCache(LRUPromptCache(max_size=0, max_bytes=0), KVCache, 0)
+            self.prompt_cache = PrefixCache(KVCache, 0)
             try:
                 return super()._serve_single(request)
             finally:

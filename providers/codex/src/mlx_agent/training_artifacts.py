@@ -26,8 +26,11 @@ def valid_tensor_file(path):
         if len(raw) != length or not raw.startswith(b"{"):
             return False
         header = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
-        metadata = header.pop("__metadata__", {})
-        if not isinstance(metadata, dict) or any(not isinstance(v, str) for v in metadata.values()):
+        # MLX writes JSON null when the optional metadata map is absent.
+        metadata = header.pop("__metadata__", None)
+        if metadata is not None and (
+            not isinstance(metadata, dict) or any(not isinstance(v, str) for v in metadata.values())
+        ):
             return False
         spans = []
         for key, value in header.items():

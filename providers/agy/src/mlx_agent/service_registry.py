@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 from .transactions import (
@@ -337,7 +338,7 @@ def _services(root, entries):
         yield dict(entry, receipts_dir=root)
 
 
-def _status_batch(groups, deadline, errors):
+def _status_batch(groups, deadline, errors, *, ownership_only=False):
     """Share process observations while keeping status and ownership checks local to each root."""
     from .model_serving import attach_receipt_endpoints
     from .serve import status_entries, status_identities
@@ -345,7 +346,7 @@ def _status_batch(groups, deadline, errors):
     services = []
     for root, rows in groups:
         try:
-            entries = status_entries(rows, observed, deadline, errors)
+            entries = status_entries(rows, observed, deadline, errors, ownership_only=ownership_only)
             services.extend(_services(root, entries))
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append({'source': root, 'message': str(error)})
@@ -353,9 +354,17 @@ def _status_batch(groups, deadline, errors):
     return services
 
 
-def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspect=None, *, routing_only=False):
+def discover_ownership():
+    """Include eager and stopped receipts and verify owners without contacting gateways."""
+    return discover_services(ownership_only=True)
+
+
+def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspect=None, *,
+                      routing_only=False, ownership_only=False):
     """Read authoritative receipts without adopting or changing any service."""
     from .serve import MAX_RECEIPTS, routing_candidates, status_candidates
+    if ownership_only and (routing_only or inspect is not None):
+        raise ValueError('Ownership checks require the full set of service receipts.')
     errors = []
     deadline = time.monotonic() + 8
     try:
@@ -366,7 +375,7 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
     roots = list(dict.fromkeys([str(value) for value in receipts_dirs] + indexed +
                               (live_receipt_roots(errors=errors) if process_roots is None else list(process_roots))))
     scan_deadline = deadline
-    verify_batch = _routing_batch if routing_only else _status_batch
+    verify_batch = _routing_batch if routing_only else partial(_status_batch, ownership_only=ownership_only)
     if routing_only or inspect is None:
         # Leave time for ps to verify receipts collected before a slow directory.
         remaining = max(0, deadline - time.monotonic())

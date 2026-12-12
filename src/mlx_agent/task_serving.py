@@ -455,12 +455,16 @@ class TaskModelWorker(ModelWorker):
                 executed = False
                 try:
                     with self.condition:
-                        self.condition.wait_for(
+                        ready = self.condition.wait_for(
                             lambda: self.closed or (not self.cache_control_active and self.model_state != 'unloading'),
                             timeout=30,
                         )
-                        if self.closed:
+                        if self.closed or not ready:
                             should_execute = False
+                            if self.active_requests:
+                                self.active_requests -= 1
+                                self.activity_revision += 1
+                                self.condition.notify_all()
                         else:
                             should_execute = True
                             if self.active_requests == 0:
@@ -471,7 +475,10 @@ class TaskModelWorker(ModelWorker):
                         executed = True
                         self._execute(identifier)
                     else:
-                        self._fail_unfinished_task(identifier)
+                        error = None if ready else _error(TaskError(
+                            "maintenance_timeout", "Model maintenance did not finish in time.",
+                            "Retry after cache control or unload finishes."))
+                        self._fail_unfinished_task(identifier, error)
                 finally:
                     with self.condition:
                         self._current_task_id = None
@@ -535,32 +542,28 @@ class TaskModelWorker(ModelWorker):
                 raise TaskError('task_identity_unavailable', 'Cannot establish the serving process identity.')
             record = self.store.transition(record['id'], ('starting',), {'supervisor': {'pid': os.getpid(), 'identity': owner}})
             with self.condition:
-                self._task_events[record['id']] = threading.Event()
-            try:
-                ticket = self.admission_queue.enqueue(caller, ticket_id=record['id'], payload=record['id'])
-            except QueueFullError as error:
-                self._signal_task_done(record['id'])
-                _finish(self.store, record['id'], 'failed', error=_error(self._queue_full_error(error)))
-                raise self._queue_full_error(error) from None
-            except QueueClosedError:
-                err = GatewayError(503, 'endpoint_stopping', 'Endpoint is stopping.')
-                self._signal_task_done(record['id'])
-                _finish(self.store, record['id'], 'failed', error=_error(err))
-                raise err from None
-            except BaseException:
-                self._signal_task_done(record['id'])
-                raise
-            with self.condition:
                 if self.closed:
                     raise GatewayError(503, 'endpoint_stopping', 'Endpoint is stopping.')
+                # Start under the condition so the loop cannot observe an empty
+                # queue until the ticket is published. Never enqueue without a consumer.
                 if not self._worker_running:
-                    if ticket.state == 'active' and self.active_requests == 0:
-                        self.active_requests = 1
-                        self.activity_revision += 1
-                        claimed_active = True
+                    thread = threading.Thread(target=self._drain_loop, daemon=True)
+                    thread.start()
+                    self.job_thread = thread
                     self._worker_running = True
-                    self.job_thread = threading.Thread(target=self._drain_loop, daemon=True)
-                    self.job_thread.start()
+                self._task_events[record['id']] = threading.Event()
+                try:
+                    ticket = self.admission_queue.enqueue(caller, ticket_id=record['id'], payload=record['id'])
+                except QueueFullError as error:
+                    err = self._queue_full_error(error)
+                    _finish(self.store, record['id'], 'failed', error=_error(err))
+                    raise err from None
+                except QueueClosedError:
+                    raise GatewayError(503, 'endpoint_stopping', 'Endpoint is stopping.') from None
+                if ticket.state == 'active' and self.active_requests == 0:
+                    self.active_requests = 1
+                    self.activity_revision += 1
+                    claimed_active = True
             return record
         except BaseException as error:
             if isinstance(error, GatewayError) and error.status == 429:

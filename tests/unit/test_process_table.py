@@ -50,6 +50,20 @@ class ProcessTableTests(unittest.TestCase):
         self.assertEqual(process_table.rows()[leader.pid], (os.getpid(), leader.pid))
         self.assertNotIn(zombie, process_table.rows())
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'Native process arguments use KERN_PROCARGS2.')
+    def test_native_argv_excludes_environment_and_preserves_empty_arguments(self):
+        from mlx_agent.service_registry import _process_arguments
+
+        argv = [sys.executable, '-c', 'import sys; sys.stdin.read()', '', 'two words', '']
+        child = subprocess.Popen(argv, stdin=subprocess.PIPE, env=dict(os.environ, MARKER='/mlx_agent/jit_serve.py'))
+        try:
+            self.assertIn(child.pid, process_table.darwin_user_pids(os.getuid(), 65536))
+            self.assertEqual(process_table.darwin_process_uid(child.pid), os.getuid())
+            self.assertEqual(_process_arguments(child.pid), argv)
+        finally:
+            child.communicate(timeout=5)
+        self.assertIsNone(process_table.darwin_process_uid(child.pid))
+
     def test_identities_match_process_identity_and_skip_exited_processes(self):
         leader, _ = self.leader_with_zombie()
         exited = subprocess.Popen(['/bin/sleep', '0'])

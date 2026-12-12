@@ -6,6 +6,7 @@ import subprocess
 import time
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 from .service_registry import registry_root
 from .transactions import _atomic_in_directory, _assert_safe_directory
@@ -426,22 +427,24 @@ def _legacy_matches(model, services):
 
 
 
-def _verify_ready_service(row):
+def _verify_ready_service(row, *, identity=None, expected_receipt=None):
     import hashlib
     from .compute import process_birth_identity, process_identity
     from .serve import _read_receipt, _pid_command, _argv_matches
-    if process_birth_identity(row['pid']) != row['birth']:
+    birth = process_birth_identity(row['pid']) if identity is None else identity[0]
+    if birth != row['birth']:
         raise _unknown()
     path = row.get('receipt_path')
     if path:
         if not isinstance(path, str) or not Path(path).is_absolute():
             raise _unknown()
         receipt = _read_receipt(Path(path))
-        if (not receipt or receipt.get('pid') != row['pid'] or receipt.get('port') != row['service']['port']
+        if (not receipt or (expected_receipt is not None and receipt != expected_receipt)
+                or receipt.get('pid') != row['pid'] or receipt.get('port') != row['service']['port']
                 or receipt.get('runtime') != row['service']['runtime']
                 or bool(receipt.get('api_key_sha256')) != row['service']['auth_required']
                 or receipt.get('process_started_at') != row['birth']
-                or not _argv_matches(receipt, _pid_command(row['pid']))):
+                or not _argv_matches(receipt, _pid_command(row['pid']) if identity is None else identity[1])):
             raise _unknown()
     else:
         command = process_identity(row['pid'])
@@ -464,23 +467,14 @@ def _service_info(row, verify=True):
                       service['auth_required'])
 
 
-def resolve_receipt_endpoint(item):
-    """Describe a verified claim or legacy process generation without changing it."""
-    import hashlib
-    from .serve import _read_receipt, _jit_config, receipts_root
-    receipt = _read_receipt(Path(item['receipt']))
-    if (not receipt or not item.get('alive') or not item.get('argv_match')
-            or not receipt.get('process_started_at')
-            or item.get('pid') != receipt.get('pid') or item.get('port') != receipt.get('port')
-            or item.get('runtime') != receipt.get('runtime')
-            or receipt['process_started_at'] != item.get('process_started_at')):
-        return None
-    selector = receipt.get('model_artifact') or (
-        _jit_config(receipt, receipts_root(item['receipts_dir']))['local_path'] if receipt.get('jit')
-        else receipt.get('splash_model_dir') or receipt.get('path') or receipt.get('repo'))
-    model = resolve_model(selector)
+class _ReceiptClaim(NamedTuple):
+    key: str
+    row: dict
+    receipt: dict
+
+
+def _matching_claim(key, receipt, path):
     root = state_root()
-    key = hashlib.sha256(model.encode()).hexdigest()
     if os.path.lexists(root):
         _assert_safe_directory(root)
         info = root.stat()
@@ -489,16 +483,97 @@ def resolve_receipt_endpoint(item):
     rows = _read_claims(root, key)
     matches = [row for row in rows if row.get('kind') == 'service'
                and row.get('pid') == receipt['pid'] and row.get('birth') == receipt['process_started_at']]
-    if len(matches) > 1:
+    if not matches:
+        return None
+    if len(matches) > 1 or not matches[0].get('ready') or matches[0].get('receipt_path') != path:
         raise _unknown()
-    if matches:
-        if not matches[0].get('ready') or matches[0].get('receipt_path') != item['receipt']:
-            raise _unknown()
-        return _service_info(matches[0])
+    return matches[0]
+
+
+def _receipt_source(item):
+    """Return a legacy descriptor or a matching claim that still needs live verification."""
+    import hashlib
+    from .serve import _read_receipt, _jit_config, receipts_root
+    receipt = _read_receipt(Path(item['receipt']))
+    if (not receipt or not item.get('alive') or not item.get('argv_match')
+            or not receipt.get('process_started_at')
+            or item.get('pid') != receipt.get('pid') or item.get('port') != receipt.get('port')
+            or item.get('runtime') != receipt.get('runtime')
+            or ('api_key_sha256' in item and item['api_key_sha256'] != receipt.get('api_key_sha256'))
+            or receipt['process_started_at'] != item.get('process_started_at')):
+        return None, None
+    selector = receipt.get('model_artifact') or (
+        _jit_config(receipt, receipts_root(item['receipts_dir']))['local_path'] if receipt.get('jit')
+        else receipt.get('splash_model_dir') or receipt.get('path') or receipt.get('repo'))
+    model = resolve_model(selector)
+    key = hashlib.sha256(model.encode()).hexdigest()
+    row = _matching_claim(key, receipt, item['receipt'])
+    if row:
+        return None, _ReceiptClaim(key, row, receipt)
     identity = json.dumps([str(Path(item['receipt']).resolve()), receipt['pid'], receipt['process_started_at']], separators=(',', ':'))
     from .endpoint_contract import descriptor
     return descriptor(receipt['port'], receipt['runtime'], hashlib.sha256(identity.encode()).hexdigest(),
-                      'unknown', bool(item.get('api_key_sha256')))
+                      'unknown', bool(item.get('api_key_sha256'))), None
+
+
+def resolve_receipt_endpoint(item):
+    """Describe a verified claim or legacy process generation without changing it."""
+    endpoint, claim = _receipt_source(item)
+    return _service_info(claim.row) if claim else endpoint
+
+
+def attach_receipt_endpoints(items, deadline, errors):
+    """Recheck ready owners in one fresh snapshot after reading the claims for this batch."""
+    from .serve import process_identities, retry_identity
+
+    def expired(item):
+        if time.monotonic() < deadline:
+            return False
+        error = {'source': item['receipts_dir'], 'message': 'Service ownership verification deadline reached'}
+        if error not in errors:
+            errors.append(error)
+        return True
+
+    def attach(item, endpoint):
+        if endpoint and not expired(item):
+            item['service_id'] = endpoint['service_id']
+            item['endpoint'] = endpoint
+
+    failures = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError)
+    pending = []
+    for item in items:
+        item['service_id'] = None
+        item.pop('endpoint', None)
+        if expired(item):
+            continue
+        try:
+            endpoint, claim = _receipt_source(item)
+            if claim:
+                pending.append((item, claim))
+            else:
+                attach(item, endpoint)
+        except failures:
+            continue
+
+    if not pending:
+        return
+    observed = process_identities({claim.row['pid'] for _, claim in pending}, deadline)
+    for item, claim in pending:
+        if expired(item):
+            continue
+        try:
+            pid = claim.row['pid']
+            if pid not in observed:
+                observed[pid] = retry_identity(pid, deadline)
+            if expired(item):
+                continue
+            # A service could have retired or changed generation while ps was running.
+            current = _matching_claim(claim.key, claim.receipt, item['receipt'])
+            if current == claim.row:
+                _verify_ready_service(current, identity=observed[pid], expected_receipt=claim.receipt)
+                attach(item, _service_info(current, verify=False))
+        except failures:
+            continue
 
 
 class _OwnedClaim:

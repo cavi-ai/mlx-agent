@@ -1124,8 +1124,11 @@ def verify_routing_receipts(receipts, deadline):
 
 
 def status_identities(candidates, deadline):
-    """Read start times and commands together, falling back per PID on a missing or malformed row."""
-    pids = {row["pid"] for _, row, alive in candidates if alive}
+    return process_identities({row["pid"] for _, row, alive in candidates if alive}, deadline)
+
+
+def process_identities(pids, deadline):
+    """Read start times and commands together, leaving missing or malformed rows for retry."""
     if not pids:
         return {}
     from .process_table import identities
@@ -1144,6 +1147,16 @@ def status_identities(candidates, deadline):
         if match:
             result[pid] = match.groups()
     return result
+
+
+def retry_identity(pid, deadline):
+    """Retry a missing command and start time within the original discovery budget."""
+    timeout = 5 if deadline is None else min(5, deadline - time.monotonic())
+    if timeout <= 0:
+        return None, None
+    command = _pid_command(pid, timeout=timeout)
+    timeout = 2 if deadline is None else min(2, deadline - time.monotonic())
+    return (_pid_start(pid, timeout=timeout) if timeout > 0 else None), command
 
 
 def status_candidates(receipts_dir, deadline, errors, pid_alive=_pid_alive):
@@ -1209,13 +1222,7 @@ def status_entries(pending, observed, deadline, errors, pid_command=_pid_command
         started, command = observed.get(pid, (None, None)) if alive else (None, None)
         if alive and command is None:
             if pid_command is _pid_command:
-                timeout = remaining_timeout(5)
-                if not timeout:
-                    expired()
-                    break
-                command = _pid_command(pid, timeout=timeout)
-                if timeout := remaining_timeout(2):
-                    started = _pid_start(pid, timeout=timeout)
+                started, command = retry_identity(pid, deadline)
                 expired()
             else:
                 command = pid_command(pid)

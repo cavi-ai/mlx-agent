@@ -103,6 +103,8 @@ instead of `--repo` for another local directory. The runtime executable must
 already be installed, and the port must be free and unclaimed by wired configs.
 Binding is loopback-only.
 
+Eager MLX-LM with `--path` checks `/health` after model load; it needs no Hub cache.
+
 A receipt records the PID, arguments, port, and log. Status cross-checks receipts
 against live processes; an accepted launch is not proof the model finished loading.
 Stop verifies process ownership against the receipt before signaling it.

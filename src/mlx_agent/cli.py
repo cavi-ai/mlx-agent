@@ -1038,6 +1038,18 @@ def _add_serve_arguments(parser):
     tailnet_stop = tailnet_actions.add_parser("stop", help="stop the owned share")
     tailnet_stop.add_argument("--expected-share-id")
     tailnet_stop.add_argument("--json", action="store_true")
+    key = actions.add_parser("key", help="manage private API key files for model routes and the front door")
+    key_actions = key.add_subparsers(dest="key_command", required=True)
+    for name, help_text in (
+        ("create", "generate a new private key file"),
+        ("import", "save an existing key from piped standard input to a new file"),
+        ("inspect", "check the file and report its verification digest"),
+    ):
+        command = key_actions.add_parser(name, help=help_text)
+        command.add_argument("--api-key-file", required=True, help="path to the private serving key")
+        if name != "create":
+            command.add_argument("--expected-sha256", help="require a match with this existing key digest")
+        command.add_argument("--json", action="store_true")
     service = actions.add_parser("protected-service", help="run an authenticated private-worker gateway in the foreground")
     service.add_argument("--describe", action="store_true")
     service.add_argument("--model")
@@ -1322,7 +1334,42 @@ def _run_tailnet(arguments):
     return _emit_serve_result(result, arguments.json)
 
 
+def _run_serve_key(arguments):
+    from .inference_auth import validate_digest
+    from .serving_access import create_access_key, read_access_key
+
+    action = arguments.key_command
+    operation = "serve-key-" + action
+    try:
+        path = Path(arguments.api_key_file).absolute()
+        expected = getattr(arguments, "expected_sha256", None)
+        if expected is not None:
+            validate_digest(expected)
+        if action == "inspect":
+            _, digest = read_access_key(path, expected)
+        elif action == "import":
+            source = getattr(sys.stdin, "buffer", None)
+            if source is None:
+                raise ValueError("Pipe the serving key through standard input.")
+            digest = create_access_key(path, source=source, expected_digest=expected)
+        else:
+            digest = create_access_key(path)
+        result = ResultEnvelope.ok(operation, {"api_key_file": str(path), "api_key_sha256": digest})
+    except FileExistsError:
+        result = ResultEnvelope.fail(operation, "key_file_exists", "The key file already exists.",
+                                     "Inspect the existing key or select a new file for rotation.")
+    except OSError:
+        result = ResultEnvelope.fail(operation, "key_file_unavailable", "Cannot access the serving key file.",
+                                     "Check the parent directory, file type and permissions.")
+    except ValueError as error:
+        result = ResultEnvelope.fail(operation, "invalid_access_key", str(error),
+                                     "Check the key source and expected digest.")
+    return _emit_serve_result(result, arguments.json)
+
+
 def _run_serve(arguments):
+    if arguments.serve_command == "key":
+        return _run_serve_key(arguments)
     if arguments.serve_command == "tailnet":
         return _run_tailnet(arguments)
     if arguments.serve_command == "inspect-ssd-moe":

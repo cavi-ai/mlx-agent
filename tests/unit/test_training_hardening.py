@@ -8,6 +8,7 @@ import io
 import json
 import math
 import os
+import os
 import struct
 import sys
 import unittest
@@ -98,7 +99,8 @@ class FuseHardeningTests(unittest.TestCase):
 
         spawned_argvs = []
 
-        def fake_default_spawn(argv, log_path):
+        def fake_default_spawn(argv, log_path, *, pass_fds):
+            self.addCleanup(os.close, os.dup(pass_fds[0]))
             spawned_argvs.append((list(argv), log_path))
             return 4242
 
@@ -162,7 +164,10 @@ class FuseHardeningTests(unittest.TestCase):
                     out=str(out),
                     hf_cache=str(self.cache),
                 )
-                with patch("mlx_agent.serve._default_spawn", return_value=5555):
+                def spawn(argv, log_path, *, pass_fds):
+                    self.addCleanup(os.close, os.dup(pass_fds[0]))
+                    return 5555
+                with patch("mlx_agent.serve._default_spawn", side_effect=spawn):
                     outcome = start_fuse(
                         plan,
                         receipts_dir=str(sub),

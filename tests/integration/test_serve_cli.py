@@ -190,6 +190,22 @@ class ServeCliTests(unittest.TestCase):
         self.assertTrue(payload["data"]["requires_confirmation"])
         self.assertEqual(payload["data"]["plan"]["port"], 8080)
 
+    def test_runtime_options_match_direct_preview_and_error_order(self):
+        from mlx_agent.serve import load_recipes, plan_start
+        flags = ["serve", "start", "--repo", "pub/model", "--runtime", "mlx_lm", "--json"]
+        from tests.unit.test_training_hardening import _make_cached_model
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cache = Path(tmp.name).resolve()
+        _make_cached_model(cache)
+        code, raw = self._run(flags + ["--hf-cache", str(cache), "--jit", "--prompt-lookup"])
+        self.assertEqual(code, 2)
+        direct = plan_start("pub/model", "mlx_lm", load_recipes(), jit=True, prompt_lookup=True, hf_cache=str(cache))
+        self.assertEqual(json.loads(raw)["data"]["plan"], direct)
+        code, raw = self._run(flags + ["--ssd-moe-expert-memory-gb", "1", "--prompt-lookup"])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(raw)["error"]["code"], "jit_required")
+
     def test_confirm_without_hash_is_rejected(self):
         with TemporaryDirectory() as directory:
             code, output = self._run([

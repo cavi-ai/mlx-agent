@@ -40,6 +40,18 @@ check does not establish successful training or output quality.
 `--hf-cache /absolute/cache/path` selects the same cache for base identity and
 the local-model gate. Keep this option identical between preview and confirmation.
 
+### Track one training run
+
+A confirmed start returns `started`, the receipt and its `receipt_path`. Match the
+receipt's `run_id` and `preview_hash` in `lora status --json`. The trainer can
+start only after its receipt has been saved. It reads private, streamed copies
+of the two splits, each checked against the reviewed digest.
+
+A stop can return `cancelling` while a child is still running or its group
+cannot be inspected. Poll status until `cancelled` before starting another job.
+A successful native run requires exit code zero and verified output files.
+The tensor checks cover types, shapes and full, nonoverlapping byte ranges.
+
 ### Train a model to return a label
 
 Use a cached, instruction-tuned MLX-LM text-generation model with a chat
@@ -84,7 +96,10 @@ python3 scripts/mlx-agent fuse start --repo <repo> --adapter ./adapter --confirm
 python3 scripts/mlx-agent fuse status
 ```
 
-Fuse validates the adapter (`adapter_config.json` present and parseable) and renders the exact `mlx_lm.fuse` argv under the same gates: cached base, installed runtime, fresh output path, one job at a time.
+The fusion preview includes the adapter configuration and tensor file digests.
+Changing either file requires a new preview. A native launch also needs a
+cached base, an installed runtime and a fresh output path. Match the run ID
+and preview hash in `fuse status --json` to track the resulting model.
 
 ## Serve the result
 

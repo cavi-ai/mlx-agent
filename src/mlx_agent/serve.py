@@ -210,16 +210,12 @@ def valid_ssd_moe_expert_memory_gb(value):
             and SSD_MOE_EXPERT_MEMORY_GB_MIN <= value <= SSD_MOE_EXPERT_MEMORY_GB_MAX)
 
 
-def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
-               adapter_path=None, path=None, jit=False, receipts_dir=None, hf_cache=None, memory_policy=None,
-               runtime_executable=None, strata_speculation=False, strata_decoding=None,
-               strata_expert_memory_gb=None, strata_context_tokens=None, training_receipt=None, thinking="default",
-               m5_prefill=False, prompt_lookup=False, vision_cache=False, api_key_file=None, api_key_sha256=None,
-               system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
-               splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
-               splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
-               reuse_existing=False, *, prefix_cache_gib=None):
-    """Render the start plan and local file identities without side effects."""
+def _validate_runtime_options(runtime, *, thinking, jit, splash_tuning, splash_draft_model,
+                              splash_max_memory_gb, splash_max_context_tokens, splash_chat_template,
+                              ssd_moe_expert_memory_gb, shared_prefix_cache_mib, api_key_file,
+                              adapter_path, training_receipt, m5_prefill, prompt_lookup,
+                              vision_cache, system_prompt):
+    """Check runtime-incompatible launch options before resolving files or credentials."""
     splash_tuning = {key: value for key, value in (splash_tuning or {}).items() if value is not None}
     if runtime != "splash" and (splash_draft_model is not None or splash_max_memory_gb is not None
                                 or splash_max_context_tokens is not None or splash_tuning
@@ -260,6 +256,27 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                 or vision_cache or system_prompt is not None or adapter_path is not None or training_receipt is not None):
             raise ServeError("invalid_arguments", "Shared prefixes require a keyed MLX-LM JIT endpoint and a 16–2048 MiB budget.",
                              "Use an API key file and remove incompatible runtime options.")
+    return splash_tuning
+
+
+def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
+               adapter_path=None, path=None, jit=False, receipts_dir=None, hf_cache=None, memory_policy=None,
+               runtime_executable=None, strata_speculation=False, strata_decoding=None,
+               strata_expert_memory_gb=None, strata_context_tokens=None, training_receipt=None, thinking="default",
+               m5_prefill=False, prompt_lookup=False, vision_cache=False, api_key_file=None, api_key_sha256=None,
+               system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
+               splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
+               splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
+               reuse_existing=False, *, prefix_cache_gib=None):
+    """Render the start plan and local file identities without side effects."""
+    splash_tuning = _validate_runtime_options(
+        runtime, thinking=thinking, jit=jit, splash_tuning=splash_tuning, splash_draft_model=splash_draft_model,
+        splash_max_memory_gb=splash_max_memory_gb, splash_max_context_tokens=splash_max_context_tokens,
+        splash_chat_template=splash_chat_template, ssd_moe_expert_memory_gb=ssd_moe_expert_memory_gb,
+        shared_prefix_cache_mib=shared_prefix_cache_mib, api_key_file=api_key_file, adapter_path=adapter_path,
+        training_receipt=training_receipt, m5_prefill=m5_prefill, prompt_lookup=prompt_lookup,
+        vision_cache=vision_cache, system_prompt=system_prompt,
+    )
     access = None
     if api_key_file is not None:
         if api_key_sha256 is not None:
@@ -675,14 +692,14 @@ def _pick_ephemeral_port():
         return int(probe.getsockname()[1])
 
 
-def _default_spawn(argv, log_path):
+def _default_spawn(argv, log_path, *, pass_fds=()):
     with open(log_path, "ab", buffering=0) as handle:
         process = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=True, pass_fds=pass_fds,
             env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
         )
     # API/MCP callers outlive a CLI invocation: retain and reap each child so

@@ -692,9 +692,9 @@ def _pick_ephemeral_port():
         return int(probe.getsockname()[1])
 
 
-def _default_spawn(argv, log_path, *, pass_fds=()):
+def _spawn_child(argv, log_path, *, pass_fds=()):
     with open(log_path, "ab", buffering=0) as handle:
-        process = subprocess.Popen(
+        return subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=handle,
@@ -702,13 +702,36 @@ def _default_spawn(argv, log_path, *, pass_fds=()):
             start_new_session=True, pass_fds=pass_fds,
             env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
         )
-    # API/MCP callers outlive a CLI invocation: retain and reap each child so
-    # an exited zombie cannot be mistaken for a live serving process.
+
+
+def _stop_failed_child(process):
+    """Only the launcher still holding the child handle can roll back an unrecorded start."""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=STOP_DEADLINE_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=STOP_DEADLINE_SECONDS)
+
+
+def _reap_in_background(process):
     threading.Thread(target=process.wait, name="mlx-serve-reaper", daemon=True).start()
+
+
+def _default_spawn(argv, log_path, *, pass_fds=()):
+    process = _spawn_child(argv, log_path, pass_fds=pass_fds)
+    try:
+        _reap_in_background(process)
+    except BaseException:
+        _stop_failed_child(process)
+        raise
     return process.pid
 
 
-def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.sleep, child_pid=None, headers=None):
+def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.sleep, child_pid=None, headers=None,
+                       child=None):
     from .inference_auth import loopback_opener
 
     validate_health_endpoint(url)
@@ -717,6 +740,8 @@ def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.s
     opener = loopback_opener()
     deadline = clock() + deadline_seconds
     while (remaining := deadline - clock()) > 0:
+        if child is not None and child.poll() is not None:
+            return False
         if child_pid is not None:
             try:
                 if os.waitpid(child_pid, os.WNOHANG)[0] == child_pid:
@@ -798,7 +823,6 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
     port_free = port_free or _default_port_free
     spawn = spawn or _default_spawn
     readiness_headers = {}
-    readiness = readiness or (lambda url, deadline: _default_readiness(url, deadline, child_pid=pid if spawn is _default_spawn else None, headers=readiness_headers))
     pid_alive = pid_alive or _pid_alive
     root = receipts_root(receipts_dir)
 
@@ -837,6 +861,10 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
     except (OSError, ValueError, TypeError, RuntimeError):
         raise ServeError("model_serving_state_unknown", "The local model identity is unavailable.",
                          "Inspect the model and retry with its existing local path.") from None
+    # Keep the process handle until the receipt and ownership record are both published.
+    child = None
+    receipt = None
+    spawning = False
     try:
         if plan["runtime"] == "strata" and not plan.get("jit"):
             from .jit_serve import available_memory_bytes
@@ -926,15 +954,24 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
             if plan.get("api_key_sha256") is not None:
                 readiness_headers["Authorization"] = "Bearer " + config["control_token"]
         claim.update(state="launching", state_path=str(root.absolute() / "{}.jit-state.json".format(plan["port"])) if plan.get("jit") else None)
-        pid = spawn(plan["argv"], str(log_path))
+        if spawn is _default_spawn:
+            spawning = True
+            child = _spawn_child(plan["argv"], str(log_path))
+            pid = child.pid
+        else:
+            pid = spawn(plan["argv"], str(log_path))
         from .compute import process_birth_identity
         birth = process_birth_identity(pid)
         if not birth:
             raise ServeError("model_serving_state_unknown", "The launched process identity is unavailable.",
                              "Inspect the model service and its owned processes before retrying.")
         claim.update(state="active", pid=pid, birth=birth, pgid=pid, jit=bool(plan.get("jit")))
-        if not readiness(plan["readiness"], plan.get("readiness_deadline", readiness_deadline)):
-            _terminate_pid(pid)
+        limit = plan.get("readiness_deadline", readiness_deadline)
+        ready = (readiness(plan["readiness"], limit) if readiness is not None else
+                 _default_readiness(plan["readiness"], limit, child=child, headers=readiness_headers))
+        if not ready:
+            if child is None:
+                _terminate_pid(pid)
             raise ServeError(
                 "readiness_timeout",
                 "The server did not answer its readiness endpoint in time.",
@@ -943,7 +980,8 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
         try:
             recheck_bound_identity(plan)
         except ServeError:
-            _terminate_pid(pid)
+            if child is None:
+                _terminate_pid(pid)
             raise
 
         receipt = {
@@ -969,12 +1007,23 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
         with _target_locks([receipt_path], blocking=True):
             _atomic_in_directory(root, receipt_path.name, content, 0o600)
         claim.update(ready=True, receipt_path=str(receipt_path.absolute()))
+        if child is not None:
+            _reap_in_background(child)
         return {"status": "started", "receipt": receipt}
 
     except BaseException as failure:
-        # Only an unstarted reservation can be cancelled without process proof.
         try:
-            claim.cancel_reserved()
+            if child is not None:
+                _stop_failed_child(child)
+                claim.cancel_stopped_launch(child.pid)
+                if receipt is not None:
+                    with _target_locks([receipt_path], blocking=True):
+                        if _read_receipt(receipt_path) == receipt:
+                            receipt_path.unlink()
+            elif spawning and isinstance(failure, OSError):
+                claim.cancel_failed_spawn()
+            else:
+                claim.cancel_reserved()
         except ModelServingError as error:
             raise ServeError(error.code, str(error), error.remediation, error.data) from error
         if isinstance(failure, ModelServingError):

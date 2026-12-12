@@ -478,6 +478,40 @@ class StartServeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "readiness_timeout")
         self.assertEqual(terminated, [4242])
 
+    def test_default_launch_reaps_its_child_when_identity_or_receipt_publication_fails(self):
+        recipes = load_recipes()
+        recipes["mlx_lm"] = dict(
+            recipes["mlx_lm"], executable=sys.executable,
+            argv=[sys.executable, "-c", "import time; time.sleep(30)", "--model", "{repo}", "--port", "{port}"],
+        )
+        plan = plan_start("pub/model", "mlx_lm", recipes)
+        children = []
+        launch = subprocess.Popen
+
+        def capture(argv, *args, **kwargs):
+            process = launch(argv, *args, **kwargs)
+            if argv == plan["argv"]:
+                children.append(process)
+            return process
+
+        for stage in ("mlx_agent.compute.process_birth_identity", "mlx_agent.serve._atomic_in_directory",
+                      "mlx_agent.serve.threading.Thread.start"):
+            with self.subTest(stage=stage), unittest.mock.patch.dict(os.environ, XDG_STATE_HOME=str(self.root)), \
+                 unittest.mock.patch("subprocess.Popen", side_effect=capture), \
+                 unittest.mock.patch(stage, side_effect=OSError("launch interrupted")):
+                children.clear()
+                try:
+                    with self.assertRaisesRegex(OSError, "launch interrupted"):
+                        self._start(plan, spawn=None)
+                    self.assertEqual(len(children), 1)
+                    self.assertIsNotNone(children[0].poll(), "failed start left an untracked process")
+                    self.assertFalse((self.root / ".mlx-agent-receipts/serve/8080.json").exists())
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            child.terminate()
+                            child.wait(timeout=5)
+
     def test_success_writes_receipt(self):
         outcome = self._start(_plan())
         self.assertEqual(outcome["status"], "started")

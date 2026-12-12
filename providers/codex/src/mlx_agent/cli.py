@@ -1402,7 +1402,7 @@ def _run_serve(arguments):
         return run_inspect_ssd_moe(arguments)
     from .serve import (
         ServeError, configure_serve_memory, ensure_serve, reclaim_serve_cache, default_model_present, load_recipes, plan_start, resolve_serve_runtime,
-        start_serve, status_serve, stop_serve, unload_serve, wired_port_claim,
+        load_serve_backends, start_serve, status_serve, stop_serve, unload_serve, wired_port_claim,
     )
     operation = "serve-{0}".format(arguments.serve_command)
     try:
@@ -1559,8 +1559,10 @@ def _run_serve(arguments):
             raise ServeError("invalid_arguments", "Receipt-bound adapter serving requires supervised startup.",
                              "Use serve start without --launchd.")
         selected_runtime = "mlx_lm" if arguments.training_receipt and arguments.runtime == "auto" else arguments.runtime
+        manifests, registries = load_serve_backends()
         runtime, executable = resolve_serve_runtime(
-            arguments.repo, arguments.path, selected_runtime, recipes, hf_cache=arguments.hf_cache)
+            arguments.repo, arguments.path, selected_runtime, recipes, hf_cache=arguments.hf_cache,
+            manifests=manifests, registries=registries)
         if arguments.profile and any(key in settings for key in ("strata_context_tokens", "strata_decoding")) and runtime != "strata":
             raise ServeError("invalid_arguments", "Profiles with Strata settings require the Strata runtime.",
                              "Select a prepared Strata model or a profile containing only common settings.")
@@ -1595,6 +1597,8 @@ def _run_serve(arguments):
             receipts_dir=arguments.receipts_dir,
             hf_cache=arguments.hf_cache,
             runtime_executable=executable,
+            manifests=manifests,
+            registries=registries,
             strata_speculation=arguments.strata_speculation == "on",
             strata_decoding=arguments.strata_decoding,
             strata_expert_memory_gb=arguments.strata_expert_memory_gb,
@@ -1688,12 +1692,13 @@ def _run_serve(arguments):
         )
     except RuntimeError as error:
         # Loading inference backends just to name their exceptions slows every status poll.
+        from .backends import BackendError
         from .model_serving import ModelServingError
         from .inference_runner import InferenceError
         from .task_contracts import TaskError
         if isinstance(error, (ServeError, ModelServingError)):
             result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation, data=error.data)
-        elif isinstance(error, (InferenceError, TaskError)):
+        elif isinstance(error, (BackendError, InferenceError, TaskError)):
             result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation)
         else:
             raise

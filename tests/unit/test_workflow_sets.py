@@ -327,6 +327,36 @@ class WorkflowTests(unittest.TestCase):
         third = workflows._member_plan(member, self.root)['preview_hash']
         self.assertNotEqual(second, third)
 
+    def test_preview_inspects_installed_backends_once_and_notices_removal(self):
+        from mlx_agent import backends, serve_profiles
+
+        serve_profiles.save_profile('small', {'min_headroom_gb': 2, 'idle_timeout': 0,
+                                               'keep_loaded': True, 'unload_under_pressure': False}, self.root)
+        for role, model_type in [('classifier', 'laya'), ('coder', 'qwen2')]:
+            model = self.root / role
+            model.mkdir()
+            (model / 'config.json').write_text(json.dumps({'model_type': model_type}))
+            (model / 'model.safetensors').write_bytes(b'fixture')
+            self.definition['members'][role]['path'] = str(model)
+
+        manifest = backends.load_manifests()['mlx-embeddings']
+        with patch.dict(os.environ, XDG_DATA_HOME=str(self.root)):
+            target = backends.backend_target(manifest)
+            (target / 'bin').mkdir(parents=True)
+            (target / 'bin/python').touch()
+            marker = target / backends.INSTALL_MARKER
+            marker.write_text(json.dumps({'id': manifest['id'], 'version': manifest['version']}))
+            with patch.object(backends, 'package_dir', wraps=backends.package_dir) as probe:
+                first = workflows.preview_workflow(self.definition, receipts_dir=self.root)['members']
+            self.assertEqual(first['classifier']['task_kinds'], ['classification'])
+            self.assertEqual(first['coder']['runtime'], 'mlx_lm')
+            self.assertEqual(sum(call.args[0]['id'] == manifest['id'] for call in probe.call_args_list), 1)
+            marker.unlink()
+            second = workflows.preview_workflow(self.definition, receipts_dir=self.root)['members']
+            self.assertEqual(second['classifier']['action'], 'blocked')
+            self.assertIn('not installed', second['classifier']['reason'])
+            self.assertEqual(second['coder'], first['coder'])
+
     def test_reuse_binds_reviewed_identity_without_exposing_control_token(self):
         root = self.root / 'receipts'
         root.mkdir(mode=0o700)

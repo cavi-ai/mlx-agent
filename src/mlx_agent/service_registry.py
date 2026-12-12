@@ -24,6 +24,8 @@ from .transactions import (
 MAX_ROOTS = 32
 MAX_INDEX_FILES = 256
 MAX_RECORD_BYTES = 16_384
+MAX_PROCESS_CHARS = 2_000_000
+MAX_PROCESS_ROWS = 65_536
 VERIFY_RESERVE_SECONDS = 1
 _LIVE_GATEWAY_SCRIPTS = ('/mlx_agent/jit_serve.py', '/mlx_agent/task_serve.py')
 
@@ -224,13 +226,20 @@ def live_receipt_roots(process_rows=None, errors=None):
         try:
             result = subprocess.run(['ps', '-ww', '-axo', 'pid=,uid=,command='], capture_output=True,
                                     text=True, timeout=2, check=True)
-            process_rows = result.stdout[:2_000_000]
-        except (OSError, subprocess.SubprocessError) as error:
+            process_rows = result.stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
             if errors is not None:
                 errors.append({'source': 'local processes', 'message': str(error)})
             return []
+    truncated = len(process_rows) > MAX_PROCESS_CHARS
+    if truncated:
+        # A cut-off command can end in the middle of a config path.
+        process_rows = process_rows[:MAX_PROCESS_CHARS].rpartition('\n')[0]
+    lines = process_rows.splitlines()
+    if errors is not None and (truncated or len(lines) > MAX_PROCESS_ROWS):
+        errors.append({'source': 'local processes', 'message': 'Gateway process scan limit reached.'})
     roots = []
-    for row in process_rows.splitlines()[:65_536]:
+    for row in lines[:MAX_PROCESS_ROWS]:
         fields = row.strip().split(None, 2)
         if len(fields) != 3 or fields[1] != str(os.getuid()):
             continue
@@ -250,10 +259,13 @@ def live_receipt_roots(process_rows=None, errors=None):
             if not config.name.endswith('.jit-config.json'):
                 continue
             root = str(config.parent.parent.parent)
-            if root not in roots:
-                roots.append(root)
+            if root in roots:
+                continue
             if len(roots) >= MAX_ROOTS:
+                if errors is not None:
+                    errors.append({'source': 'local processes', 'message': 'Gateway location limit reached.'})
                 break
+            roots.append(root)
         except (ValueError, IndexError):
             continue
     return roots
@@ -276,34 +288,27 @@ def _routing_batch(groups, deadline, errors):
     return routes
 
 
-def _add_services(services, root, entries):
-    from .model_serving import resolve_receipt_endpoint
+def _services(root, entries):
     for entry in entries:
         receipt = Path(entry['receipt'])
         if receipt.parent.resolve() != Path(root) / '.mlx-agent-receipts/serve':
             raise ValueError('Receipt is outside its service location')
-        item = dict(entry, receipts_dir=root)
-        try:
-            endpoint = resolve_receipt_endpoint(item)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
-            endpoint = None
-        item['service_id'] = endpoint['service_id'] if endpoint else None
-        if endpoint:
-            item['endpoint'] = endpoint
-        services.append(item)
+        yield dict(entry, receipts_dir=root)
 
 
 def _status_batch(groups, deadline, errors):
     """Share process observations while keeping status and ownership checks local to each root."""
+    from .model_serving import attach_receipt_endpoints
     from .serve import status_entries, status_identities
     observed = status_identities((row for _, rows in groups for row in rows), deadline)
     services = []
     for root, rows in groups:
         try:
             entries = status_entries(rows, observed, deadline, errors)
-            _add_services(services, root, entries)
+            services.extend(_services(root, entries))
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append({'source': root, 'message': str(error)})
+    attach_receipt_endpoints(services, deadline, errors)
     return services
 
 
@@ -346,7 +351,11 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
                 if receipts.exists() or receipts.is_symlink():
                     _assert_safe_directory(receipts)
             if inspect is not None and not routing_only:
-                _add_services(services, root, inspect(root))
+                from .model_serving import attach_receipt_endpoints
+                entries = list(_services(root, inspect(root)))
+                for index in range(0, len(entries), MAX_RECEIPTS):
+                    attach_receipt_endpoints(entries[index:index + MAX_RECEIPTS], deadline, errors)
+                services.extend(entries)
                 continue
             candidates = (routing_candidates(root, scan_deadline) if routing_only
                           else list(status_candidates(root, scan_deadline, errors)))

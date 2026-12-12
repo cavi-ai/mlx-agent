@@ -1,4 +1,5 @@
 import errno
+import hashlib
 import json
 import os
 import subprocess
@@ -14,6 +15,159 @@ from mlx_agent.service_registry import MAX_INDEX_FILES, MAX_ROOTS, register_rece
 
 
 class ServiceRegistryTests(unittest.TestCase):
+    def _claimed_roots(self, folder, count):
+        from mlx_agent import model_serving
+
+        roots = self._routing_roots(folder, count)
+        state = model_serving.state_root()
+        model_serving._state_dir(state)
+        identities = {}
+        birth = "Thu Dec  3 01:02:03 2026"
+        for i, root in enumerate(roots):
+            path = root / ".mlx-agent-receipts" / "serve" / f"{8100 + i}.json"
+            receipt = json.loads(path.read_text())
+            receipt.update(model_artifact=str(root), process_started_at=birth)
+            path.write_text(json.dumps(receipt))
+            identities[receipt["pid"]] = birth + " " + " ".join(receipt["argv"])
+            key = hashlib.sha256(str(root).encode()).hexdigest()
+            model_serving._write_claims(state, key, [{
+                "kind": "service", "state": "active", "ready": True, "generation": key,
+                "pid": receipt["pid"], "birth": birth, "receipt_path": str(path),
+                "service": {"port": receipt["port"], "runtime": "tasks", "auth_required": False},
+            }])
+        return roots, identities
+
+    def test_claims_get_a_fresh_identity_batch_and_reject_changed_owners(self):
+        from mlx_agent import model_serving
+
+        batches = []
+
+        def observe(pids, **kwargs):
+            batches.append(sorted(pids))
+            if len(batches) == 1:
+                return rows
+            changed = dict(rows)
+            changed[1201] = rows[1201].replace("2026", "2027")
+            changed[1202] = rows[1202].replace("example/model", "another/model")
+            path = roots[3] / ".mlx-agent-receipts/serve/8103.json"
+            digest = hashlib.sha256(b"changed receipt").hexdigest()
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), api_key_sha256=digest)))
+            key = hashlib.sha256(str(roots[4]).encode()).hexdigest()
+            state = model_serving.state_root()
+            claims = model_serving._read_claims(state, key)
+            claims[0]["generation"] = "b" * 64
+            model_serving._write_claims(state, key, claims)
+            return changed
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
+             patch("mlx_agent.serve.os.kill", return_value=None), \
+             patch("mlx_agent.process_table.identities", side_effect=observe):
+            roots, rows = self._claimed_roots(folder, 5)
+            result = discover_services(roots, process_roots=[])
+        self.assertEqual(batches, [sorted(rows), sorted(rows)])
+        self.assertEqual(result["errors"], [])
+        healthy, *stale = result["services"]
+        self.assertEqual(healthy["endpoint"]["state"], "ready")
+        generation = hashlib.sha256(str(roots[0]).encode()).hexdigest()
+        self.assertEqual(healthy["service_id"], hashlib.sha256(generation.encode()).hexdigest())
+        for entry in stale:
+            self.assertIsNone(entry["service_id"])
+            self.assertNotIn("endpoint", entry)
+
+    def test_incomplete_claim_batch_retries_missing_pid_within_deadline(self):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
+             patch("mlx_agent.serve.os.kill", return_value=None), \
+             patch("time.monotonic", return_value=100) as clock:
+            roots, rows = self._claimed_roots(folder, 2)
+
+            def partial(*args, **kwargs):
+                if batch.call_count == 1:
+                    return rows
+                clock.return_value = 107.5
+                return {1200: rows[1200]}
+
+            def retry(args, **kwargs):
+                value = ("Thu Dec  3 01:02:03 2026" if args[-1] == "lstart=" else
+                         "python --model example/model --port 8101")
+                return subprocess.CompletedProcess(args, 0, value)
+
+            with patch("mlx_agent.process_table.identities", side_effect=partial) as batch, \
+                 patch("mlx_agent.serve.subprocess.run", side_effect=retry) as fallback:
+                found = discover_services(roots, process_roots=[])
+            self.assertEqual([row["endpoint"]["state"] for row in found["services"]], ["ready", "ready"])
+            self.assertEqual([call.args[0][2] for call in fallback.call_args_list], ["1201", "1201"])
+            self.assertEqual([call.kwargs["timeout"] for call in fallback.call_args_list], [0.5, 0.5])
+
+    def test_slow_claim_read_leaves_time_to_verify_collected_owners(self):
+        from mlx_agent import model_serving
+
+        receipt_source = model_serving._receipt_source
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
+             patch("mlx_agent.serve.os.kill", return_value=None), \
+             patch("time.monotonic", return_value=100) as clock:
+            roots, rows = self._claimed_roots(folder, 3)
+
+            def read(item):
+                if item["pid"] == 1201:
+                    clock.return_value = 107.5
+                if item["pid"] == 1202:
+                    clock.return_value = 108
+                return receipt_source(item)
+
+            with patch.object(model_serving, "_receipt_source", side_effect=read), \
+                 patch("mlx_agent.process_table.identities", return_value=rows) as observe:
+                found = discover_services(roots, process_roots=[])
+
+        self.assertEqual([item["service_id"] is not None for item in found["services"]],
+                         [True, True, False])
+        self.assertEqual([error["source"] for error in found["errors"]], [str(roots[2])])
+        self.assertEqual(observe.call_args.kwargs["timeout"], 0.5)
+
+    def test_claim_verification_cannot_run_past_the_inventory_deadline(self):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
+             patch("mlx_agent.serve.os.kill", return_value=None), \
+             patch("time.monotonic", return_value=100) as clock:
+            roots, rows = self._claimed_roots(folder, 1)
+
+            def observe(*args, **kwargs):
+                if observe_batch.call_count == 2:
+                    clock.return_value = 108
+                    return {}
+                return rows
+
+            with patch("mlx_agent.process_table.identities", side_effect=observe) as observe_batch, \
+                 patch("mlx_agent.serve.subprocess.run") as fallback:
+                found = discover_services(roots, process_roots=[])
+            fallback.assert_not_called()
+            self.assertIsNone(found["services"][0]["service_id"])
+            self.assertIn("deadline", found["errors"][0]["message"])
+
+    def test_live_scan_reports_only_real_overflow_and_keeps_complete_locations(self):
+        def row(i):
+            config = f"/root-{i}/.mlx-agent-receipts/serve/1.jit-config.json"
+            return f"{1000 + i} {os.getuid()} python /engine/mlx_agent/task_serve.py --config {config}\n"
+
+        rows = "".join(row(i) for i in range(MAX_ROOTS)) + row(0)
+        errors = []
+        roots = live_receipt_roots(rows, errors)
+        self.assertEqual(len(roots), MAX_ROOTS)
+        self.assertEqual(errors, [])
+        self.assertEqual(live_receipt_roots(rows + row(MAX_ROOTS), errors), roots)
+        self.assertIn("limit", errors[0]["message"])
+
+    def test_live_gateway_scan_reports_truncated_process_output(self):
+        command = f"1000 {os.getuid()} python /engine/mlx_agent/jit_serve.py --config "
+        first = command + "/a/.mlx-agent-receipts/serve/1.jit-config.json\n"
+        second = command + "/b/.mlx-agent-receipts/serve/1.jit-config.json"
+        for bound, limit in [("MAX_PROCESS_ROWS", 1), ("MAX_PROCESS_CHARS", len(first + second))]:
+            with self.subTest(bound=bound), patch("mlx_agent.service_registry." + bound, limit):
+                errors = []
+                self.assertEqual(live_receipt_roots(first, errors), ["/a"])
+                self.assertEqual(errors, [])
+                self.assertEqual(live_receipt_roots(first + second + ".invalid\n", errors), ["/a"])
+                self.assertEqual(len(errors), 1)
+                self.assertIn("scan limit", errors[0]["message"])
+
     def test_inventory_batches_across_directories_and_keeps_local_status_fields(self):
         batches = []
         birth = "Thu Dec  3 01:02:03 2026"

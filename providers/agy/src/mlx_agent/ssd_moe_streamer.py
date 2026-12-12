@@ -231,7 +231,14 @@ class StreamerStats:
     cache_misses: int = 0
     cache_promotions: int = 0
     cache_evictions: int = 0
+    # Logical bytes for complete expert reads, independent of OS caching.
     bytes_read_ssd: int = 0
+    demand_read_bytes: int = 0
+    prefetch_read_bytes: int = 0
+    prefetch_useful_bytes: int = 0
+    prefetch_discarded_bytes: int = 0
+    prefetch_cancelled: int = 0
+    fetch_ms: float = 0.0
     bytes_served_ram: int = 0
     prefetch_submitted: int = 0
     prefetch_ready_on_use: int = 0
@@ -264,6 +271,13 @@ class StreamerStats:
             "cache_evictions": self.cache_evictions,
             "hit_rate_pct": round(self.hit_rate * 100.0, 2),
             "bytes_read_ssd": self.bytes_read_ssd,
+            "read_basis": "logical_expert_bytes",
+            "demand_read_bytes": self.demand_read_bytes,
+            "prefetch_read_bytes": self.prefetch_read_bytes,
+            "prefetch_useful_bytes": self.prefetch_useful_bytes,
+            "prefetch_discarded_bytes": self.prefetch_discarded_bytes,
+            "prefetch_cancelled": self.prefetch_cancelled,
+            "fetch_ms": round(self.fetch_ms, 3),
             "bytes_served_ram": self.bytes_served_ram,
             "prefetch_submitted": self.prefetch_submitted,
             "prefetch_ready_on_use": self.prefetch_ready_on_use,
@@ -856,6 +870,8 @@ class ExpertStreamer:
         self._fds: Dict[str, int] = {}
         self._inflight: Dict[ExpertKey, Future[RawLoadedExpert]] = {}
         self._inflight_lock = threading.Lock()
+        # Attribute late completions to the interval in which they were submitted.
+        self._prefetch_stats: Dict[Future[RawLoadedExpert], StreamerStats] = {}
         self._stats_lock = threading.Lock()
         self._close_lock = threading.Lock()
         self._executor: Optional[ThreadPoolExecutor] = None
@@ -926,6 +942,8 @@ class ExpertStreamer:
             executor.shutdown(wait=True, cancel_futures=True)
 
         with self._inflight_lock:
+            for future in self._inflight.values():
+                self._retire_prefetch(future, used=False)
             self._inflight.clear()
 
         fds_to_close = list(self._fds.values())
@@ -989,6 +1007,33 @@ class ExpertStreamer:
         """Alias for load_expert_tensors."""
         return self.load_expert_tensors(layer_idx, expert_id)
 
+    def _read_for_fetch(self, layer, eid, stats, *, speculative=False, raw=True):
+        loader = self.read_expert_raw if raw else self.load_expert_tensors
+        expert = loader(layer, eid)
+        with self._stats_lock:
+            stats.bytes_read_ssd += expert.nbytes
+            if speculative:
+                stats.prefetch_read_bytes += expert.nbytes
+            else:
+                stats.demand_read_bytes += expert.nbytes
+        return expert
+
+    def _retire_prefetch(self, future, *, used):
+        """Classify an issued prediction once, including already running discarded reads."""
+        stats = self._prefetch_stats.pop(future)
+
+        def finished(done):
+            with self._stats_lock:
+                if done.cancelled():
+                    stats.prefetch_cancelled += 1
+                elif done.exception() is None:
+                    if used:
+                        stats.prefetch_useful_bytes += done.result().nbytes
+                    else:
+                        stats.prefetch_discarded_bytes += done.result().nbytes
+
+        future.add_done_callback(finished)
+
     def prefetch_layer(
         self,
         layer_idx: int,
@@ -1012,7 +1057,10 @@ class ExpertStreamer:
                     key = (lidx, eid)
                     if key in self._inflight or self.cache.contains((lidx, eid, raw)):
                         continue
-                    self._inflight[key] = executor.submit(self.read_expert_raw, lidx, eid)
+                    stats = self.stats
+                    future = executor.submit(self._read_for_fetch, lidx, eid, stats, speculative=True)
+                    self._inflight[key] = future
+                    self._prefetch_stats[future] = stats
                     submitted += 1
         with self._stats_lock:
             self.stats.prefetch_submitted += submitted
@@ -1022,6 +1070,8 @@ class ExpertStreamer:
         """Drain all pending prefetch futures and surface any background I/O errors."""
         with self._inflight_lock:
             futs = list(self._inflight.values())
+            for future in futs:
+                self._retire_prefetch(future, used=False)
             self._inflight.clear()
         for fut in futs:
             fut.result()
@@ -1039,7 +1089,18 @@ class ExpertStreamer:
         t_io0 = time.perf_counter()
         lidx = int(layer_idx)
         unique_ids = list(dict.fromkeys(int(e) for e in expert_ids))
-        loader = self.read_expert_raw if raw else self.load_expert_tensors
+        stats = self.stats
+
+        def await_read(future):
+            if future.done():
+                return future.result()
+            started = time.perf_counter()
+            try:
+                return future.result()
+            finally:
+                waited = (time.perf_counter() - started) * 1000.0
+                with self._stats_lock:
+                    stats.io_wait_ms += waited
 
         result: Dict[int, Any] = {}
         from_prefetch: List[Tuple[int, Future[RawLoadedExpert]]] = []
@@ -1058,6 +1119,8 @@ class ExpertStreamer:
                 continue
             with self._inflight_lock:
                 fut = self._inflight.pop((lidx, eid), None)
+                if fut is not None:
+                    self._retire_prefetch(fut, used=True)
             if fut is not None:
                 from_prefetch.append((eid, fut))
             else:
@@ -1067,7 +1130,9 @@ class ExpertStreamer:
         with self._inflight_lock:
             for key in tuple(self._inflight):
                 if key[0] == lidx:
-                    self._inflight.pop(key).cancel()
+                    future = self._inflight.pop(key)
+                    self._retire_prefetch(future, used=False)
+                    future.cancel()
 
         def _finalize_raw(
             eid_val: int, raw_exp: RawLoadedExpert
@@ -1093,7 +1158,6 @@ class ExpertStreamer:
                 elif prefetched is False:
                     self.stats.prefetch_waited_on_use += 1
                 self.stats.cache_misses += 1
-                self.stats.bytes_read_ssd += expert.nbytes
                 self.stats.unique_expert_loads += 1
                 self.stats.cache_evictions += evictions
                 self.stats.cache_promotions += promotions
@@ -1101,7 +1165,7 @@ class ExpertStreamer:
 
         for eid, fut in from_prefetch:
             already_done = fut.done()
-            _store(eid, _finalize_raw(eid, fut.result()), already_done)
+            _store(eid, _finalize_raw(eid, await_read(fut)), already_done)
         from_prefetch.clear()
 
         if parallel_io and len(missing) > 1 and self.io_workers > 1:
@@ -1111,19 +1175,19 @@ class ExpertStreamer:
                     executor = self._executor
                     assert executor is not None
                     batch = [
-                        (eid, executor.submit(self.read_expert_raw, lidx, eid))
+                        (eid, executor.submit(self._read_for_fetch, lidx, eid, stats))
                         for eid in missing[start : start + self.io_workers]
                     ]
                 for eid, fut in batch:
-                    _store(eid, _finalize_raw(eid, fut.result()))
+                    _store(eid, _finalize_raw(eid, await_read(fut)))
                 batch.clear()
         else:
             for eid in missing:
-                _store(eid, loader(lidx, eid))
+                _store(eid, self._read_for_fetch(lidx, eid, stats, raw=raw))
 
         elapsed_ms = (time.perf_counter() - t_io0) * 1000.0
         with self._stats_lock:
-            self.stats.io_wait_ms += elapsed_ms
+            stats.fetch_ms += elapsed_ms
         return result
 
     def forward_swiglu_layer(

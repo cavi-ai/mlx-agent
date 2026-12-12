@@ -187,6 +187,11 @@ include another known location. Discovery is read-only; each result includes its
 receipt location, process identity and reported model residency. An unloaded JIT
 gateway can remain available to clients.
 
+On macOS, discovery looks for unregistered gateways in the current user's
+processes. It reads argument boundaries directly, so spaces in receipt paths
+are preserved. If the native lookup is unavailable, discovery falls back to
+`ps` within the same two-second scan budget. Other platforms use `ps`.
+
 Each discovery pass checks process start times and commands in batches of up
 to 50 receipts across locations. After reading ownership records, discovery
 checks the owners again in a fresh batch. It retries missing process details
@@ -197,8 +202,9 @@ record changes during verification, the service stays visible with a null
 Invalid process IDs and incomplete scans appear in `errors` alongside the
 services found. Discovery examines up to 400 directory entries and reports
 up to 50 service receipts per location. Other files count toward the scan
-limit. Discovery also reports when the live gateway scan exceeds 65,536
-process rows, two million characters or 32 distinct locations. Resolve any
+limit. The live gateway scan reports incomplete results if it runs out of
+time or exceeds 65,536 processes, 32 distinct locations or two million
+argument bytes (two million characters of output with `ps`). Resolve any
 reported errors before starting another copy of a model.
 
 Discovery skips missing registered receipt directories before applying its

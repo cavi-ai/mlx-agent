@@ -1,7 +1,6 @@
 """Bounded discovery of engine-owned services across receipt locations."""
 from __future__ import annotations
 
-import ctypes
 import errno
 import hashlib
 import json
@@ -190,67 +189,110 @@ def registered_roots(registry=None):
     return _read_roots(registry, [])
 
 
+def _decode_arguments(raw):
+    return [value.decode(errors='replace') for value in raw[:-1].split(b'\0')]
+
+
 def _process_arguments(pid):
     try:
         if sys.platform != 'darwin':
             return [value.decode(errors='replace') for value in Path('/proc/{}/cmdline'.format(pid)).read_bytes().split(b'\0') if value]
-        libc = ctypes.CDLL(None, use_errno=True)
-        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
-        size = ctypes.c_size_t()
-        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) or not 4 < size.value <= 1_048_576:
-            return None
-        buffer = ctypes.create_string_buffer(size.value)
-        if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0):
-            return None
-        raw = buffer.raw[:size.value]
-        count = int.from_bytes(raw[:4], sys.byteorder, signed=True)
-        if not 0 < count <= 4096:
-            return None
-        offset = raw.index(b'\0', 4)
-        while offset < len(raw) and raw[offset] == 0:
-            offset += 1
-        arguments = []
-        for _ in range(count):
-            end = raw.index(b'\0', offset)
-            arguments.append(raw[offset:end].decode(errors='replace'))
-            offset = end + 1
-        return arguments
-    except (OSError, ValueError):
+        from .process_table import darwin_argument_buffer, darwin_arguments
+        return _decode_arguments(darwin_arguments(pid, darwin_argument_buffer()))
+    except (AttributeError, OSError, ValueError):
         return None
 
 
-def live_receipt_roots(process_rows=None, errors=None):
-    """Locate legacy JIT receipts from explicit live gateway arguments, never a walk."""
+def _scan_error(errors, message):
+    if errors is not None:
+        errors.append({'source': 'local processes', 'message': message})
+
+
+def _darwin_gateways(deadline, errors):
+    from .process_table import darwin_argument_buffer, darwin_arguments, darwin_process_uid, darwin_user_pids
+    uid = os.getuid()
+    buffer = darwin_argument_buffer()
+    remaining = MAX_PROCESS_CHARS
+    scripts = tuple(script.encode() for script in _LIVE_GATEWAY_SCRIPTS)
+    for index, pid in enumerate(darwin_user_pids(uid, MAX_PROCESS_ROWS)):
+        if time.monotonic() >= deadline:
+            _scan_error(errors, 'Gateway process scan timed out.')
+            return
+        if index >= MAX_PROCESS_ROWS:
+            _scan_error(errors, 'Gateway process scan limit reached.')
+            return
+        try:
+            raw = darwin_arguments(pid, buffer)
+        except (OSError, ValueError):
+            if darwin_process_uid(pid) != uid:  # Exited, awaiting reaping or no longer ours.
+                continue
+            raise
+        remaining -= len(raw)
+        if remaining < 0:
+            _scan_error(errors, 'Gateway process scan limit reached.')
+            return
+        # A PID may have changed hands between enumeration and the argument read.
+        if any(script in raw for script in scripts) and darwin_process_uid(pid) == uid:
+            yield _decode_arguments(raw)
+
+
+def _ps_gateways(process_rows, deadline, errors):
     live = process_rows is None
     if live:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _scan_error(errors, 'Gateway process scan timed out.')
+            return
         try:
             result = subprocess.run(['ps', '-ww', '-axo', 'pid=,uid=,command='], capture_output=True,
-                                    text=True, timeout=2, check=True)
+                                    text=True, timeout=remaining, check=True)
             process_rows = result.stdout
         except (OSError, subprocess.SubprocessError, UnicodeError) as error:
-            if errors is not None:
-                errors.append({'source': 'local processes', 'message': str(error)})
-            return []
+            _scan_error(errors, str(error))
+            return
     truncated = len(process_rows) > MAX_PROCESS_CHARS
     if truncated:
         # A cut-off command can end in the middle of a config path.
         process_rows = process_rows[:MAX_PROCESS_CHARS].rpartition('\n')[0]
     lines = process_rows.splitlines()
-    if errors is not None and (truncated or len(lines) > MAX_PROCESS_ROWS):
-        errors.append({'source': 'local processes', 'message': 'Gateway process scan limit reached.'})
-    roots = []
+    if truncated or len(lines) > MAX_PROCESS_ROWS:
+        _scan_error(errors, 'Gateway process scan limit reached.')
+    uid = str(os.getuid())
     for row in lines[:MAX_PROCESS_ROWS]:
         fields = row.strip().split(None, 2)
-        if len(fields) != 3 or fields[1] != str(os.getuid()):
+        if len(fields) != 3 or fields[1] != uid:
             continue
         if not any(script in fields[2] for script in _LIVE_GATEWAY_SCRIPTS):
             continue
+        if live and time.monotonic() >= deadline:
+            _scan_error(errors, 'Gateway process scan timed out.')
+            return
         try:
-            args = _process_arguments(int(fields[0])) if live else shlex.split(fields[2])
-            if not args:
-                if errors is not None:
-                    errors.append({'source': 'local processes', 'message': 'A gateway argument list could not be read.'})
-                continue
+            yield _process_arguments(int(fields[0])) if live else shlex.split(fields[2])
+        except ValueError:
+            continue
+
+
+def _gateway_arguments(process_rows, errors):
+    deadline = time.monotonic() + 2
+    if process_rows is None and sys.platform == 'darwin':
+        try:
+            yield from _darwin_gateways(deadline, errors)
+            return
+        except (AttributeError, OSError, ValueError):
+            # Keep earlier matches if the fallback also fails. The caller deduplicates roots.
+            pass
+    yield from _ps_gateways(process_rows, deadline, errors)
+
+
+def live_receipt_roots(process_rows=None, errors=None):
+    """Locate legacy gateways using the current user's live arguments, never a walk."""
+    roots = []
+    for args in _gateway_arguments(process_rows, errors):
+        if not args:
+            _scan_error(errors, 'A gateway argument list could not be read.')
+            continue
+        try:
             if not any(value.endswith(_LIVE_GATEWAY_SCRIPTS) for value in args[:4]) or '--config' not in args:
                 continue
             config = Path(args[args.index('--config') + 1])
@@ -262,8 +304,7 @@ def live_receipt_roots(process_rows=None, errors=None):
             if root in roots:
                 continue
             if len(roots) >= MAX_ROOTS:
-                if errors is not None:
-                    errors.append({'source': 'local processes', 'message': 'Gateway location limit reached.'})
+                _scan_error(errors, 'Gateway location limit reached.')
                 break
             roots.append(root)
         except (ValueError, IndexError):

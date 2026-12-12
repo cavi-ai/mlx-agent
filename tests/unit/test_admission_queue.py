@@ -907,6 +907,52 @@ class TaskQueueTests(unittest.TestCase):
         order = self.order_log.read_text().splitlines()
         self.assertEqual(order, ["hold-1", "A1", "B1", "A2"])
 
+    def test_worker_start_error_does_not_strand_the_next_task(self):
+        controller = self.server.controller
+        body = {"kind": "classification", "parameters": {
+            "state": "retry", "questions": {"route": {"type": "choice", "instructions": "c"}}}}
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("thread unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "thread unavailable"):
+                controller.submit(body)
+        self.assertFalse(controller._worker_running)
+        self.assertFalse(controller._task_events)
+        self.assertEqual(controller.admission_queue.active_count, 0)
+        records = [controller.submit(body) for _ in range(2)]
+        with controller.condition:
+            self.assertTrue(controller.condition.wait_for(
+                lambda: not controller._task_events, timeout=5))
+        for record in records:
+            self.assertEqual(controller.store.get(record["id"])["state"], "succeeded")
+        self.assertEqual(controller.admission_queue.active_count, 0)
+
+    def test_maintenance_timeout_does_not_dispatch(self):
+        controller = self.server.controller
+        with controller.condition:
+            controller.cache_control_active = True
+        original = controller.condition.wait_for
+        expired = threading.Event()
+
+        def short_wait(predicate, timeout=None):
+            if threading.current_thread() is controller.job_thread:
+                timeout = .02
+                expired.set()
+            return original(predicate, timeout)
+
+        try:
+            with mock.patch.object(controller.condition, "wait_for", side_effect=short_wait):
+                status, _, task = self._submit("maintenance")
+                self.assertEqual(status, 202)
+                self.assertTrue(expired.wait(2))
+                with controller.condition:
+                    self.assertTrue(original(lambda: task["id"] not in controller._task_events, timeout=3))
+            self.assertFalse(self.order_log.exists())
+            self.assertEqual(controller.store.get(task["id"])["error"]["code"], "maintenance_timeout")
+            self.assertEqual(controller.active_requests, 0)
+        finally:
+            with controller.condition:
+                controller.cache_control_active = False
+                controller.condition.notify_all()
+
     def test_submit_starts_a_worker_as_previous_drain_exits(self):
         controller = self.server.controller
         queue = controller.admission_queue

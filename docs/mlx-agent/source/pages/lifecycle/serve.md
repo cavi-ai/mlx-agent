@@ -188,12 +188,18 @@ receipt location, process identity and reported model residency. An unloaded JIT
 gateway can remain available to clients.
 
 Each discovery pass checks process start times and commands in batches of up
-to 50 receipts across locations. It retries missing process details individually
-within the same deadline. Each location retains its own ownership checks.
+to 50 receipts across locations. After reading ownership records, discovery
+checks the owners again in a fresh batch. It retries missing process details
+individually within the same deadline. If the process, receipt or ownership
+record changes during verification, the service stays visible with a null
+`service_id` and no `endpoint`. Refresh discovery before using that service.
+
 Invalid process IDs and incomplete scans appear in `errors` alongside the
 services found. Discovery examines up to 400 directory entries and reports
 up to 50 service receipts per location. Other files count toward the scan
-limit. Resolve any reported errors before starting another copy of a model.
+limit. Discovery also reports when the live gateway scan exceeds 65,536
+process rows, two million characters or 32 distinct locations. Resolve any
+reported errors before starting another copy of a model.
 
 Discovery skips missing registered receipt directories before applying its
 32-location limit. Explicit locations and live gateway locations are still

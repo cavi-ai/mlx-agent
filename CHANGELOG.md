@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Recheck service owners in batches during `serve discover`. Withhold endpoint IDs when ownership changes during a scan and report incomplete gateway scans.
 - Speed up `serve discover` across receipt directories. Report invalid process IDs and incomplete scans, keep healthy services visible, and retry front door refreshes after a worker fails to start.
 - Speed up front door refreshes by checking processes in batches across service directories and sharing retirement checks across routes for the same model.
 - Create, import and verify private API key files for the front door and model routes with `serve key`.

@@ -415,13 +415,15 @@ class FrontDoorHeadersAndRetiringTests(unittest.TestCase):
             retiring_path = dict(active_path, port=8102)
 
             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(root / "state")}), \
-                 mock.patch.object(model_serving, "live_claims", wraps=model_serving.live_claims) as spy_live:
+                 mock.patch.object(model_serving, "live_claims", wraps=model_serving.live_claims) as spy_live, \
+                 mock.patch("mlx_agent.compute.process_birth_identity", wraps=process_birth_identity) as birth_checks:
                 # 1. --repo with model_artifact: retiring port 8102 filtered out -> no 409 ambiguity
                 table = route_table([active_repo, retiring_repo], DIGEST)
                 self.assertIn("org/RepoModel", table)
                 self.assertIsNotNone(table["org/RepoModel"])
                 self.assertEqual(table["org/RepoModel"]["port"], 8101)
-                self.assertGreaterEqual(spy_live.call_count, 1)
+                self.assertEqual(spy_live.call_count, 1)
+                birth_checks.assert_called_once_with(pid)
 
                 # 2. --repo without model_artifact (resolved via repo selector / port match)
                 with mock.patch.object(model_serving, "resolve_model", return_value=resolved_model):
@@ -431,6 +433,19 @@ class FrontDoorHeadersAndRetiringTests(unittest.TestCase):
                 # 3. --path service also uses locked live_claims
                 table3 = route_table([active_path, retiring_path], DIGEST)
                 self.assertEqual(table3["org/RepoModel"]["port"], 8101)
+
+                # Cancelling retirement restores the name collision on the next refresh.
+                claim = model_serving.Claim(state_dir, key, rows[1]["generation"])
+                claim.update(retiring=False)
+                birth_checks.reset_mock()
+                self.assertIsNone(route_table([active_path, retiring_path], DIGEST)["org/RepoModel"])
+                birth_checks.assert_not_called()
+                self.assertEqual(len(model_serving.live_claims(state_dir, key)), 2)
+
+                # A stale reservation must not hide a new service that reused its port.
+                claim.update(retiring=True, state="reserved", birth="previous owner")
+                reused = dict(retiring_path, process_started_at=None)
+                self.assertEqual(route_table([reused], DIGEST), {"org/RepoModel": reused})
 
     def test_forward_strict_header_allowlist_and_crlf_rejection(self):
         from mlx_agent.front_door import FrontDoorHandler

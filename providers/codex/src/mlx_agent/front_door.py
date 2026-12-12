@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import http.client
 from http.server import ThreadingHTTPServer
 import json
@@ -23,6 +24,7 @@ REFRESH_SECONDS = 5
 REFRESH_WAIT_SECONDS = 12
 REFRESH_RETRY_SECONDS = 1
 MAX_STALE_SECONDS = 30
+MAX_FALLBACK_KEYS = 64
 OPERATION = "serve-front-door"
 FORWARDED_RESPONSE_HEADERS = {
     "x-mlx-queue-position": "X-MLX-Queue-Position",
@@ -70,7 +72,7 @@ def _claim_matches_retiring(row, pid, birth, port):
     return False
 
 
-def _is_retiring(entry):
+def _is_retiring(entry, retiring_claims):
     if entry.get("retiring") is True or entry.get("state") == "retiring":
         return True
     for nested_key in ("claim", "endpoint"):
@@ -85,7 +87,7 @@ def _is_retiring(entry):
     try:
         import hashlib
         import re
-        from .model_serving import live_claims, resolve_model, state_root
+        from .model_serving import resolve_model, state_root
         root = state_root()
         if not root.is_dir():
             return False
@@ -110,13 +112,13 @@ def _is_retiring(entry):
                 for item in entries:
                     if re.fullmatch(r"[0-9a-f]{64}\.json", item.name):
                         keys.append(item.name[:-5])
-                        if len(keys) >= 64:
+                        if len(keys) >= MAX_FALLBACK_KEYS:
                             break
         for key in keys:
             if not os.path.lexists(root / (key + ".json")):
                 continue
             try:
-                rows = live_claims(root, key)
+                rows = retiring_claims(root, key)
             except (OSError, ValueError, TypeError, KeyError, RuntimeError):
                 continue
             for row in rows:
@@ -129,13 +131,19 @@ def _is_retiring(entry):
 
 def route_table(services, digest):
     """Stable name to route for live routes verifying `digest`; a name served twice maps to None."""
+    # Share locked reads across aliases and fallback scans for this refresh only.
+    @lru_cache(maxsize=MAX_FALLBACK_KEYS)
+    def retiring_claims(root, key):
+        from .model_serving import live_claims
+        return live_claims(root, key, retiring_only=True)
+
     table = {}
     for entry in services:
         port = entry.get("port")
         if not (entry.get("alive") and entry.get("argv_match") and entry.get("api_key_sha256") == digest
                 and (entry.get("jit") or entry.get("runtime") == "tasks") and type(port) is int and 1 <= port <= 65535):
             continue
-        if _is_retiring(entry):
+        if _is_retiring(entry, retiring_claims):
             continue
         name = public_model_name(entry["path"]) if entry.get("path") else entry.get("repo")
         if isinstance(name, str) and name:

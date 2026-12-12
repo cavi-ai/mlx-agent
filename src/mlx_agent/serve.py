@@ -1062,8 +1062,11 @@ def _read_receipt(path):
 
 def routing_receipts(receipts_dir, deadline):
     """Read enough verified receipt data to route requests without polling model status."""
-    from .process_table import identities
+    return verify_routing_receipts(routing_candidates(receipts_dir, deadline), deadline)
 
+
+def routing_candidates(receipts_dir, deadline):
+    """Collect unverified receipts from one directory, enforcing its own scan limits."""
     root = receipts_root(receipts_dir)
     receipts = []
     try:
@@ -1076,7 +1079,7 @@ def routing_receipts(receipts_dir, deadline):
                 if not re.fullmatch(r"[0-9]{1,5}\.json", entry.name):
                     continue
                 receipt = _read_receipt(root / entry.name)
-                if (receipt is not None and receipt["pid"] > 0
+                if (receipt is not None and 0 < receipt["pid"] < 2**31
                         and entry.name == f'{receipt["port"]}.json'
                         and (receipt.get("jit") or receipt.get("runtime") == "tasks")):
                     receipts.append(receipt)
@@ -1084,6 +1087,12 @@ def routing_receipts(receipts_dir, deadline):
                         raise ValueError("Service routing receipt limit reached.")
     except FileNotFoundError:
         return []
+    return receipts
+
+
+def verify_routing_receipts(receipts, deadline):
+    """Verify a bounded batch of candidates against one process snapshot."""
+    from .process_table import identities
 
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -1294,7 +1303,10 @@ def _argv_matches(receipt, command, require_port=True):
         if index >= len(argv) or "--adapter-path" not in command or str(argv[index]) not in command:
             return False
     if receipt.get("jit"):
-        if "--config" not in argv or str(argv[argv.index("--config") + 1]) not in command:
+        if "--config" not in argv:
+            return False
+        index = argv.index("--config") + 1
+        if index >= len(argv) or not argv[index] or str(argv[index]) not in command:
             return False
     if require_port:
         return "--port {0} ".format(receipt.get("port")) in command + " "

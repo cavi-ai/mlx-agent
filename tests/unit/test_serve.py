@@ -497,6 +497,65 @@ class StartServeTests(unittest.TestCase):
 
 
 class StatusAndStopTests(unittest.TestCase):
+    def test_status_batches_live_identities_and_keeps_exact_start_times(self):
+        self._start_one()
+        root = self.root / ".mlx-agent-receipts/serve"
+        first = json.loads((root / "8080.json").read_text())
+        for port, pid in ((8081, 4243), (8082, 4244)):
+            (root / f"{port}.json").write_text(json.dumps(dict(first, port=port, pid=pid)))
+        birth = "Thu Dec  3 01:02:03 2026"
+        rows = {4242: birth + " " + self._COMMAND, 4243: birth + " another process"}
+        with unittest.mock.patch("mlx_agent.process_table.identities", return_value=rows) as read, \
+             unittest.mock.patch("mlx_agent.serve.subprocess.run", side_effect=AssertionError("unexpected per-PID ps")):
+            services = status_serve(str(self.root), pid_alive=lambda pid: pid != 4244)
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[0], {4242, 4243})
+        self.assertEqual(read.call_args.kwargs["env"]["LC_ALL"], "C")
+        self.assertEqual([s["process_started_at"] for s in services], [birth, birth, None])
+        self.assertEqual([s["argv_match"] for s in services], [True, False, False])
+
+    def test_status_retries_only_the_missing_identity(self):
+        self._start_one()
+        root = self.root / ".mlx-agent-receipts/serve"
+        first = json.loads((root / "8080.json").read_text())
+        (root / "8081.json").write_text(json.dumps(dict(first, port=8081, pid=4243)))
+        rows = {4242: "Fri Dec 11 01:02:03 2026 " + self._COMMAND}
+        with unittest.mock.patch("mlx_agent.process_table.identities", return_value=rows), \
+             unittest.mock.patch("mlx_agent.serve.subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as ps:
+            services = status_serve(str(self.root), pid_alive=lambda _: True)
+        self.assertEqual([s["argv_match"] for s in services], [True, False])
+        self.assertIsNone(services[1]["process_started_at"])
+        self.assertEqual([call.args[0][2] for call in ps.call_args_list], ["4243", "4243"])
+
+    def test_status_bounds_missing_identity_retries_by_deadline(self):
+        self._start_one()
+        current = 10
+        errors = []
+
+        def ps(command, **kwargs):
+            nonlocal current
+            current += 0.25
+            return subprocess.CompletedProcess(command, 1)
+
+        with unittest.mock.patch("mlx_agent.serve.time.monotonic", side_effect=lambda: current), \
+             unittest.mock.patch("mlx_agent.process_table.identities", return_value={}), \
+             unittest.mock.patch("mlx_agent.serve.subprocess.run", side_effect=ps) as read:
+            services = status_serve(str(self.root), pid_alive=lambda _: True, deadline=10.5, errors=errors)
+        self.assertEqual([call.kwargs["timeout"] for call in read.call_args_list], [0.5, 0.25])
+        self.assertFalse(services[0]["argv_match"])
+        self.assertEqual(len(errors), 1)
+
+    def test_status_does_not_start_more_lookups_after_batch_timeout(self):
+        self._start_one()
+        errors = []
+        with unittest.mock.patch("mlx_agent.serve.time.monotonic", side_effect=[1, 2, 4]), \
+             unittest.mock.patch("mlx_agent.process_table.identities", side_effect=subprocess.TimeoutExpired("ps", 1)) as read, \
+             unittest.mock.patch("mlx_agent.serve.subprocess.run", side_effect=AssertionError("deadline exceeded")):
+            services = status_serve(str(self.root), pid_alive=lambda _: True, deadline=3, errors=errors)
+        self.assertEqual(read.call_args.kwargs["timeout"], 1)
+        self.assertEqual(services, [])
+        self.assertEqual(len(errors), 1)
+
     def test_isolated_worker_matches_framework_python_by_its_bootstrap(self):
         from mlx_agent import owned_worker
         from mlx_agent.serve import _argv_matches

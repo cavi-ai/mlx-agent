@@ -79,6 +79,28 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(["mlx_agent", "mlx_agent.cli", "mlx_agent.contracts"], json.loads(result.stdout))
 
+    def test_serve_key_and_inventory_skip_unrelated_runtime_imports(self):
+        # Check the cause of startup latency without a machine-dependent timing limit.
+        probe = """import json, sys, mlx_agent.cli
+try:
+    sys.exit(mlx_agent.cli.main())
+finally:
+    print(json.dumps([m for m in sys.modules if m.startswith("mlx_agent.")]), file=sys.stderr)
+"""
+        environment = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONDONTWRITEBYTECODE="1")
+        with tempfile.TemporaryDirectory() as root:
+            for args in (["key", "create", "--api-key-file", "router.key", "--json"],
+                         ["status", "--receipts-dir", root, "--json"], ["discover", "--help"]):
+                with self.subTest(command=args[0]):
+                    result = subprocess.run([sys.executable, "-c", probe, "serve", *args], cwd=root,
+                                            env=environment, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    loaded = set(json.loads(result.stderr.splitlines()[-1]))
+                    excluded = {"mlx_agent.ssd_moe_cli", "mlx_agent.splash_runtime", "mlx_agent.inference_runner"}
+                    if args[0] != "status":
+                        excluded.add("mlx_agent.serve")
+                    self.assertFalse(loaded & excluded, loaded & excluded)
+
 
 class InstalledPackageTests(unittest.TestCase):
     def test_provider_commands_report_missing_plugin_files(self):

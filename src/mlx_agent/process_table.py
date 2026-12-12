@@ -1,7 +1,7 @@
 """The live process table read in-process: libproc on macOS, /proc elsewhere.
 
-Rows exclude zombies, which no longer hold compute or memory. Start times and command lines
-still come from ps, for only the PIDs that need them, so recorded identities keep one format.
+Rows exclude zombies, which no longer hold compute or memory. Recorded identities still
+come from ps. Gateway discovery on macOS needs the original argument boundaries.
 """
 import ctypes
 import errno
@@ -12,6 +12,7 @@ from functools import lru_cache
 
 _SHORT_INFO = 13  # PROC_PIDT_SHORTBSDINFO is readable for every user's processes.
 _ZOMBIE = 5  # SZOMB
+_UID_ONLY = 4  # PROC_UID_ONLY selects effective user IDs.
 
 
 class _ShortInfo(ctypes.Structure):
@@ -34,6 +35,61 @@ def _libproc():
     return library
 
 
+def darwin_user_pids(uid, limit):
+    """List the current user's PIDs plus a lookahead slot to detect a partial scan."""
+    listing = _libproc().proc_listpids
+    listing.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    buffer = (ctypes.c_int * (limit + 1))()
+    # Unlike proc_listallpids, proc_listpids returns bytes.
+    size = listing(_UID_ONLY, uid, buffer, ctypes.sizeof(buffer))
+    width = ctypes.sizeof(ctypes.c_int)
+    if size <= 0 or size > ctypes.sizeof(buffer) or size % width:
+        raise OSError('The user process table is unavailable.')
+    pids = sorted(pid for pid in buffer[:size // width] if pid > 0)
+    if not pids:
+        raise OSError('The user process table is unavailable.')
+    return pids
+
+
+@lru_cache(maxsize=1)
+def _sysctl():
+    read = ctypes.CDLL(None, use_errno=True).sysctl
+    read.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                     ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    return read
+
+
+def darwin_argument_buffer():
+    capacity = os.sysconf('SC_ARG_MAX')
+    if not 4 < capacity <= 1_048_576:
+        raise ValueError('Unsupported process argument capacity.')
+    return bytearray(capacity)
+
+
+def darwin_arguments(pid, buffer):
+    """Extract only the NUL-terminated argv from KERN_PROCARGS2, excluding the environment."""
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(len(buffer))
+    address = ctypes.c_char.from_buffer(buffer)
+    if _sysctl()(mib, 3, ctypes.byref(address), ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), 'Process arguments are unavailable.')
+    end = size.value
+    if not 4 < end < len(buffer):
+        raise ValueError('Incomplete process arguments.')
+    count = ctypes.c_int.from_buffer(buffer).value
+    if not 0 < count <= 4096:
+        raise ValueError('Invalid process arguments.')
+    # Skip the executable path and its padding. Bound every search to this read,
+    # as a shorter command may reuse the preceding process's buffer.
+    start = buffer.index(0, 4, end)
+    while start < end and buffer[start] == 0:
+        start += 1
+    pos = start
+    for _ in range(count):
+        pos = buffer.index(0, pos, end) + 1
+    return buffer[start:pos]
+
+
 def _darwin_pids(group=None):
     capacity = 4096
     while True:
@@ -50,14 +106,24 @@ def _darwin_pids(group=None):
         capacity *= 2
 
 
-def _darwin_row(pid):
+def _darwin_info(pid):
     info = _ShortInfo()
     if _libproc().proc_pidinfo(pid, _SHORT_INFO, 0, ctypes.byref(info), ctypes.sizeof(info)) == ctypes.sizeof(info):
-        return None if info.status == _ZOMBIE else (info.ppid, info.pgid)
+        return None if info.status == _ZOMBIE else info
     code = ctypes.get_errno()
     if code == errno.ESRCH:  # Exited, or a zombie awaiting its parent.
         return None
     raise OSError(code, 'Process {0} cannot be inspected.'.format(pid))
+
+
+def _darwin_row(pid):
+    info = _darwin_info(pid)
+    return (info.ppid, info.pgid) if info is not None else None
+
+
+def darwin_process_uid(pid):
+    info = _darwin_info(pid)
+    return info.uid if info is not None else None
 
 
 def _proc_pids():

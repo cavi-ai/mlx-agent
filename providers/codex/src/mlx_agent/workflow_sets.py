@@ -1,4 +1,5 @@
 """Private workflow definitions and advisory, non-activating previews."""
+from functools import cache
 import hashlib
 import json
 import math
@@ -18,6 +19,7 @@ from .memory_budget import same_identity
 from .serve import (SERVE_RECEIPT_KIND, SERVE_RECEIPT_SCHEMA_VERSION, load_recipes, plan_start, receipts_root, resolve_serve_runtime,
                     _argv_matches, _pid_alive, _pid_command, _pid_start)
 from .serve_profiles import SPLASH_FIELDS, SPLASH_TUNING, load_profile
+from .service_registry import discover_ownership
 from .transactions import _atomic_in_directory, _target_locks, _walk_directory
 from .wiring import _MODEL
 
@@ -196,20 +198,30 @@ def _reuse_candidate(root, plan):
             'receipt_preview_hash': receipt['preview_hash'], 'memory_policy': config['memory_policy']}
 
 
-def _existing_claim_candidate(plan):
+def _discover_legacy_owners():
+    from .model_serving import ModelServingError, _legacy_owners
+    try:
+        found = discover_ownership()
+        return None if found.get('errors') else _legacy_owners(found['services'])
+    except (ModelServingError, OSError, SubprocessError):
+        # A failed scan blocks every role that relies on it, even if the next
+        # read would succeed. A new preview gets a fresh scan.
+        return None
+
+
+def _existing_claim_candidate(plan, *, owners=_discover_legacy_owners):
     """Resolve a compatible claimed generation without attaching to it."""
-    from .model_serving import resolve_model, state_root, live_claims, _service_info, _legacy_matches
-    from .service_registry import discover_services
+    from .model_serving import resolve_model, state_root, live_claims, _service_info, _legacy_endpoints
     from .worker_transport import gateway_config
     artifact = resolve_model(plan.get('local_path') or plan.get('path') or plan.get('repo'))
     key = hashlib.sha256(artifact.encode()).hexdigest()
     claim_root = state_root()
     claims = live_claims(claim_root, key)
     if not claims:
-        found = discover_services()
-        if found.get('errors'):
+        legacy = owners()
+        if legacy is None:
             raise ValueError('Existing service discovery is uncertain.')
-        if _legacy_matches(artifact, found.get('services', [])):
+        if _legacy_endpoints(legacy.get(artifact, ())):
             raise ValueError('An existing legacy service cannot be bound at this location.')
         return None
     if len(claims) != 1 or claims[0].get('kind') != 'service':
@@ -384,6 +396,8 @@ def preview_workflow(definition, *, receipts_dir=None):
     members, binding, forecasts = {}, {}, {}
     root = receipts_root(receipts_dir)
     planned_artifacts = set()
+    # Each role still checks live claims. Activation and admission discover afresh.
+    owners = cache(_discover_legacy_owners)
     for role, member in sorted(definition['members'].items()):
         try:
             from .model_serving import resolve_model, read_policy
@@ -399,7 +413,7 @@ def preview_workflow(definition, *, receipts_dir=None):
             if os.path.lexists(receipt):
                 candidate = _reuse_candidate(root, plan)
             elif not allow_duplicate or member.get('reuse_existing', False):
-                candidate = _existing_claim_candidate(plan)
+                candidate = _existing_claim_candidate(plan, owners=owners)
                 if candidate and not member.get('reuse_existing', False):
                     raise ValueError('An existing endpoint serves this model; enable reuse_existing to bind it.')
             action = 'reuse' if candidate else 'start'

@@ -405,9 +405,10 @@ class Claim:
             _write_claims(self.root, self.key, [item for item in rows if item is not row])
 
 
-def _legacy_matches(model, services):
+def _legacy_owners(services):
+    """Resolve receipts once. A stopped JIT gateway only blocks its own model."""
     from .serve import _read_receipt, _jit_config, receipts_root
-    matches = []
+    owners = {}
     for item in services:
         receipt = _read_receipt(Path(item['receipt']))
         if receipt is None:
@@ -427,16 +428,32 @@ def _legacy_matches(model, services):
                 raise _unknown() from None
             continue
         try:
-            selector = (_jit_config(receipt, root)['local_path'] if receipt.get('jit') else
-                        receipt.get('model_artifact') or receipt.get('splash_model_dir') or receipt.get('path') or receipt.get('repo'))
-            if resolve_model(selector) != model:
-                continue
+            if receipt.get('jit'):
+                config = _jit_config(receipt, root)
+                digest = config.get('api_key_sha256', config.get('access_key_sha256'))
+                if item.get('alive') and (digest != receipt.get('api_key_sha256')
+                                          or (config.get('access_key_file') is not None and not digest)):
+                    raise _unknown()
+                selector = config['local_path']
+            else:
+                selector = (receipt.get('model_artifact') or receipt.get('splash_model_dir')
+                            or receipt.get('path') or receipt.get('repo'))
+            model = resolve_model(selector)
+            if item.get('alive') and receipt.get('jit') and receipt.get('model_artifact') not in (None, model):
+                raise _unknown()
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
             raise _unknown() from None
+        owners.setdefault(model, []).append((item, receipt.get('process_started_at')))
+    return owners
+
+
+def _legacy_endpoints(candidates):
+    matches = []
+    for item, started in candidates:
         if not item.get('alive'):
             # Matching legacy JIT state has no pre-spawn marker.
             raise _unknown()
-        if not item.get('argv_match') or not receipt.get('process_started_at') or item.get('process_started_at') != receipt['process_started_at']:
+        if not item.get('argv_match') or not started or item.get('process_started_at') != started:
             raise _unknown()
         from .endpoint_contract import descriptor
         matches.append(descriptor(item['port'], item['runtime'], item['service_id'], 'unknown',
@@ -444,6 +461,8 @@ def _legacy_matches(model, services):
     return sorted(matches, key=lambda item: item['service_id'])[:256]
 
 
+def _legacy_matches(model, services):
+    return _legacy_endpoints(_legacy_owners(services).get(model, ()))
 
 
 def _verify_ready_service(row, *, identity=None, expected_receipt=None):
@@ -636,7 +655,7 @@ def acquire(selector, *, kind='execution', service=None, root=None, discover=Non
     import hashlib
     import secrets
     from .compute import process_birth_identity
-    from .service_registry import discover_services
+    from .service_registry import discover_ownership
     try:
         model = resolve_model(selector)
         root = Path(root) if root is not None else state_root()
@@ -659,12 +678,12 @@ def acquire(selector, *, kind='execution', service=None, root=None, discover=Non
                                             {'existing_services': sorted(services, key=lambda value: value['service_id'])})
                 raise ModelServingError('model_load_in_progress', 'This model is already in use.',
                                         'Wait for the existing model operation to finish.')
-            found = (discover or discover_services)()
+            found = (discover or discover_ownership)()
             if discover is None and any(error.get('source') == str(registry_root())
                     and error.get('message') == 'Service location limit reached.' for error in found.get('errors', [])):
                 from .service_registry import prune_stale_registrations
                 prune_stale_registrations()
-                found = discover_services()
+                found = discover_ownership()
             if found.get('errors'):
                 raise _unknown()
             legacy = _legacy_matches(model, found.get('services', []))

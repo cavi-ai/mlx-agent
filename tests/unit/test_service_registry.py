@@ -168,6 +168,56 @@ class ServiceRegistryTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertIn("scan limit", errors[0]["message"])
 
+    def test_admission_checks_legacy_ownership_without_polling_the_gateway(self):
+        from mlx_agent import model_serving
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
+             patch('mlx_agent.service_registry.live_receipt_roots', return_value=[]), \
+             patch('mlx_agent.serve.os.kill', return_value=None), \
+             patch('mlx_agent.serve._jit_control', return_value={'model_state': 'loaded'}) as control:
+            root, = self._routing_roots(folder, 1)
+            register_receipts(root)
+            directory = root / '.mlx-agent-receipts/serve'
+            receipt = directory / '8100.json'
+            row = json.loads(receipt.read_text())
+            birth = 'Thu Dec  3 01:02:03 2026'
+            config_path = directory / '8100.jit-config.json'
+            row['argv'].extend(['--config', str(config_path)])
+            row.update(jit=True, process_started_at=birth, model_artifact=str(root))
+            receipt.write_text(json.dumps(row))
+            config = {'local_path': str(root), 'control_token': 'a' * 32, 'worker_argv': row['argv']}
+            config_path.write_text(json.dumps(config))
+            identity = {row['pid']: birth + ' ' + ' '.join(row['argv'])}
+            with patch('mlx_agent.process_table.identities', return_value=identity):
+                service, = discover_services()['services']
+                self.assertEqual(service['model_state'], 'loaded')
+                control.reset_mock()
+                with self.assertRaises(model_serving.ModelServingError) as duplicate:
+                    model_serving.acquire(str(root))
+                self.assertEqual(duplicate.exception.code, 'model_already_served')
+                endpoint, = duplicate.exception.data['existing_services']
+                self.assertEqual(endpoint['service_id'], service['service_id'])
+                other = Path(folder) / 'other'
+                other.mkdir()
+                model_serving.acquire(str(other)).release()
+                control.assert_not_called()
+                digest = hashlib.sha256(b'test').hexdigest()
+                receipt.write_text(json.dumps(dict(row, api_key_sha256=digest)))
+                config_path.write_text(json.dumps(dict(config, access_key_sha256=digest)))
+                with self.assertRaises(model_serving.ModelServingError) as protected:
+                    model_serving.acquire(str(root))
+                self.assertEqual(protected.exception.code, 'model_already_served')
+                self.assertTrue(protected.exception.data['existing_services'][0]['auth_required'])
+                receipt.write_text(json.dumps(row))
+                for change in ({'api_key_sha256': hashlib.sha256(b'changed').hexdigest()},
+                               {'access_key_file': 'missing-digest'}, {'local_path': str(other)}):
+                    with self.subTest(change=change):
+                        config_path.write_text(json.dumps(dict(config, **change)))
+                        with self.assertRaises(model_serving.ModelServingError) as mismatch:
+                            model_serving.acquire(str(root))
+                        self.assertEqual(mismatch.exception.code, 'model_serving_state_unknown')
+                control.assert_not_called()
+
     def test_inventory_batches_across_directories_and_keeps_local_status_fields(self):
         batches = []
         birth = "Thu Dec  3 01:02:03 2026"

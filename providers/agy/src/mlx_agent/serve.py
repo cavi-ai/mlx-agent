@@ -1248,7 +1248,7 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
     return status_entries(pending, observed, deadline, errors, pid_command)
 
 
-def status_entries(pending, observed, deadline, errors, pid_command=_pid_command):
+def status_entries(pending, observed, deadline, errors, pid_command=_pid_command, *, ownership_only=False):
     """Describe one directory's services using the current discovery pass's process snapshot."""
     entries = []
     timed_out = False
@@ -1289,6 +1289,9 @@ def status_entries(pending, observed, deadline, errors, pid_command=_pid_command
             "started_at": receipt.get("started_at"),
             "process_started_at": started,
         })
+        if ownership_only:
+            # Duplicate checks need process identity even for an unloaded or unreachable gateway.
+            continue
         entries[-1].update(_adapter_metadata(receipt, root))
         if receipt.get("task_kinds"):
             entries[-1]["task_kinds"] = receipt["task_kinds"]

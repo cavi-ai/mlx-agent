@@ -366,6 +366,25 @@ class Claim:
                 raise _unknown()
             _write_claims(self.root, self.key, [item for item in rows if item is not row])
 
+    def cancel_stopped_launch(self, pid):
+        """Release only this failed service generation after its child has been reaped."""
+        from .compute import group_members, process_birth_identity, process_alive
+        with _lock(self.root, self.key):
+            rows = _read_claims(self.root, self.key)
+            matches = [row for row in rows if row['generation'] == self.generation]
+            if not matches:
+                return  # A gateway may release its own claim during shutdown.
+            if len(matches) != 1 or matches[0]['kind'] != 'service' or type(pid) is not int or pid <= 0:
+                raise _unknown()
+            row = matches[0]
+            if row['state'] == 'launching':
+                if (row['pid'] != os.getpid() or row['birth'] != process_birth_identity(os.getpid())
+                        or process_alive(pid) or group_members(pid)):
+                    raise _unknown()
+            elif (row['state'] != 'active' or row['pid'] != pid or row.get('pgid') != pid or _live(row)):
+                raise _unknown()
+            _write_claims(self.root, self.key, [item for item in rows if item is not row])
+
     def release(self):
         from .compute import process_birth_identity
         with _lock(self.root, self.key):

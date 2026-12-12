@@ -759,11 +759,11 @@ def _pid_alive(pid):
     return True
 
 
-def _pid_command(pid):
+def _pid_command(pid, *, timeout=5):
     try:
         result = subprocess.run(
             ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -772,10 +772,10 @@ def _pid_command(pid):
     return result.stdout.strip() or None
 
 
-def _pid_start(pid):
+def _pid_start(pid, *, timeout=2):
     try:
         result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart="],
-                                capture_output=True, text=True, timeout=2, env=dict(os.environ, LC_ALL="C"))
+                                capture_output=True, text=True, timeout=timeout, env=dict(os.environ, LC_ALL="C"))
         return (result.stdout.strip() or None) if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1104,24 +1104,81 @@ def routing_receipts(receipts_dir, deadline):
     return routes
 
 
+def _status_identities(pids, deadline):
+    """Read start times and commands together, falling back per PID on a missing or malformed row."""
+    if not pids:
+        return {}
+    from .process_table import identities
+    timeout = 5 if deadline is None else min(5, deadline - time.monotonic())
+    if timeout <= 0:
+        return {}
+    try:
+        rows = identities(pids, timeout=timeout, env=dict(os.environ, LC_ALL="C"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    # Preserve lstart's spaces, including the extra space before a one-digit day.
+    # Stop and unload compare this string exactly with a fresh _pid_start result.
+    result = {}
+    for pid, row in rows.items():
+        match = re.fullmatch(r"(\S+\s+\S+\s+\d{1,2}\s+\d\d:\d\d:\d\d\s+\d{4})\s+(.+)", row)
+        if match:
+            result[pid] = match.groups()
+    return result
+
+
 def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_command, deadline=None, errors=None):
     """Cross-check serve receipts against live processes; read-only."""
     root = receipts_root(receipts_dir)
     entries = []
     if not root.is_dir():
         return entries
-    for path in sorted(root.glob("*.json")):
-        if deadline is not None and time.monotonic() >= deadline:
+
+    timed_out = False
+
+    def remaining_timeout(limit):
+        return limit if deadline is None else max(0, min(limit, deadline - time.monotonic()))
+
+    def expired():
+        nonlocal timed_out
+        if not timed_out and deadline is not None and time.monotonic() >= deadline:
+            timed_out = True
             if errors is not None:
                 errors.append({"source": str(root.absolute().parent.parent), "message": "Service status deadline reached"})
+        return timed_out
+
+    def candidates():
+        count = 0
+        for path in sorted(root.glob("*.json")):
+            if count >= MAX_RECEIPTS or expired():
+                break
+            receipt = _read_receipt(path)
+            if receipt is not None:
+                count += 1
+                yield path, receipt, pid_alive(receipt["pid"])
+
+    pending = candidates()
+    observed = {}
+    if pid_command is _pid_command:
+        pending = list(pending)
+        live = {row["pid"] for _, row, alive in pending if alive and row["pid"] > 0}
+        observed = _status_identities(live, deadline)
+    for path, receipt, alive in pending:
+        if pid_command is _pid_command and expired():
             break
-        if len(entries) >= MAX_RECEIPTS:
-            break
-        receipt = _read_receipt(path)
-        if receipt is None:
-            continue
-        alive = pid_alive(receipt["pid"])
-        command = pid_command(receipt["pid"]) if alive else None
+        pid = receipt["pid"]
+        started, command = observed.get(pid, (None, None)) if alive else (None, None)
+        if alive and command is None:
+            if pid_command is _pid_command:
+                timeout = remaining_timeout(5)
+                if not timeout:
+                    expired()
+                    break
+                command = _pid_command(pid, timeout=timeout)
+                if timeout := remaining_timeout(2):
+                    started = _pid_start(pid, timeout=timeout)
+                expired()
+            else:
+                command = pid_command(pid)
         entries.append({
             "receipt": str(path),
             "repo": receipt["repo"],
@@ -1134,7 +1191,7 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
             "argv_match": _argv_matches(receipt, command) if alive else False,
             "log_path": receipt.get("log_path"),
             "started_at": receipt.get("started_at"),
-            "process_started_at": _pid_start(receipt["pid"]) if alive and pid_command is _pid_command else None,
+            "process_started_at": started,
         })
         entries[-1].update(_adapter_metadata(receipt, root))
         if receipt.get("task_kinds"):
@@ -1156,11 +1213,13 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
         if receipt.get("jit"):
             entries[-1]["jit"] = True
             if alive and entries[-1]["argv_match"]:
+                timeout = remaining_timeout(2)
+                if not timeout:
+                    expired()
+                    entries[-1]["model_state"] = "unknown"
+                    continue
                 try:
-                    if deadline is None:
-                        entries[-1].update(_jit_control(receipt, root, "status"))
-                    else:
-                        entries[-1].update(_jit_control(receipt, root, "status", timeout=max(0.1, min(2, deadline - time.monotonic()))))
+                    entries[-1].update(_jit_control(receipt, root, "status", timeout=timeout))
                 except ServeError:
                     entries[-1]["model_state"] = "unknown"
             else:

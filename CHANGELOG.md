@@ -8,6 +8,7 @@
 - Accept SafeTensors files with null metadata so valid MLX training and fusion outputs pass verification.
 - Hold compute ownership through training and fusion startup, verify tensor layouts before completion, and report cancellation only after the training group exits.
 - Recover task admission after a failed worker start and prevent dispatch while model maintenance is active.
+- Stop and reap a service child when startup fails before handoff. Release its claim only after verifying that the process and its workers have exited.
 - Stream training snapshots, release the first model before an evaluation reload and count discarded expert reads.
 - Measure concurrent multi-turn workloads with `bench run --workload replay` and explicit response-time targets.
 - Reduce startup time for serving key and inventory commands. `serve status` reads process start times and command lines in one batch, with a separate lookup for any missing process.

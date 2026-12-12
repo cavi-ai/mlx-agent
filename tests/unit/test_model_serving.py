@@ -225,6 +225,36 @@ class ModelServingTests(unittest.TestCase):
             claim.cancel_unstarted_gateway()
             self.assertEqual(model_serving._read_claims(root, claim.key), [])
 
+    def test_failed_launch_releases_only_a_stopped_service_generation(self):
+        import subprocess
+        import sys
+        from mlx_agent.compute import process_birth_identity
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / 'state'
+            model = Path(directory) / 'model'
+            model.mkdir()
+            service = {'port': 8012, 'runtime': 'tasks', 'auth_required': False}
+            claim = model_serving.acquire(str(model), root=root, kind='service', service=service,
+                                          discover=lambda: {'services': [], 'errors': []})
+            claim.update(state='launching')
+            child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                                     start_new_session=True, stdin=subprocess.PIPE)
+            try:
+                with self.assertRaises(model_serving.ModelServingError):
+                    claim.cancel_stopped_launch(child.pid)
+                claim.update(state='active', pid=child.pid, birth=process_birth_identity(child.pid),
+                             pgid=child.pid, jit=False)
+                with self.assertRaises(model_serving.ModelServingError):
+                    claim.cancel_stopped_launch(child.pid)
+            finally:
+                child.communicate(timeout=5)
+            with self.assertRaises(model_serving.ModelServingError):
+                claim.cancel_stopped_launch(child.pid + 1)
+            self.assertEqual(len(model_serving._read_claims(root, claim.key)), 1)
+            claim.cancel_stopped_launch(child.pid)
+            self.assertEqual(model_serving._read_claims(root, claim.key), [])
+
     def test_task_error_retains_safe_endpoint_details(self):
         from mlx_agent.task_runtime import _error
         service = {'origin': 'http://127.0.0.1:8013', 'api_base': 'http://127.0.0.1:8013/v1',

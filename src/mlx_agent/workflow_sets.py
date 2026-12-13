@@ -16,7 +16,8 @@ from .memory_policy import policy_from_profile, reservation, validate as validat
 from .residency import MemoryRegistry, SCHEMA as REGISTRY_SCHEMA
 from .compute import process_identity
 from .memory_budget import same_identity
-from .serve import (SERVE_RECEIPT_KIND, SERVE_RECEIPT_SCHEMA_VERSION, load_recipes, plan_start, receipts_root, resolve_serve_runtime,
+from .serve import (SERVE_RECEIPT_KIND, SERVE_RECEIPT_SCHEMA_VERSION, load_recipes, load_serve_backends,
+                    plan_start, receipts_root, resolve_serve_runtime,
                     _argv_matches, _pid_alive, _pid_command, _pid_start)
 from .serve_profiles import SPLASH_FIELDS, SPLASH_TUNING, load_profile
 from .service_registry import discover_ownership
@@ -134,13 +135,15 @@ def delete_workflow(name, root=None):
             os.close(fd)
 
 
-def _member_plan(member, root):
+def _member_plan(member, root, *, load_backends=load_serve_backends):
     repo, path = member.get('repo'), member.get('path')
     if repo is not None and cached_snapshot(repo) is None:
         raise ValueError('Model repository is not cached locally.')
     profile = load_profile(member['profile'], root)
     recipes = load_recipes()
-    runtime, executable = resolve_serve_runtime(repo, path, member['runtime'], recipes)
+    manifests, registries = load_backends()
+    runtime, executable = resolve_serve_runtime(repo, path, member['runtime'], recipes,
+                                                manifests=manifests, registries=registries)
     if runtime != 'strata' and ('strata_context_tokens' in profile or 'strata_decoding' in profile):
         raise ValueError('Strata profile requires a Strata runtime.')
     if runtime != 'splash' and SPLASH_FIELDS & set(profile):
@@ -152,6 +155,7 @@ def _member_plan(member, root):
         enforce_launch(policy, runtime, True)
     return plan_start(repo, runtime, recipes, port=member['port'], path=path, jit=True,
                       receipts_dir=root, runtime_executable=executable, memory_policy=policy,
+                      manifests=manifests, registries=registries,
                       api_key_file=member.get('api_key_file'),
                       strata_context_tokens=profile.get('strata_context_tokens'),
                       strata_decoding=profile.get('strata_decoding'),
@@ -398,10 +402,11 @@ def preview_workflow(definition, *, receipts_dir=None):
     planned_artifacts = set()
     # Each role still checks live claims. Activation and admission discover afresh.
     owners = cache(_discover_legacy_owners)
+    load_backends = cache(load_serve_backends)
     for role, member in sorted(definition['members'].items()):
         try:
             from .model_serving import resolve_model, read_policy
-            plan = _member_plan(member, receipts_dir)
+            plan = _member_plan(member, receipts_dir, load_backends=load_backends)
             estimate = reservation(plan.get('memory_policy'), plan)
             artifact = resolve_model(plan.get('local_path') or plan.get('path') or plan.get('repo') or member.get('path') or member.get('repo'))
             allow_duplicate = artifact in read_policy()['duplicate_model_allowlist']

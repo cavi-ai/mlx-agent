@@ -170,6 +170,11 @@ ownership again using receipts, gateway configuration and process identity.
 These checks work even when a gateway cannot report its memory state.
 Use `serve discover` to inspect that state.
 
+Each workflow preview or stage estimate reads the installed backend capabilities
+once across all roles. Each role still checks its own model files and profile.
+After installing or removing a backend, run the preview again to see the change.
+Activation rechecks the backend before starting each role.
+
 To allow multiple instances of a specific local model, review and confirm an exact
 path or cached repository selector. The policy applies to the current user and
 leaves authentication and memory admission in effect:

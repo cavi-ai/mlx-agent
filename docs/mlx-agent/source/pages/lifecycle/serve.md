@@ -170,8 +170,12 @@ ownership again using receipts, gateway configuration and process identity.
 These checks work even when a gateway cannot report its memory state.
 Use `serve discover` to inspect that state.
 
-Each workflow preview or stage estimate reads the installed backend capabilities
-once across all roles. Each role still checks its own model files and profile.
+Choosing `mlx_lm` or `mlx-vlm` checks just that backend's installed model types.
+An unreadable vision package, for example, cannot block an explicit text plan.
+The `auto` and `tasks` choices inspect all backends to identify the model's task.
+
+Each workflow preview or stage estimate shares successful backend checks across
+roles. Each role still checks its own model files and profile.
 After installing or removing a backend, run the preview again to see the change.
 Activation rechecks the backend before starting each role.
 

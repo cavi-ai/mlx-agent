@@ -357,6 +357,34 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn('not installed', second['classifier']['reason'])
             self.assertEqual(second['coder'], first['coder'])
 
+    def test_mixed_preview_keeps_explicit_roles_isolated_from_failed_discovery(self):
+        from mlx_agent import backends, serve_profiles
+
+        serve_profiles.save_profile('small', {'min_headroom_gb': 2, 'idle_timeout': 0,
+                                               'keep_loaded': True, 'unload_under_pressure': False}, self.root)
+        members = self.definition['members']
+        for role, member in members.items():
+            model = self.root / role
+            model.mkdir()
+            (model / 'config.json').write_text('{"model_type":"qwen2"}')
+            (model / 'model.safetensors').write_bytes(b'fixture')
+            member['path'] = str(model)
+
+        def installed(manifest, *args):
+            if manifest['id'] == 'mlx-vlm':
+                raise PermissionError('unreadable vision backend')
+            return False
+
+        for explicit, automatic in [('classifier', 'coder'), ('coder', 'classifier')]:
+            members[explicit]['runtime'] = 'mlx_lm'
+            members[automatic]['runtime'] = 'auto'
+            with self.subTest(explicit=explicit), patch.object(backends, 'is_installed', side_effect=installed) as probe:
+                result = workflows.preview_workflow(self.definition, receipts_dir=self.root)['members']
+                self.assertEqual(result[explicit]['action'], 'start')
+                self.assertEqual(result[automatic]['action'], 'blocked')
+                self.assertIn('unreadable vision backend', result[automatic]['reason'])
+                self.assertEqual(sum(call.args[0]['id'] == 'mlx-lm' for call in probe.call_args_list), 1)
+
     def test_reuse_binds_reviewed_identity_without_exposing_control_token(self):
         root = self.root / 'receipts'
         root.mkdir(mode=0o700)

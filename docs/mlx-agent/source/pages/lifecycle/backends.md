@@ -36,6 +36,12 @@ The result reports each backend's ID, installed state, categories, registry
 source, environment target, and job log. Use the returned IDs rather than
 assuming a model is supported by a package name.
 
+Each scan reads the current installation without importing model code. Model
+modules, remapping files and vision markers share a limit of 4,000 files per
+backend. Files larger than 1 MiB are skipped. Only vision-language backends
+use helper filenames to identify vision support. If a scan finds no installed
+model types, the registry source is `snapshot`.
+
 ## Install
 
 Use Python 3.12 for optional backend installation: the shipped dependency locks

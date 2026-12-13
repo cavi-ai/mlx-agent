@@ -1,8 +1,12 @@
 import json
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+from mlx_agent import backends
 from mlx_agent.backends import load_manifests
 from mlx_agent.serve import ServeError, load_recipes, plan_start, resolve_serve_runtime
 from .backend_fixtures import synthetic_manifests, synthetic_registries
@@ -60,6 +64,60 @@ class ServeRuntimeTests(unittest.TestCase):
         with self.assertRaises(ServeError) as caught:
             self.resolve()
         self.assertEqual(caught.exception.code, "model_config_unavailable")
+
+    def test_explicit_text_preview_ignores_unreadable_vision_backend(self):
+        from mlx_agent.cli import main
+
+        self.config({"model_type": "qwen2"})
+        (self.model / "model.safetensors").write_bytes(b"weights")
+
+        def installed(manifest, *args):
+            if manifest["id"] == "mlx-vlm":
+                raise PermissionError("vision backend is unreadable")
+            return False
+
+        with patch.object(backends, "is_installed", side_effect=installed):
+            for runtime in ("mlx_lm", "mlx-vlm"):
+                output = StringIO()
+                with redirect_stdout(output):
+                    code = main(["serve", "start", "--runtime", runtime, "--path", str(self.model),
+                                 "--receipts-dir", str(self.root), "--json"])
+                self.assertEqual(code, 2)
+                result = json.loads(output.getvalue())
+                if runtime == "mlx_lm":
+                    self.assertEqual(result["status"], "ok")
+                    self.assertTrue(result["data"]["requires_confirmation"])
+                    self.assertEqual(result["data"]["plan"]["runtime"], runtime)
+                else:
+                    self.assertEqual(result["error"]["code"], "serve_failed")
+                    self.assertIn("vision backend is unreadable", result["error"]["message"])
+
+    def test_explicit_vision_probes_only_its_live_registry(self):
+        manifest = self.manifests["mlx-vlm"]
+        target = backends.backend_target(manifest, self.root)
+        (target / "bin").mkdir(parents=True)
+        (target / "bin/python").touch()
+        (target / backends.INSTALL_MARKER).write_text(json.dumps({"id": "mlx-vlm", "version": manifest["version"]}))
+        models = target / "lib/python3.12/site-packages/mlx_vlm/models"
+        models.mkdir(parents=True)
+        (models / "new_model.py").write_text("class Model: pass")
+        self.config({"model_type": "new_model"})
+        with patch.object(backends, "is_installed", wraps=backends.is_installed) as probe:
+            runtime, executable = resolve_serve_runtime(None, str(self.model), "mlx-vlm", load_recipes(),
+                                                       manifests=self.manifests, backend_root=self.root)
+        self.assertEqual([call.args[0]["id"] for call in probe.call_args_list], ["mlx-vlm"])
+        self.assertEqual((runtime, executable), ("mlx-vlm", str(target / "bin/mlx_vlm.server")))
+
+    def test_explicit_runtime_reports_missing_manifest_without_model_metadata(self):
+        from mlx_agent.cli import main
+
+        output = StringIO()
+        with patch.object(backends, "load_manifests", return_value={}), redirect_stdout(output):
+            code = main(["serve", "start", "--runtime", "mlx_lm", "--path", str(self.model), "--json"])
+        self.assertEqual(code, 2)
+        error = json.loads(output.getvalue())["error"]
+        self.assertEqual(error["code"], "manifest_invalid")
+        self.assertIn("mlx-lm", error["message"])
 
     def test_missing_backend_never_falls_back_to_an_unmanaged_executable(self):
         self.config({"model_type": "prism_hadamard_qwen35"})

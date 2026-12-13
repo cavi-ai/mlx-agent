@@ -16,7 +16,7 @@ from .memory_policy import policy_from_profile, reservation, validate as validat
 from .residency import MemoryRegistry, SCHEMA as REGISTRY_SCHEMA
 from .compute import process_identity
 from .memory_budget import same_identity
-from .serve import (SERVE_RECEIPT_KIND, SERVE_RECEIPT_SCHEMA_VERSION, load_recipes, load_serve_backends,
+from .serve import (SERVE_RECEIPT_KIND, SERVE_RECEIPT_SCHEMA_VERSION, ServeBackends, load_recipes, load_serve_backends,
                     plan_start, receipts_root, resolve_serve_runtime,
                     _argv_matches, _pid_alive, _pid_command, _pid_start)
 from .serve_profiles import SPLASH_FIELDS, SPLASH_TUNING, load_profile
@@ -141,7 +141,7 @@ def _member_plan(member, root, *, load_backends=load_serve_backends):
         raise ValueError('Model repository is not cached locally.')
     profile = load_profile(member['profile'], root)
     recipes = load_recipes()
-    manifests, registries = load_backends()
+    manifests, registries = load_backends(member['runtime'])
     runtime, executable = resolve_serve_runtime(repo, path, member['runtime'], recipes,
                                                 manifests=manifests, registries=registries)
     if runtime != 'strata' and ('strata_context_tokens' in profile or 'strata_decoding' in profile):
@@ -402,7 +402,7 @@ def preview_workflow(definition, *, receipts_dir=None):
     planned_artifacts = set()
     # Each role still checks live claims. Activation and admission discover afresh.
     owners = cache(_discover_legacy_owners)
-    load_backends = cache(load_serve_backends)
+    load_backends = ServeBackends().for_runtime
     for role, member in sorted(definition['members'].items()):
         try:
             from .model_serving import resolve_model, read_policy

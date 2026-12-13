@@ -46,6 +46,7 @@ SPLASH_STOP_DEADLINE_SECONDS = 20.0
 MAX_RECEIPTS = 50
 
 _RECIPES_PATH = Path(__file__).resolve().parent / "resources" / "serve-recipes.json"
+_CHAT_BACKENDS = {"mlx_lm": "mlx-lm", "mlx-vlm": "mlx-vlm"}
 
 
 class ServeError(RuntimeError):
@@ -116,21 +117,47 @@ def _local_weight_evidence(path):
         return {}
 
 
-def load_serve_backends():
-    """Read the installed model types once for a single planning operation."""
-    from .backends import load_manifests, load_registries
-    manifests = load_manifests()
-    return manifests, load_registries(manifests)
+class ServeBackends:
+    """Share installed capabilities across roles in one planning operation."""
+
+    def __init__(self, manifests=None, root=None):
+        self._manifests = manifests
+        self._root = root
+        self._registries = {}
+
+    def for_runtime(self, runtime):
+        from .backends import load_manifests, load_registries
+
+        if self._manifests is None:
+            self._manifests = load_manifests()
+        manifests = self._manifests
+        # Task classification needs every category, including competing chat types.
+        if runtime not in ("auto", "tasks"):
+            backend = _CHAT_BACKENDS.get(runtime)
+            manifests = {backend: manifests[backend]} if backend in manifests else {}
+
+        # Keep successful probes if an unrelated backend fails for another role.
+        for name, manifest in manifests.items():
+            if name not in self._registries:
+                self._registries.update(load_registries({name: manifest}, root=self._root))
+        return manifests, {name: self._registries[name] for name in manifests}
+
+
+def load_serve_backends(runtime="auto"):
+    """Inspect the backends needed for one standalone plan."""
+    return ServeBackends().for_runtime(runtime)
 
 
 def resolve_serve_runtime(repo, path, runtime, recipes, hf_cache=None,
                           manifests=None, registries=None, backend_root=None):
     """Select a declared local loader and its isolated executable; never fetch or import model code."""
-    from .backends import backend_target, choose_backend, load_manifests, load_registries, lookup
+    from .backends import backend_target, choose_backend, load_manifests, lookup
     from .convert import cached_snapshot
 
-    manifests = load_manifests() if manifests is None else manifests
-    registries = load_registries(manifests, root=backend_root) if registries is None else registries
+    if registries is None:
+        manifests, registries = ServeBackends(manifests, backend_root).for_runtime(runtime)
+    elif manifests is None:
+        manifests = load_manifests()
     local = Path(path).expanduser() if path else cached_snapshot(repo, hf_cache) if repo else None
     config = {}
     try:
@@ -180,7 +207,10 @@ def resolve_serve_runtime(repo, path, runtime, recipes, hf_cache=None,
                              "Install a backend with a vetted model adapter; remote runtime code is never executed.")
         runtime = "mlx_lm" if backend == "mlx-lm" else backend
     else:
-        backend = "mlx-lm" if runtime == "mlx_lm" else runtime
+        backend = _CHAT_BACKENDS.get(runtime, runtime)
+        if runtime in _CHAT_BACKENDS and backend not in manifests:
+            raise ServeError("manifest_invalid", "Missing backend manifest for {0}.".format(backend),
+                             "Restore the backend manifest under resources/backends and preview again.")
         if config.get("model_type") and not any(hit["backend"] == backend for hit in hits):
             raise ServeError("unsupported_runtime", "The selected runtime does not implement this model architecture.",
                              "Review a fresh serve plan with --runtime auto.")

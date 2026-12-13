@@ -1559,7 +1559,7 @@ def _run_serve(arguments):
             raise ServeError("invalid_arguments", "Receipt-bound adapter serving requires supervised startup.",
                              "Use serve start without --launchd.")
         selected_runtime = "mlx_lm" if arguments.training_receipt and arguments.runtime == "auto" else arguments.runtime
-        manifests, registries = load_serve_backends()
+        manifests, registries = load_serve_backends(selected_runtime)
         runtime, executable = resolve_serve_runtime(
             arguments.repo, arguments.path, selected_runtime, recipes, hf_cache=arguments.hf_cache,
             manifests=manifests, registries=registries)

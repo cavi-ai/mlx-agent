@@ -121,7 +121,7 @@ def resolve_model(path, manifests=None, registries=None, root=None, capture=True
         raise ServeError('unsupported_runtime', str(error), 'Select a supported local model with an installed backend.') from error
 
 
-def plan_start(repo, path, port, receipts_dir, hf_cache, memory_policy):
+def plan_start(repo, path, port, receipts_dir, hf_cache, memory_policy, *, manifests=None, registries=None):
     from .convert import cached_snapshot
     from .serve import ServeError, _preview_hash, receipts_root
     has_repo, has_path = isinstance(repo, str) and bool(repo.strip()), isinstance(path, str) and bool(path.strip())
@@ -133,7 +133,7 @@ def plan_start(repo, path, port, receipts_dir, hf_cache, memory_policy):
     if local is None or not local.is_dir():
         raise ServeError('model_not_local', 'Task serving needs existing local model files.', 'Select a local model; serving never downloads weights.')
     local = local.resolve()
-    kinds, executable, identity = resolve_model(local)
+    kinds, executable, identity = resolve_model(local, manifests=manifests, registries=registries)
     port = 8085 if port is None else port
     if type(port) is not int or not 1 <= port <= 65535:
         raise ServeError('invalid_arguments', 'Port must be between 1 and 65535.', 'Choose a valid loopback port.')

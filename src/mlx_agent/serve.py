@@ -116,6 +116,13 @@ def _local_weight_evidence(path):
         return {}
 
 
+def load_serve_backends():
+    """Read the installed model types once for a single planning operation."""
+    from .backends import load_manifests, load_registries
+    manifests = load_manifests()
+    return manifests, load_registries(manifests)
+
+
 def resolve_serve_runtime(repo, path, runtime, recipes, hf_cache=None,
                           manifests=None, registries=None, backend_root=None):
     """Select a declared local loader and its isolated executable; never fetch or import model code."""
@@ -267,7 +274,7 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
                splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
                splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
-               reuse_existing=False, *, prefix_cache_gib=None):
+               reuse_existing=False, *, prefix_cache_gib=None, manifests=None, registries=None):
     """Render the start plan and local file identities without side effects."""
     splash_tuning = _validate_runtime_options(
         runtime, thinking=thinking, jit=jit, splash_tuning=splash_tuning, splash_draft_model=splash_draft_model,
@@ -310,7 +317,9 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
         if adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None or strata_context_tokens is not None or thinking != "default" or system_prompt is not None or default_temperature is not None or default_top_p is not None:
             raise ServeError("invalid_arguments", "Task endpoints accept local models and their memory policy.", "Remove chat, adapter and Strata options.")
         from .task_serving import plan_start as plan_task_endpoint
-        return _authenticated_plan(plan_task_endpoint(repo, path, port, receipts_dir, hf_cache, memory_policy), api_key_sha256, access)
+        plan = plan_task_endpoint(repo, path, port, receipts_dir, hf_cache, memory_policy,
+                                  manifests=manifests, registries=registries)
+        return _authenticated_plan(plan, api_key_sha256, access)
     from . import inference_defaults
     try:
         request_defaults = inference_defaults.validate(system_prompt, default_temperature, default_top_p)

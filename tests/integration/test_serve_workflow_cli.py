@@ -28,8 +28,8 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def resolve_fixture_task_model(path):
-    identity = capture_identity(Path(path), load_manifests()['mlx-embeddings'], Path(sys.executable))
+def resolve_fixture_task_model(path, *, manifests=None, registries=None):
+    identity = capture_identity(Path(path), (manifests or load_manifests())['mlx-embeddings'], Path(sys.executable))
     return ['classification'], sys.executable, identity
 
 
@@ -88,14 +88,14 @@ task_serve.main()
                    'port': self.ports[name], 'profile': 'small'} for name in self.models}}
         workflow_sets.save_workflow('studio', self.definition, self.root)
         original_member_plan = workflow_sets._member_plan
-        def member_plan(member, root):
-            plan = original_member_plan(member, root)
+        def member_plan(member, root, **kwargs):
+            plan = original_member_plan(member, root, **kwargs)
             if plan['runtime'] == 'tasks':
                 plan['argv'][1] = str(self.launcher)
                 plan['fixture_launcher_sha256'] = self.launcher_hash
                 plan['preview_hash'] = _preview_hash(plan)
             return plan
-        def runtime(repo, path, requested, recipes):
+        def runtime(repo, path, requested, recipes, *, manifests, registries):
             return requested, sys.executable
         for context in (patch('mlx_agent.workflow_sets._member_plan', side_effect=member_plan),
                         patch('mlx_agent.workflow_sets.resolve_serve_runtime', side_effect=runtime),

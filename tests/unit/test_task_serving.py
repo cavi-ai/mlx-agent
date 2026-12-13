@@ -53,6 +53,21 @@ class TaskServingTests(unittest.TestCase):
         self.assertEqual(runtime, 'tasks')
         self.assertTrue(python.endswith('/mlx-embeddings/bin/python'))
 
+    def test_invalid_backend_manifest_returns_a_structured_serve_error(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from mlx_agent.cli import main
+
+        directory = self.root / 'manifests'
+        directory.mkdir()
+        (directory / 'classifier.json').write_text('{}')
+        output = StringIO()
+        with patch('mlx_agent.backends.load_manifests', side_effect=lambda: load_manifests(directory)), \
+             redirect_stdout(output):
+            code = main(['serve', 'start', '--runtime', 'auto', '--path', str(self.model), '--json'])
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(output.getvalue())['error']['code'], 'manifest_invalid')
+
     def test_plan_binds_type_identity_and_both_residency_modes(self):
         identity = {'backend': 'mlx-embeddings', 'model_fingerprint': 'a' * 64}
         with patch('mlx_agent.task_serving.resolve_model', return_value=(['classification'], sys.executable, identity)):

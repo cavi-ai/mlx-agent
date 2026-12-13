@@ -205,6 +205,36 @@ class GeneratedAdapterTests(unittest.TestCase):
         self.assertEqual(one, two)
         self.assertEqual(["src/mlx_agent/cli.py"], json.loads(one)["files"])
 
+    def test_partial_generation_preserves_the_other_providers_root_files(self):
+        generator = load_generator()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            generator.generate(("claude", "codex"), root)
+            inventory = root / generator.INVENTORY_NAME
+            before = inventory.read_bytes()
+            for selected, other, path in (
+                ("codex", "claude", Path("commands/mlx-scout.md")),
+                ("claude", "codex", Path(".agents/plugins/marketplace.json")),
+            ):
+                with self.subTest(provider=selected):
+                    target = root / path
+                    target.write_bytes(b"local edit\n")
+                    generator.generate((selected,), root)
+                    self.assertEqual(before, inventory.read_bytes())
+                    self.assertEqual(b"local edit\n", target.read_bytes())
+                    self.assertEqual([], generator._check((selected,), root))
+                    self.assertIn(path, generator._check((other,), root))
+                    generator.generate((other,), root)
+            self.assertEqual([], generator._check(("claude", "codex"), root))
+
+    def test_standalone_provider_leaves_the_root_inventory_alone(self):
+        generator = load_generator()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            generator.generate(("pi",), root)
+            self.assertEqual({"providers"}, {path.name for path in root.iterdir()})
+            self.assertEqual([], generator._check(("pi",), root))
+
     def test_generation_removes_stale_inventoried_files_and_keeps_handwritten_ones(self):
         generator = load_generator()
         with tempfile.TemporaryDirectory() as directory:
@@ -218,7 +248,7 @@ class GeneratedAdapterTests(unittest.TestCase):
             handwritten.write_text("preserve me\n", encoding="utf-8")
             rendered = generator._render(json.loads((ROOT / "plugin.json").read_text(encoding="utf-8")), ("claude", "agentskills"))
             del rendered[Path("providers/agentskills/mlx-scout/SKILL.md")]
-            generator._remove_stale_inventoried_files(output_root, rendered)
+            generator._remove_stale_inventoried_files(output_root, rendered, ("claude", "agentskills"))
             self.assertFalse(stale.exists())
             self.assertEqual("preserve me\n", handwritten.read_text(encoding="utf-8"))
 
@@ -234,7 +264,7 @@ class GeneratedAdapterTests(unittest.TestCase):
             rendered = generator._render(json.loads((ROOT / "plugin.json").read_text(encoding="utf-8")), ("claude", "agentskills"))
             del rendered[Path("providers/agentskills/mlx-scout/SKILL.md")]
             with self.assertRaisesRegex(ValueError, "not a regular file"):
-                generator._remove_stale_inventoried_files(output_root, rendered)
+                generator._remove_stale_inventoried_files(output_root, rendered, ("claude", "agentskills"))
             self.assertEqual("user notes\n", (stale / "notes.md").read_text(encoding="utf-8"))
 
     def test_stale_cleanup_refuses_symlinked_surface_ancestor_without_touching_external_files(self):

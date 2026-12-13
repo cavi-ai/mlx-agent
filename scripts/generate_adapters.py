@@ -19,6 +19,7 @@ SUPPORTED_PROVIDERS = ("claude", "codex", "agy", "opencode", "gemini", "pi", "ag
 CAPABILITIES = ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task")
 INVENTORY_NAME = ".mlx-agent-generated-files.json"
 INVENTORY_SCHEMA_VERSION = 3
+CODEX_MARKETPLACE = Path(".agents/plugins/marketplace.json")
 Content = Union[str, bytes]
 
 
@@ -984,13 +985,13 @@ def _surface_id(surface: Optional[Path]) -> str:
 
 
 def _allowed_surface_paths(surface: Optional[Path]) -> set:
-    root_paths = {
-        Path(".claude-plugin/plugin.json"), Path(".claude-plugin/marketplace.json"),
-        Path(".agents/plugins/marketplace.json"),
-        Path(".mcp.json"),
-        Path("agents/mlx-advisor.md"), Path("scripts/mlx-adopt.workflow.mjs"),
-    }
-    root_paths.update(Path("commands/mlx-{0}.md".format(capability)) for capability in CAPABILITIES)
+    if surface is None:
+        return {
+            Path(".claude-plugin/plugin.json"), Path(".claude-plugin/marketplace.json"),
+            CODEX_MARKETPLACE, Path(".mcp.json"),
+            Path("agents/mlx-advisor.md"), Path("scripts/mlx-adopt.workflow.mjs"),
+            *(Path("commands/mlx-{0}.md".format(capability)) for capability in CAPABILITIES),
+        }
     runtime = {Path("scripts/mlx-agent"), Path("scripts/mlx-agent-mcp"), Path("requirements-lab.txt"), Path("requirements-lab-inference.txt")}
     runtime.update(Path("src/mlx_agent") / source.relative_to(ROOT / "src" / "mlx_agent") for source in _production_bundle_sources())
     legacy_gemini_runtime = {
@@ -1003,8 +1004,6 @@ def _allowed_surface_paths(surface: Optional[Path]) -> set:
     # `generate` removes them from an existing inventory after hash
     # verification and `--check` reports any that remain on disk.
     former_runtime = runtime | legacy_gemini_runtime
-    if surface is None:
-        return root_paths
     if surface == Path("providers/codex"):
         allowed = {Path(".codex-plugin/plugin.json")} | runtime | legacy_gemini_runtime
         for capability in CAPABILITIES:
@@ -1058,7 +1057,7 @@ def _surface_files(rendered: Mapping[Path, Content], surface: Optional[Path]) ->
     return files
 
 
-def _inventory_content(surface: Optional[Path], files: Mapping[Path, Content]) -> str:
+def _inventory_content(surface: Optional[Path], files: Iterable[Path]) -> str:
     # Paths only: a content hash would make two branches editing one mirrored file conflict here.
     payload = {
         "schema_version": INVENTORY_SCHEMA_VERSION,
@@ -1081,9 +1080,7 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
     unknown = sorted(set(selected) - set(SUPPORTED_PROVIDERS))
     if unknown:
         raise ValueError("unsupported provider IDs: {0}".format(", ".join(unknown)))
-    rendered: Dict[Path, Content] = {
-        Path(".agents/plugins/marketplace.json"): _codex_marketplace_metadata(manifest),
-    }
+    rendered: Dict[Path, Content] = {}
     if "claude" in selected:
         claude_paths = {
             Path(".claude-plugin/plugin.json"): _plugin_metadata(manifest),
@@ -1096,6 +1093,7 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
             claude_paths[Path("commands/mlx-{0}.md".format(capability))] = _claude_command_markdown(manifest, capability)
         rendered.update(claude_paths)
     if "codex" in selected:
+        rendered[CODEX_MARKETPLACE] = _codex_marketplace_metadata(manifest)
         codex_root = Path("providers/codex")
         rendered[codex_root / ".codex-plugin" / "plugin.json"] = _codex_plugin_metadata(manifest)
         rendered.update(_runtime_bundle(codex_root))
@@ -1380,14 +1378,31 @@ def _inventory_files(root: Path, relative_path: Path, surface: Optional[Path], c
     return parsed
 
 
-def _remove_stale_inventoried_files(root: Path, rendered: Mapping[Path, Content]) -> None:
+def _reconcile_inventory(root: Path, inventory: Path, rendered: Dict[Path, Content],
+                         selected: Sequence[str], component_hook=None) -> tuple[set[Path], set[Path]]:
+    """Merge the shared inventory and return stale entries and paths exempt from stale-file checks."""
+    surface = _surface(inventory)
+    previous = _inventory_files(root, inventory, surface, component_hook=component_hook)
+    desired = set(_surface_files(rendered, surface))
+    ignored = set()
+    if surface is None:
+        # Codex and Claude share a single inventory. Only carry over entries
+        # from the validated inventory, never from a walk of the working tree.
+        if "claude" not in selected:
+            ignored = _allowed_surface_paths(None) - {CODEX_MARKETPLACE}
+        if "codex" not in selected:
+            ignored.add(CODEX_MARKETPLACE)
+        desired.update(previous & ignored)
+        rendered[inventory] = _inventory_content(None, desired)
+    return previous - desired, desired | ignored
+
+
+def _remove_stale_inventoried_files(root: Path, rendered: Dict[Path, Content], selected: Sequence[str]) -> None:
     inventory_paths = [path for path in rendered if path.name == INVENTORY_NAME]
     for inventory_relative in inventory_paths:
         surface = inventory_relative.parent
-        current_surface = _surface(inventory_relative)
-        previous = _inventory_files(root, inventory_relative, current_surface)
-        desired = _surface_files(rendered, current_surface)
-        for relative in sorted(previous - set(desired), key=str):
+        stale, _ = _reconcile_inventory(root, inventory_relative, rendered, selected)
+        for relative in sorted(stale, key=str):
             target = _assert_safe_generated_path(root, surface / relative, surface)
             target_stat = _path_lstat(target)
             if target_stat is None:
@@ -1402,8 +1417,9 @@ def generate(provider_ids: Iterable[str], output_root: Path, path_race_hook=None
 
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
     root = Path(output_root)
-    rendered = _render(manifest, tuple(provider_ids))
-    _remove_stale_inventoried_files(root, rendered)
+    selected = tuple(provider_ids)
+    rendered = _render(manifest, selected)
+    _remove_stale_inventoried_files(root, rendered, selected)
     written = []
     for relative_path, content in rendered.items():
         _assert_safe_generated_path(root, relative_path, _surface(relative_path))
@@ -1431,35 +1447,20 @@ def _check(provider_ids: Sequence[str], output_root: Path = ROOT, path_race_hook
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
     root = Path(output_root)
     drift = []
-    rendered = _render(manifest, provider_ids)
+    selected = tuple(provider_ids)
+    rendered = _render(manifest, selected)
     retired = Path("providers/claude")
-    if _retired_surface_present(root / retired):
+    if "claude" in selected and _retired_surface_present(root / retired):
         drift.append(retired)
-    for relative_path, content in rendered.items():
-        expected = _content_bytes(content)
-        try:
-            _assert_safe_generated_path(root, relative_path, _surface(relative_path))
-            actual = _read_regular_no_follow(Path(root).absolute(), relative_path, component_hook=path_race_hook)
-        except (OSError, ValueError):
-            drift.append(relative_path)
-            continue
-        if actual != expected:
-            drift.append(relative_path)
     for inventory_relative in [path for path in rendered if path.name == INVENTORY_NAME]:
         surface = _surface(inventory_relative)
         try:
-            previous = _inventory_files(root, inventory_relative, surface, component_hook=path_race_hook)
+            stale, excluded = _reconcile_inventory(root, inventory_relative, rendered, selected, path_race_hook)
         except ValueError:
             drift.append(inventory_relative)
             continue
-        expected = _surface_files(rendered, surface)
-        for relative in previous:
-            if relative not in expected:
-                drift.append(inventory_relative.parent / relative)
-        for relative in sorted(
-            _allowed_surface_paths(surface) - set(expected),
-            key=str,
-        ):
+        drift.extend(inventory_relative.parent / relative for relative in stale)
+        for relative in sorted(_allowed_surface_paths(surface) - excluded, key=str):
             stale_relative = inventory_relative.parent / relative
             try:
                 target = _assert_safe_generated_path(
@@ -1472,6 +1473,16 @@ def _check(provider_ids: Sequence[str], output_root: Path = ROOT, path_race_hook
                 continue
             if _path_lstat(target) is not None:
                 drift.append(stale_relative)
+    for relative_path, content in rendered.items():
+        expected = _content_bytes(content)
+        try:
+            _assert_safe_generated_path(root, relative_path, _surface(relative_path))
+            actual = _read_regular_no_follow(Path(root).absolute(), relative_path, component_hook=path_race_hook)
+        except (OSError, ValueError):
+            drift.append(relative_path)
+            continue
+        if actual != expected:
+            drift.append(relative_path)
     return sorted(set(drift), key=str)
 
 

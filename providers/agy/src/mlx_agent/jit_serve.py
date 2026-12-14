@@ -125,6 +125,29 @@ def model_fingerprint(path):
     return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
 
 
+def _prefix_key(body):
+    """Hint for queue ordering only. The worker still verifies the exact token boundary."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            return None
+        if message.get("role") == "system":
+            if not isinstance(message.get("content"), str):
+                return None
+            continue
+        if not index or message.get("role") != "user":
+            return None
+        # Preserve the order in which templates may render tool definitions.
+        prefix = (messages[:index], body.get("tools"), body.get("chat_template_kwargs"))
+        try:
+            return hashlib.sha256(json.dumps(prefix, separators=(",", ":"), allow_nan=False).encode()).digest()
+        except (ValueError, TypeError, RecursionError):
+            return None
+    return None
+
+
 class ModelWorker:
     def __init__(self, config):
         self.config = config
@@ -138,6 +161,10 @@ class ModelWorker:
         self.active_requests = 0
         self.inference_telemetry = InferenceTelemetry()
         max_active = config.get("max_active_requests", DEFAULT_MAX_ACTIVE)
+        prefix = config.get("shared_prefix_cache") or {}
+        self.serial_prefix_scheduling = config.get("runtime") == "mlx_lm" and prefix.get("scheduling") == "serial"
+        if self.serial_prefix_scheduling:
+            max_active = 1
         max_queued = config.get("max_queued_requests", DEFAULT_MAX_QUEUED)
         self.queue_keepalive_seconds = float(config.get("queue_keepalive_seconds", DEFAULT_QUEUE_KEEPALIVE_SECONDS))
         self.admission_queue = FairAdmissionQueue(
@@ -305,6 +332,12 @@ class ModelWorker:
                               strata_decoding=self.config.get("strata_decoding"),
                               memory_budget_pending=self.memory_budget_pending)
             return result
+
+    def enqueue_inference(self, headers, body, *, chat, request_bytes):
+        key = None
+        if self.serial_prefix_scheduling and chat and request_bytes <= 256 * 1024:
+            key = _prefix_key(body)
+        return self.admission_queue.enqueue(caller_key(headers), prefix_key=key)
 
     def _estimate_queue_wait_ms(self, *, position=0, active_requests=0, max_active=1):
         cold = self.model_state != "loaded"
@@ -1611,7 +1644,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             body = inference_defaults.apply(body, self.server.controller.request_defaults)
             queue = self.server.controller.admission_queue
             try:
-                ticket = queue.enqueue(caller_key(self.headers))
+                ticket = self.server.controller.enqueue_inference(
+                    self.headers, body, chat=translated or self.path == "/v1/chat/completions", request_bytes=len(raw))
             except QueueFullError as error:
                 raise GatewayError(
                     429,
@@ -1799,7 +1833,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         if ticket.state == "queued":
                             ticket.cancel()
                         else:
-                            ticket.release()
+                            ticket.release(successful=self._inference_success)
                 finally:
                     if leased:
                         self.server.controller.release()

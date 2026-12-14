@@ -53,7 +53,12 @@ class WorkflowSupplyChainTests(unittest.TestCase):
                         self.assertRegex(match.group(1), r"^cavi-ai/[\w./-]+@main$")
                         continue
                     self.assertRegex(match.group(1), r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
-                    self.assertRegex(match.group(2), r"^\s+# v\d+\.\d+\.\d+$")
+                    # Forgejo publishes its artifact actions under major-only tags.
+                    action = match.group(1).split("@", 1)[0]
+                    if action in {"forgejo/upload-artifact", "forgejo/download-artifact"}:
+                        self.assertRegex(match.group(2), r"^\s+# v\d+$")
+                    else:
+                        self.assertRegex(match.group(2), r"^\s+# v\d+\.\d+\.\d+$")
 
     def test_default_token_is_read_only(self):
         for path in WORKFLOWS:
@@ -61,11 +66,12 @@ class WorkflowSupplyChainTests(unittest.TestCase):
                 self.assertIn("\npermissions:\n  contents: read\n\njobs:\n", path.read_text(encoding="utf-8"))
 
     def test_only_publishing_jobs_receive_write_scopes(self):
-        expected = {("release.yml", "release"): {"contents": "write"},
-                    ("release.yml", "pypi"): {"id-token": "write"}}
+        expected = {("release.yml", "release"): {"contents": "write"}}
         for path in WORKFLOWS:
             for job, block in _jobs(path.read_text(encoding="utf-8")).items():
                 with self.subTest(workflow=path.name, job=job):
+                    if (path.name, job) == ("release.yml", "pypi"):
+                        self.assertIn("    permissions: {}", block)
                     self.assertEqual(expected.get((path.name, job), {}), _grants(block))
 
 

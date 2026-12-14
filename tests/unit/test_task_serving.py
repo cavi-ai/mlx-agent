@@ -63,6 +63,34 @@ class TaskServingTests(unittest.TestCase):
         self.assertEqual(headers['X-MLX-Queue-Position'], '1')
         self.assertEqual(headers['X-MLX-Active-Requests'], '1')
 
+    def test_idle_cache_check_cannot_skip_reclaim_on_a_second_pressure_sample(self):
+        worker = task_serving.TaskModelWorker({
+            'runtime': 'tasks',
+            'local_path': str(self.model), 'task_state_dir': str(self.root / 'tasks'),
+            'compute_state_dir': str(self.root / 'compute'), 'worker_argv': [sys.executable], 'port': 0,
+            'memory_policy': {'minimum_headroom_gb': 1, 'cache_reclaim': 'pressure',
+                              'unload_under_pressure': True, 'idle_timeout_seconds': 60},
+        })
+        worker.model_state = 'loaded'
+        worker.resident.loaded = True
+        worker.resident.cache_state = {
+            'available': True, 'applied_policy': task_serving.allocator_cache.from_memory(worker.memory_policy),
+        }
+        worker.worker_memory = {'cache_bytes': 4096}
+        worker.last_activity = worker.clock()
+        samples = iter([2_000_000_000, 0])
+        worker.memory_probe = lambda: next(samples)
+        self.assertFalse(worker.unload_if_idle())
+        self.assertEqual(worker.model_state, 'loaded')
+        with patch.object(worker, '_cache_operation', return_value=True) as reclaim:
+            self.assertTrue(worker.unload_if_idle())
+            self.assertEqual(reclaim.call_args.args, ('pressure',))
+        self.assertEqual(worker.model_state, 'loaded')
+        worker.memory_probe = lambda: 2_000_000_000
+        worker.last_activity -= 61
+        self.assertTrue(worker.unload_if_idle())
+        self.assertEqual(worker.last_unload_reason, 'idle')
+
     def test_local_classifier_resolves_to_task_endpoint(self):
         runtime, python = resolve_serve_runtime(None, str(self.model), 'auto', load_recipes(),
             manifests=self.manifests, registries=self.registries, backend_root=self.root / 'backends')

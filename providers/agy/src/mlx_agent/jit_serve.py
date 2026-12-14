@@ -648,21 +648,6 @@ class ModelWorker:
             self.memory_materialized = True
             self.last_error = None
 
-    def _activate_workspace(self):
-        """Re-reserve active workspace while a warm materialized worker serves a request."""
-        if not self.memory_materialized or self.memory_reservation is None:
-            return
-        needed = self.workspace_bytes + self.growth_bytes
-        allocation = self.memory_reservation.get("allocation") or {}
-        if needed > 0 and allocation.get("reserved_bytes", 0) < needed:
-            try:
-                self.memory_reservation = self.memory_registry.settle(
-                    self.memory_token, workspace_bytes=needed,
-                )
-            except MemoryAdmissionError as error:
-                if error.code != "memory_registry_busy":
-                    raise GatewayError(503, error.code, str(error)) from error
-
     def _settle_idle_memory(self, activity_revision):
         """Release idle workspace reservation and refresh settled resident_bytes when active_requests == 0."""
         if not self.memory_materialized:
@@ -707,16 +692,14 @@ class ModelWorker:
         return None
 
     def _check_resident_memory(self, policy):
+        workspace = self.workspace_bytes + self.growth_bytes if self.memory_materialized else None
         try:
-            budget = self.memory_registry.snapshot().get('agent_budget')
+            reservation = self.memory_registry.admit_resident(self.memory_token, workspace_bytes=workspace)
         except MemoryAdmissionError as error:
             self._record_memory_failure('resident_guard', error.code, error.details)
             raise GatewayError(503, error.code, str(error)) from error
-        if budget is not None and not budget.get('within_budget'):
-            self._record_memory_failure('resident_guard', 'agent_memory_budget_exceeded',
-                dict(budget.get('allocations', {}).get(self.memory_token, {}), agent_budget=budget))
-            raise GatewayError(503, 'agent_memory_budget_exceeded',
-                               'The shared agent memory budget is unavailable or exhausted.')
+        if reservation is not None:
+            self.memory_reservation = reservation
         if not policy.get("unload_under_pressure"):
             return
         # The admission already holds a request lease, so an idle reaper cannot
@@ -767,8 +750,6 @@ class ModelWorker:
                 if self.closed or self.model_state != "loaded":
                     raise GatewayError(503, "model_load_failed", self.last_error or "Model is not ready.")
             self.execution.bind(self.process.pid)
-            if not starter:
-                self._activate_workspace()
             self._check_resident_memory(policy)
             with self.condition:
                 if self.closed or self.model_state != "loaded":
@@ -1117,6 +1098,9 @@ class ModelWorker:
         self._release_memory()
 
     def unload_if_idle(self):
+        return self._unload_if_idle(pressure_checked=False)
+
+    def _unload_if_idle(self, *, pressure_checked):
         with self.condition:
             self._refresh()
             policy = dict(self.memory_policy)
@@ -1127,7 +1111,7 @@ class ModelWorker:
             idle_seconds = None if self.last_activity is None else self.clock() - self.last_activity
             reason = release_reason(policy, busy=busy, idle_seconds=idle_seconds,
                                      budget_reload=budget_reload)
-            if reason is None:
+            if reason is None or (reason == "probe" and pressure_checked):
                 return False
             if reason != "probe":
                 self.model_state = "unloading"

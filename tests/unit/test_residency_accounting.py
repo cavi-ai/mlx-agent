@@ -1,5 +1,6 @@
 """Shared reservations use real cross-process locks, without model runtimes."""
 import json
+import os
 from pathlib import Path
 import select
 import subprocess
@@ -20,6 +21,95 @@ class RegistryTests(unittest.TestCase):
 
     def reserve(self, key, resident=80, workspace=10, available=150, headroom=10):
         return self.registry.reserve(key, 'a'*64, resident, workspace, headroom, lambda: available)
+
+    def resident_controller(self):
+        from mlx_agent.jit_serve import ModelWorker
+
+        worker = ModelWorker(dict(local_path=str(self.root.parent), compute_state_dir=self.root.parent / 'compute'))
+        self.registry.process_probe = lambda: {}
+        worker.memory_registry = self.registry
+        self.reserve(worker.memory_token)
+        worker.memory_reservation = self.registry.settle(worker.memory_token)
+        worker.workspace_bytes = 10
+        worker.memory_materialized = True
+        worker.model_state = 'loaded'
+        worker.memory_probe = lambda: self.fail('Pressure checks are disabled')
+        # Give execution admission a real, idle process group without opening a listener.
+        child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                                 stdin=subprocess.PIPE, start_new_session=True)
+        self.addCleanup(child.wait, timeout=5)
+        self.addCleanup(child.stdin.close)
+        worker.process = child
+        return worker
+
+    def test_refused_warm_request_keeps_idle_allocation_and_can_retry(self):
+        from mlx_agent.jit_serve import GatewayError
+
+        worker = self.resident_controller()
+        process = worker.process
+        self.registry.configure_budget(89)
+        path = self.root / 'memory.json'
+        with path.open('rb') as before:
+            with self.assertRaises(GatewayError) as caught:
+                worker.acquire()
+            # A write followed by a rollback would still be visible to other workers.
+            self.assertTrue(os.path.samefile(path, before.fileno()))
+            self.assertEqual(path.read_bytes(), before.read())
+        self.assertEqual(caught.exception.code, 'agent_memory_budget_exceeded')
+        self.assertEqual(worker.active_requests, 0)
+        self.assertEqual(worker.model_state, 'loaded')
+        self.registry.configure_budget(90)
+        worker.acquire()
+        try:
+            self.assertIs(worker.process, process)
+            self.assertEqual(self.registry.snapshot()['reserved_bytes'], 10)
+        finally:
+            worker.release()
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 0)
+
+    def test_warm_request_cannot_ignore_a_transient_registry_lock(self):
+        from unittest.mock import patch
+        from mlx_agent.jit_serve import GatewayError
+
+        worker = self.resident_controller()
+        with patch.object(self.registry, '_locked', side_effect=self.Error('memory_registry_busy', 'busy')) as lock:
+            with self.assertRaises(GatewayError) as caught:
+                worker.acquire()
+        lock.assert_called_once()
+        self.assertEqual(caught.exception.code, 'memory_registry_busy')
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 0)
+        self.assertEqual(worker.active_requests, 0)
+
+    def test_overlapping_requests_share_one_workspace_and_recheck_budget(self):
+        from mlx_agent.jit_serve import GatewayError
+
+        worker = self.resident_controller()
+        self.registry.configure_budget(90)
+        worker.acquire()
+        try:
+            worker.acquire()
+            worker.release()
+            self.assertEqual(self.registry.snapshot()['reserved_bytes'], 10)
+            self.registry.configure_budget(89)
+            with self.assertRaises(GatewayError):
+                worker.acquire()
+            self.assertEqual(worker.active_requests, 1)
+            self.assertEqual(self.registry.snapshot()['reserved_bytes'], 10)
+        finally:
+            worker.release()
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 0)
+
+    def test_warm_admission_preserves_cold_and_execution_reservations(self):
+        self.reserve('a')
+        self.registry.admit_resident('a')
+        with self.assertRaises(self.Error):
+            self.registry.admit_resident('a', workspace_bytes=10)
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 90)
+        self.registry.settle('a')
+        self.registry.reserve_execution('a', 110, lambda: 500)
+        with self.assertRaises(self.Error):
+            self.registry.admit_resident('a', workspace_bytes=10)
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 30)
 
     def test_pending_loads_share_headroom_without_counting_resident_bytes_twice(self):
         self.reserve('a')

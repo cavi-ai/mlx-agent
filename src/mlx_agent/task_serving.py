@@ -300,9 +300,11 @@ class TaskModelWorker(ModelWorker):
             return self._cache_operation(None, expected=expected)
         if pressure:
             available = self.memory_probe()
-            if type(available) is int and available < reserve * 1e9:
-                if self._cache_operation('pressure', expected=expected):
-                    return True
+            if type(available) is not int or not 0 <= available < reserve * 1e9:
+                # A second sample could bypass cache reclaim. Still honor idle and budget releases.
+                return self._unload_if_idle(pressure_checked=True)
+            if self._cache_operation('pressure', expected=expected):
+                return True
         return super().unload_if_idle()
 
     def _stop_worker(self):

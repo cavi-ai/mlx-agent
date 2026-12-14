@@ -946,9 +946,10 @@ Text KV estimates and Strata allocation budgets apply to their own runtimes.
 JIT and typed task endpoints coordinate estimated memory admission on the host.
 Pending loads and task workspace share the largest headroom reserve configured
 by their registered endpoints. Allocated resident weights are already reflected
-in OS headroom and are not deducted again. Coding workers retain their runtime
-and configured KV/expert-cache growth allowances while loaded; task workspace
-is released after job completion.
+in OS headroom and are not deducted again. Coding workers reserve runtime and
+configured KV/expert-cache growth allowances while serving requests. They
+release those reservations when idle. Task workers release workspace after
+job completion.
 These admission estimates are not OS-enforced process memory limits.
 
 Status includes `memory_reservation` with the endpoint allocation and a shared
@@ -957,6 +958,11 @@ report timestamped, versioned `worker_memory` load and
 cache-hit counts, load time, and MLX active, cache and peak bytes. Unavailable
 allocator measurements are `null`. Cold coding allocations remain reserved
 until inference output is observed; HTTP readiness alone does not release them.
+
+When a warm chat worker needs its workspace again, the gateway checks the
+shared budget and restores the reservation under one lock. Concurrent requests
+share that workspace. If the budget is exhausted or the registry is busy,
+the request returns HTTP 503 and the previous reservation stays intact.
 
 Submit `POST /v1/tasks` with `{"kind":"...","parameters":{...}}`, using a kind
 advertised by that endpoint and the parameters in the [task contract](tasks.md).
@@ -1058,6 +1064,11 @@ python3 scripts/mlx-agent serve start --path /absolute/task/model --runtime task
 python3 scripts/mlx-agent serve policy --port 8085 --expected-pid <gateway-pid> --keep-loaded --no-release-after-request --no-unload-under-pressure --min-headroom-gb 24 --cache-reclaim pressure --json
 python3 scripts/mlx-agent serve reclaim-cache --port 8085 --expected-pid <gateway-pid> --json
 ```
+
+With pressure reclaim and pressure unloading enabled, an idle worker uses
+the same headroom reading for both decisions while cache is available.
+Low headroom triggers cache reclaim first. Idle deadlines and budget changes
+still apply.
 
 Use `--clear-allocator-cache-limit` to restore the worker's original limit.
 The cache flags also work with `serve profile save`; explicit launch flags override

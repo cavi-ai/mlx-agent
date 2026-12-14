@@ -600,14 +600,17 @@ precedence. Typed task endpoints do not accept these defaults.
 SHA-256 instead of its text. Its `inference_telemetry` schema 1 reports counters
 for that gateway process: accepted, completed, failed and measured requests;
 reported input/output tokens; and the latest response duration and output rate.
-The duration includes admission, loading and response time, so this rate is
-end-to-end response throughput rather than the model's decode speed.
-`last_request` also splits the response into stages: `wait_seconds` (loading and
-queueing until a worker accepts the request) and, for streamed replies,
-`first_token_seconds`, `prompt_tokens_per_second` (input tokens over the time from
-acceptance to the first generated text) and `decode_tokens_per_second` (output
-tokens after the first, over the remaining time). Unstreamed replies report `null`
-for the streamed fields.
+For admitted requests, `response_seconds` starts at queue entry and includes
+worker loading and response time. The output rate uses this whole duration.
+Requests rejected or cancelled before admission leave the counters unchanged.
+
+In `last_request`, `wait_seconds` runs from queue entry until a worker accepts
+the request. For streams, `first_token_seconds` runs from the same queue entry
+until the first generated text. The prompt and decode rates measure separate
+stages. `prompt_tokens_per_second` uses the time from worker acceptance to
+first output, and `decode_tokens_per_second` counts subsequent tokens over
+the remaining time. Unstreamed replies report `null` for these streamed fields.
+Queue wait stays out of the service duration used to estimate future waits.
 
 Token totals include only completed replies with valid worker-reported usage.
 `measured_requests` identifies that subset; missing usage is `null`, not an estimate

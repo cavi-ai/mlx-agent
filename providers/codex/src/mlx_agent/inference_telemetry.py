@@ -53,8 +53,9 @@ class InferenceTelemetry:
         self.ewma_request_duration_seconds = None
         self._ewma_samples = {'prefill_tps': 0, 'decode_tps': 0, 'cold_load_seconds': 0, 'request_duration_seconds': 0}
 
-    def begin(self):
-        request = RequestMeasurement(self, self.clock())
+    def begin(self, *, enqueued_at=None):
+        """Count admitted work and include any earlier queue wait in its latency."""
+        request = RequestMeasurement(self, self.clock() if enqueued_at is None else enqueued_at)
         with self.lock:
             self.requests += 1
         return request

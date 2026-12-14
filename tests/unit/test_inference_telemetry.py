@@ -7,6 +7,50 @@ from mlx_agent.inference_telemetry import InferenceTelemetry
 
 
 class InferenceTelemetryTests(unittest.TestCase):
+    def test_reported_prompt_cache_reuse_and_processed_rate(self):
+        telemetry = InferenceTelemetry(clock=iter([0, 1, 3, 4, 5, 6]).__next__)
+        request = telemetry.begin()
+        request.mark_ready()
+        request.feed(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+        usage = {'prompt_tokens': 100, 'completion_tokens': 4, 'prompt_tokens_details': {'cached_tokens': 80}}
+        line = b'data: ' + json.dumps({'usage': usage}).encode() + b'\n\n'
+        for chunk in (line[:13], line[13:], line):
+            request.feed(chunk)
+        request.finish(success=True)
+        snapshot = telemetry.snapshot()
+        self.assertEqual((snapshot['cache_measured_requests'], snapshot['cache_hits']), (1, 1))
+        last = snapshot['last_request']
+        self.assertEqual((last['cached_tokens'], last['uncached_tokens']), (80, 20))
+        self.assertEqual((last['prompt_tokens_per_second'], last['uncached_tokens_per_second']), (50, 10))
+        self.assertEqual(snapshot['ewma']['prefill_tps'], 10)
+
+        miss = telemetry.begin()
+        miss.observe({'usage': dict(usage, prompt_tokens_details={'cached_tokens': 0})})
+        miss.finish(success=True)
+        snapshot = telemetry.snapshot()
+        self.assertEqual((snapshot['cache_measured_requests'], snapshot['cache_hits']), (2, 1))
+        self.assertEqual((snapshot['cached_tokens'], snapshot['uncached_tokens']), (80, 120))
+        self.assertEqual(snapshot['last_request']['cached_tokens'], 0)
+        self.assertIsNone(snapshot['last_request']['uncached_tokens_per_second'])
+
+    def test_missing_invalid_and_failed_cache_reports_do_not_create_hits(self):
+        telemetry = InferenceTelemetry()
+        usage = {'prompt_tokens': 8, 'completion_tokens': 2}
+        for value in (True, -1, 9, 2.0, '3', None, 8):
+            request = telemetry.begin()
+            request.observe({'usage': dict(usage, prompt_tokens_details={'cached_tokens': value})})
+            request.finish(success=value != 8)
+        request = telemetry.begin()
+        request.observe({'usage': dict(usage, prompt_tokens_details={'cached_tokens': 4})})
+        request.observe({'usage': usage})
+        request.finish(success=True)
+        snapshot = telemetry.snapshot()
+        self.assertEqual((snapshot['measured_requests'], snapshot['cache_measured_requests']), (7, 0))
+        for field in ('cached_tokens', 'uncached_tokens'):
+            self.assertIsNone(snapshot[field])
+            self.assertIsNone(snapshot['last_request'][field])
+        self.assertIsNone(snapshot['cache_hits'])
+
     def test_totals_distinguish_missing_usage_from_reported_zero(self):
         telemetry = InferenceTelemetry(clock=mock.Mock(side_effect=[10, 12, 20, 24]))
         first = telemetry.begin()

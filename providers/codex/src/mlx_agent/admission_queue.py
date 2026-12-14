@@ -68,12 +68,14 @@ def caller_key(headers):
 class QueueTicket:
     """Handle for one enqueued or admitted request."""
 
-    def __init__(self, queue, ticket_id, caller, cost, payload, enqueued_at):
+    def __init__(self, queue, ticket_id, caller, cost, payload, enqueued_at, prefix_key=None):
         self._queue = queue
         self.id = ticket_id
         self.caller = caller
         self._cost = cost
         self.payload = payload
+        self._prefix_key = prefix_key
+        self._bypassed = False
         self.enqueued_at = enqueued_at
         self.admitted_at = None
         self.finished_at = None
@@ -120,8 +122,8 @@ class QueueTicket:
     def cancel(self):
         return self._queue.cancel(self)
 
-    def release(self):
-        return self._queue.release(self)
+    def release(self, *, successful=False):
+        return self._queue.release(self, successful=successful)
 
 
 class FairAdmissionQueue:
@@ -159,6 +161,7 @@ class FairAdmissionQueue:
         self._total_admitted = 0
         self._total_cancelled = 0
         self._total_rejected = 0
+        self._prefix_promotions = 0
 
     @property
     def quantum(self):
@@ -233,7 +236,21 @@ class FairAdmissionQueue:
                 pending.append((tickets, ticket, deficit))
         return order
 
-    def _pop_drr_locked(self):
+    def _prefer_prefix_locked(self, items, key):
+        """Within one caller's turn, let each ticket be passed at most once."""
+        for index, ticket in enumerate(items):
+            if index == 4 or ticket._bypassed or ticket.cost != 1 or ticket._prefix_key is None:
+                break
+            if ticket._prefix_key == key:
+                if index:
+                    for skipped in range(index):
+                        items[skipped]._bypassed = True
+                    del items[index]
+                    items.appendleft(ticket)
+                    self._prefix_promotions += 1
+                break
+
+    def _pop_drr_locked(self, completed=None):
         while self._queues:
             caller, items = next(iter(self._queues.items()))
             if not items:
@@ -245,6 +262,9 @@ class FairAdmissionQueue:
             if deficit < cost:
                 deficit += self._quantum
             if deficit >= cost:
+                # Select the caller and charge its normal cost before considering locality.
+                if completed is not None and completed.caller == caller:
+                    self._prefer_prefix_locked(items, completed._prefix_key)
                 ticket = items.popleft()
                 deficit -= cost
                 self._queued_count -= 1
@@ -268,10 +288,11 @@ class FairAdmissionQueue:
             self._positions = self._drr_order_locked()
         return self._positions.get(ticket, 0)
 
-    def _promote_locked(self):
+    def _promote_locked(self, completed=None):
         promoted = []
         while not self._closed and len(self._active) < self.max_active and self._queued_count > 0:
-            nxt = self._pop_drr_locked()
+            nxt = self._pop_drr_locked(completed)
+            completed = None
             if nxt is None:
                 break
             nxt.state = "active"
@@ -300,7 +321,7 @@ class FairAdmissionQueue:
                     active=len(self._active),
                 )
 
-    def enqueue(self, caller="default", *, ticket_id=None, cost=1.0, payload=None):
+    def enqueue(self, caller="default", *, ticket_id=None, cost=1.0, payload=None, prefix_key=None):
         cleaned_caller = (str(caller).strip()[:128] if caller is not None else "") or "default"
         unit_cost = float(cost)
         if not math.isfinite(unit_cost) or unit_cost <= 0:
@@ -310,7 +331,7 @@ class FairAdmissionQueue:
             if self._closed:
                 raise QueueClosedError("Admission queue is closed.")
             now = self._clock()
-            ticket = QueueTicket(self, tid, cleaned_caller, unit_cost, payload, now)
+            ticket = QueueTicket(self, tid, cleaned_caller, unit_cost, payload, now, prefix_key)
             if len(self._active) < self.max_active and self._queued_count == 0:
                 ticket.state = "active"
                 ticket.admitted_at = now
@@ -411,7 +432,7 @@ class FairAdmissionQueue:
                     return ticket
             return None
 
-    def release(self, ticket_or_id):
+    def release(self, ticket_or_id, *, successful=False):
         """Release an active slot and promote the next DRR queued ticket if any."""
         with self._lock:
             ticket = self._resolve_locked(ticket_or_id)
@@ -421,7 +442,8 @@ class FairAdmissionQueue:
             self._tickets.pop(ticket.id, None)
             ticket.state = "done"
             ticket.finished_at = self._clock()
-            promoted = self._promote_locked()
+            completed = ticket if successful and self.max_active == 1 and ticket._prefix_key is not None else None
+            promoted = self._promote_locked(completed)
             self._cond.notify_all()
             return promoted[0] if promoted else None
 
@@ -513,5 +535,6 @@ class FairAdmissionQueue:
                 "admitted_total": self._total_admitted,
                 "cancelled_total": self._total_cancelled,
                 "rejected_total": self._total_rejected,
+                "prefix_promotions": self._prefix_promotions,
                 "closed": self._closed,
             }

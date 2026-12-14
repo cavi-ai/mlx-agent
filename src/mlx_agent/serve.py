@@ -1328,12 +1328,12 @@ def status_entries(pending, observed, deadline, errors, pid_command=_pid_command
             "started_at": receipt.get("started_at"),
             "process_started_at": started,
         })
-        if ownership_only:
-            # Duplicate checks need process identity even for an unloaded or unreachable gateway.
-            continue
-        entries[-1].update(_adapter_metadata(receipt, root))
         if receipt.get("task_kinds"):
             entries[-1]["task_kinds"] = receipt["task_kinds"]
+        if ownership_only:
+            # Task routing and duplicate checks use the receipt and process identity.
+            continue
+        entries[-1].update(_adapter_metadata(receipt, root))
         if receipt.get("training_binding") is not None:
             entries[-1]["training_binding"] = receipt["training_binding"]
         if "prefill_kernel" in receipt:

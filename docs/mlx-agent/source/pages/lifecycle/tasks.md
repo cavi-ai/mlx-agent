@@ -8,7 +8,16 @@ CLI and MCP clients use the same task IDs and storage. Existing synchronous
 `convert decide` and `convert music` commands remain available.
 
 Tasks require an existing compatible local model and its installed backend.
-They do not download weights or install a runtime. Inspect supported kinds with:
+For classification, text embeddings, transcription and speech synthesis, the
+planner only inspects installed packages that support the requested task.
+It checks again before execution so a queued job can detect backend changes.
+Embedding models must be supported by the MLX Embeddings runner.
+
+When a conversion command can reuse a task endpoint, it checks the local
+receipt, running process, model path and advertised tasks. It does not poll
+every gateway for status. Use `serve discover` to inspect live gateway state.
+
+Tasks do not download weights or install a runtime. Inspect supported kinds with:
 
 ```bash
 python3 scripts/mlx-agent task capabilities --json

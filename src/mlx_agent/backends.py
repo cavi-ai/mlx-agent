@@ -592,6 +592,14 @@ def registry_from_sources(sources, manifest):
     return registry
 
 
+def task_manifests(manifests, category, *, backend=None):
+    """Restrict both live discovery and snapshot fallback to eligible task providers."""
+    return {
+        name: manifest for name, manifest in manifests.items()
+        if category in manifest["categories"] and (backend is None or name == backend)
+    }
+
+
 def load_registries(manifests, root=None, find_spec=importlib.util.find_spec):
     """Installed registries win over bundled snapshots when they are non-empty."""
     registries = {}

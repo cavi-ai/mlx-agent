@@ -356,25 +356,23 @@ class TaskModelWorker(ModelWorker):
             },
         )
 
-    def queue_metadata(self, identifier):
-        info = self.admission_queue.ticket_info(identifier)
-        return {
+    def task_response(self, record):
+        """Use one queue snapshot for the task body and its HTTP headers."""
+        info = self.admission_queue.ticket_info(record['id'])
+        metadata = {
             'position': info['position'],
             'depth': info['depth'],
             'estimated_wait_seconds': info['estimated_wait_seconds'],
         }
-
-    def queue_headers(self, identifier):
-        info = self.admission_queue.ticket_info(identifier)
-        return {
+        headers = {
             'X-MLX-Queue-Position': str(info['position']),
             'X-MLX-Estimated-Wait-Ms': str(info['estimated_wait_ms']),
             'X-MLX-Active-Requests': str(info['active_requests']),
         }
+        return dict(record, queue=metadata), headers
 
     def record_with_queue(self, identifier):
-        record = self.record(identifier)
-        return dict(record, queue=self.queue_metadata(identifier)), self.queue_headers(identifier)
+        return self.task_response(self.record(identifier))
 
     def _signal_task_done(self, identifier):
         with self.condition:

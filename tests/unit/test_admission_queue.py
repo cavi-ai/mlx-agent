@@ -117,6 +117,47 @@ class FairAdmissionQueueUnitTests(unittest.TestCase):
             order.append(current.payload)
         self.assertEqual(order, ["B1", "B2", "A1", "B3"])
 
+    def test_queue_polling_reuses_order_until_a_scheduling_change(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        unit_ms = 50
+        queue = FairAdmissionQueue(max_active=1, estimator=lambda **kw: kw["position"] * unit_ms)
+        blocker = queue.enqueue()
+        first = queue.enqueue("a")
+        second = queue.enqueue("a")
+        self.assertEqual(second.position, 2)
+        with mock.patch.object(queue, "_drr_order_locked", wraps=queue._drr_order_locked) as order:
+            other = queue.enqueue("b")
+            self.assertEqual(other.initial_position, 2)
+            self.assertEqual(queue.ticket_info(second.id)["position"], 3)
+            unit_ms = 100
+            self.assertEqual(second.estimated_wait_ms, 300)
+            self.assertEqual(first.position, 1)
+            self.assertEqual(order.call_count, 1)
+
+        self.assertIs(blocker.release(), first)
+        self.assertEqual((other.position, second.position), (1, 2))
+        self.assertTrue(other.cancel())
+        self.assertEqual((other.position, second.position), (0, 1))
+        self.assertIs(first.release(), second)
+        self.assertEqual(second.position, 0)
+
+    def test_waiting_positions_follow_cost_and_quantum_changes(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        queue = FairAdmissionQueue(max_active=1)
+        blocker = queue.enqueue()
+        first = queue.enqueue("a")
+        second = queue.enqueue("b")
+        self.assertEqual(first.position, 1)
+        first.cost = 2
+        self.assertEqual(second.position, 1)
+        queue.quantum = 2
+        self.assertEqual(second.position, 2)
+        self.assertIs(blocker.release(), first)
+        self.assertEqual(queue.close(), [second])
+        self.assertEqual(second.position, 0)
+
     def test_cancel_on_disconnect_immediately_frees_slot(self):
         from mlx_agent.admission_queue import FairAdmissionQueue, QueueCancelledError
 

@@ -165,8 +165,8 @@ class TaskHandler(GatewayHandler):
             controller = self.server.controller
             if self.path == '/v1/tasks':
                 record = controller.submit(body, caller=caller_key(self.headers))
-                enriched = dict(record, queue=controller.queue_metadata(record['id']))
-                self._json(202, enriched, headers=controller.queue_headers(record['id']))
+                enriched, headers = controller.task_response(record)
+                self._json(202, enriched, headers=headers)
             elif self.path == '/v1/embeddings':
                 self._json(200, self._embeddings(body))
             elif self.path == '/v1/systemone':

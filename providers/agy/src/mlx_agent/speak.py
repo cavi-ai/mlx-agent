@@ -17,6 +17,7 @@ from .backends import (
     load_manifests,
     load_registries,
     lookup,
+    task_manifests,
 )
 from .inference_runner import InferenceError, RunnerContract, invoke
 
@@ -172,6 +173,7 @@ def plan_speak(model_path, text, out, voice=None, speed=1.0, lang_code=None,
         if type(seed) is not int or not 0 <= seed <= MAX_SEED:
             raise _invalid("--seed must be a 32-bit unsigned integer.", "Pass --seed 42, for example.")
     manifests = load_manifests() if manifests is None else manifests
+    manifests = task_manifests(manifests, "text_to_speech")
     registries = load_registries(manifests, root) if registries is None else registries
     candidates = _type_candidates(config, model)
     hits = []

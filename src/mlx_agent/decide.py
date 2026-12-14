@@ -12,6 +12,7 @@ from .backends import (
     load_manifests,
     load_registries,
     lookup,
+    task_manifests,
 )
 from .inference_runner import InferenceError, RunnerContract, invoke
 
@@ -77,6 +78,7 @@ def plan_decide(model_path, request_path, manifests=None, registries=None, root=
     model_type = config.get("model_type") if isinstance(config, dict) else None
     request = read_request(request_path)
     manifests = load_manifests() if manifests is None else manifests
+    manifests = task_manifests(manifests, "classification")
     registries = load_registries(manifests, root) if registries is None else registries
     hits = sorted(
         (hit for hit in lookup(model_type, manifests, registries) if hit["category"] == "classification"),

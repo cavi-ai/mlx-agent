@@ -168,6 +168,29 @@ class ServiceRegistryTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertIn("scan limit", errors[0]["message"])
 
+    def test_task_selection_uses_verified_receipt_without_polling_gateways(self):
+        from mlx_agent import served
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
+             patch('mlx_agent.service_registry.live_receipt_roots', return_value=[]), \
+             patch('mlx_agent.serve._jit_control', return_value={'model_state': 'loaded'}) as control:
+            root, = self._routing_roots(folder, 1)
+            register_receipts(root)
+            receipt = root / '.mlx-agent-receipts/serve/8100.json'
+            row = json.loads(receipt.read_text())
+            row.update(pid=os.getpid(), jit=True, path=str(root), task_kinds=['speak'])
+            row['argv'].extend(['--config', str(receipt.with_name('8100.jit-config.json'))])
+            receipt.write_text(json.dumps(row))
+            start = 'Thu Dec  3 01:02:03 2026 '
+            identity = {row['pid']: start + ' '.join(row['argv'])}
+            with patch('mlx_agent.process_table.identities', return_value=identity):
+                self.assertEqual(served.endpoint(root, 'speak')['port'], 8100)
+                self.assertIsNone(served.endpoint(root, 'transcribe'))
+                self.assertIsNone(served.endpoint(folder, 'speak'))
+                identity[row['pid']] = start + 'python unrelated.py'
+                self.assertIsNone(served.endpoint(root, 'speak'))
+            control.assert_not_called()
+
     def test_admission_checks_legacy_ownership_without_polling_the_gateway(self):
         from mlx_agent import model_serving
 

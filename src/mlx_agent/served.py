@@ -86,7 +86,7 @@ def request(verb, arguments):
 def endpoint(model, kind, discover=None):
     """The live typed endpoint bound to this model directory that advertises this kind, or None."""
     if discover is None:
-        from .service_registry import discover_services as discover
+        from .service_registry import discover_ownership as discover
     wanted = Path(model).expanduser().resolve()
     try:
         services = discover()["services"]

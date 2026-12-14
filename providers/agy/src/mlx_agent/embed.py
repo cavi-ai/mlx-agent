@@ -4,7 +4,9 @@ import math
 from pathlib import Path
 import subprocess
 
-from .backends import backend_python, is_installed, load_manifests, load_registries, lookup, normalize_type
+from .backends import (
+    backend_python, is_installed, load_manifests, load_registries, lookup, normalize_type, task_manifests,
+)
 from .inference_runner import InferenceError, RunnerContract, invoke
 
 TEXT_MODELS = frozenset(('bert', 'modernbert', 'qwen3', 'xlm_roberta', 'lfm2', 'llama_bidirec', 'gemma3_text'))
@@ -47,6 +49,8 @@ def plan_embed(model_path, request_path, manifests=None, registries=None, root=N
     except (OSError, ValueError, AttributeError) as error:
         raise EmbedError('model_unreadable', str(error), 'Select a supported local text embedding checkpoint.') from error
     manifests = load_manifests() if manifests is None else manifests
+    # The runner imports mlx_embeddings directly. A match elsewhere cannot authorize it.
+    manifests = task_manifests(manifests, 'embedding', backend='mlx-embeddings')
     registries = load_registries(manifests, root) if registries is None else registries
     if not any(hit['category'] == 'embedding' for hit in lookup(config.get('model_type'), manifests, registries)):
         raise EmbedError('not_embedding_model', 'The local architecture has no embedding adapter.', 'Select a supported text embedding model.')

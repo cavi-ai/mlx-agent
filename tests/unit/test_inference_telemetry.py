@@ -78,6 +78,35 @@ class InferenceTelemetryTests(unittest.TestCase):
         self.assertEqual(telemetry.snapshot()['last_request']['input_tokens'], 2)
         self.assertIsNone(InferenceTelemetry().snapshot()['input_tokens'])
 
+    def test_queued_latency_starts_at_enqueue_without_inflating_service_time(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        now = 0
+        queue = FairAdmissionQueue(max_active=1, clock=lambda: now)
+        telemetry = InferenceTelemetry(clock=lambda: now)
+        active = queue.enqueue()
+        queued = queue.enqueue()
+        now = 6
+        active.release()
+        queued.wait()
+        request = telemetry.begin(enqueued_at=queued.enqueued_at)
+        now = 7
+        request.mark_ready()
+        now = 9
+        request.feed(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n')
+        request.observe({'usage': {'prompt_tokens': 40, 'completion_tokens': 6}})
+        now = 12
+        request.finish(success=True)
+        queued.release()
+
+        snapshot = telemetry.snapshot()
+        last = snapshot['last_request']
+        self.assertEqual((last['wait_seconds'], last['first_token_seconds'], last['response_seconds']), (7, 9, 12))
+        self.assertEqual(last['output_tokens_per_second'], 0.5)
+        self.assertEqual(last['prompt_tokens_per_second'], 20)
+        self.assertEqual(last['decode_tokens_per_second'], 5 / 3)
+        self.assertEqual(snapshot['ewma']['request_duration_seconds'], 5)
+
     def test_streamed_request_reports_wait_prompt_and_decode_stages(self):
         telemetry = InferenceTelemetry(clock=mock.Mock(side_effect=[10, 13, 15, 19, 30, 31, 35]))
         streamed = telemetry.begin()

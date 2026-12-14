@@ -752,6 +752,26 @@ class JitServeQueueTests(unittest.TestCase):
             self.assertEqual(self.server.controller.admission_queue.depth, 0)
             self.assertEqual(f_hold.result()[0], 200)
 
+        # Hold a slot until two queue events arrive. Their interval is a lower
+        # bound on queue time, independent of worker speed or thread scheduling.
+        hold = self.server.controller.admission_queue.enqueue("hold")
+        stream = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(stream.close)
+        try:
+            hold.wait(timeout=5)
+            stream.request("POST", "/v1/chat/completions",
+                           json.dumps({"messages": [{"role": "user", "content": "timing"}], "stream": True}))
+            reply = stream.getresponse()
+            self.assertEqual(reply.status, 200)
+            self.assertTrue(reply.readline().startswith(b": mlx-queue "))
+            first = time.monotonic()
+            self.assertEqual(reply.readline().strip(), b"")
+            self.assertTrue(reply.readline().startswith(b": mlx-queue "))
+            queued_seconds = time.monotonic() - first
+        finally:
+            hold.release()
+        self.assertIn(b"data: [DONE]", reply.read())
+
         # Check /_mlx/status exposes queue and ewma
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
@@ -763,6 +783,10 @@ class JitServeQueueTests(unittest.TestCase):
             self.assertIn("ewma", snap)
             self.assertEqual(snap["queue"]["max_active"], 1)
             self.assertEqual(snap["queue"]["max_queued"], 2)
+            last = snap["inference_telemetry"]["last_request"]
+            self.assertGreaterEqual(last["wait_seconds"], queued_seconds)
+            self.assertGreaterEqual(last["first_token_seconds"], last["wait_seconds"])
+            self.assertGreaterEqual(last["response_seconds"], last["first_token_seconds"])
             self.assertIsNotNone(snap["ewma"]["request_duration_seconds"])
             self.assertIsNotNone(snap["ewma"]["cold_load_seconds"])
         finally:

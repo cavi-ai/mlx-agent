@@ -960,9 +960,14 @@ until inference output is observed; HTTP readiness alone does not release them.
 
 Submit `POST /v1/tasks` with `{"kind":"...","parameters":{...}}`, using a kind
 advertised by that endpoint and the parameters in the [task contract](tasks.md).
-The model path is bound by the endpoint, not selectable in the request. One job
-runs at a time; another submission while busy is refused. Accepted jobs have
-private durable input snapshots and validated, hashed results.
+The endpoint binds the model path. One job runs at a time and up to 32 more
+wait by default. A full queue returns HTTP 429 with `Retry-After`. Accepted
+jobs have private durable input snapshots and validated, hashed results.
+
+Submission and status responses take one queue reading for the JSON body
+and HTTP headers. The first waiting job has position 1. Position 0 means
+the job is outside the waiting queue. The body reports estimated wait in
+seconds and `X-MLX-Estimated-Wait-Ms` reports the same estimate in milliseconds.
 
 Read `GET /v1/tasks/ID` and `GET /v1/tasks/ID/result`; cancel with
 `POST /v1/tasks/ID/cancel` and `{}`. Download generated WAV, PNG, MP4 or GLB files

@@ -71,6 +71,15 @@ class PrefixCacheTests(unittest.TestCase):
     self.assertIsNotNone(cache.fetch_nearest_cache('m', ScopedPrompt([128, 9], (128,)))[0])
 
 class PolicyTests(unittest.TestCase):
+ def test_serial_scheduling_requires_an_explicit_shared_cache(self):
+    from mlx_agent.serve import plan_start, load_recipes, ServeError
+    for options in ({'serial_prefix_scheduling': True},
+                    {'serial_prefix_scheduling': 'false', 'shared_prefix_cache_mib': 25}):
+        with self.subTest(options=options):
+            with self.assertRaisesRegex(ServeError, 'Serial prefix scheduling') as caught:
+                plan_start('pub/model', 'mlx_lm', load_recipes(), **options)
+            self.assertEqual(caught.exception.code, 'invalid_arguments')
+
  def test_scope_requires_key_and_valid_budget(self):
     from mlx_agent.serve import plan_start, load_recipes, ServeError
     for opts in ({'shared_prefix_cache_mib': 15}, {'shared_prefix_cache_mib': 16},

@@ -46,6 +46,8 @@ class InferenceTelemetry:
         self.lock = threading.Lock()
         self.requests = self.completed = self.failed = self.measured = 0
         self.input_tokens = self.output_tokens = 0
+        self.cache_measured_requests = self.cache_hits = 0
+        self.cached_tokens = self.uncached_tokens = 0
         self.last = None
         self.ewma_prefill_tps = None
         self.ewma_decode_tps = None
@@ -121,6 +123,10 @@ class InferenceTelemetry:
                     'measured_requests': self.measured,
                     'input_tokens': self.input_tokens if self.measured else None,
                     'output_tokens': self.output_tokens if self.measured else None,
+                    'cache_measured_requests': self.cache_measured_requests,
+                    'cache_hits': self.cache_hits if self.cache_measured_requests else None,
+                    'cached_tokens': self.cached_tokens if self.cache_measured_requests else None,
+                    'uncached_tokens': self.uncached_tokens if self.cache_measured_requests else None,
                     'last_request': dict(self.last) if self.last else None,
                     'ewma': self._ewma_snapshot_locked()}
 
@@ -132,6 +138,8 @@ class InferenceTelemetry:
             ended = self.clock()
             elapsed = _span(request.started, ended)
             measured = success and request.tokens is not None
+            cached = request.cached_tokens if measured else None
+            uncached = request.tokens[0] - cached if cached is not None else None
             prompt_seconds = _span(request.ready_at, request.first_token_at)
             decode_seconds = _span(request.first_token_at, ended)
             decoded = request.tokens[1] - 1 if measured and request.tokens[1] > 1 else None
@@ -143,15 +151,23 @@ class InferenceTelemetry:
                 self.measured += 1
                 self.input_tokens += request.tokens[0]
                 self.output_tokens += request.tokens[1]
+            if cached is not None:
+                self.cache_measured_requests += 1
+                self.cache_hits += int(cached > 0)
+                self.cached_tokens += cached
+                self.uncached_tokens += uncached
             prompt_tps = _rate(request.tokens[0] if measured else None, prompt_seconds)
+            uncached_tps = _rate(uncached, prompt_seconds)
+            # Preserve the legacy estimate for workers without prompt cache counts.
+            prefill_tps = uncached_tps if cached is not None else prompt_tps
             decode_tps = _rate(decoded, decode_seconds)
             service_seconds = _span(request.ready_at, ended) if request.ready_at is not None else elapsed
             if success:
                 if service_seconds is not None:
                     self.ewma_request_duration_seconds = _ewma(self.ewma_request_duration_seconds, service_seconds, self.ewma_alpha)
                     self._ewma_samples['request_duration_seconds'] += 1
-                if prompt_tps is not None and prompt_tps > 0:
-                    self.ewma_prefill_tps = _ewma(self.ewma_prefill_tps, prompt_tps, self.ewma_alpha)
+                if prefill_tps is not None and prefill_tps > 0:
+                    self.ewma_prefill_tps = _ewma(self.ewma_prefill_tps, prefill_tps, self.ewma_alpha)
                     self._ewma_samples['prefill_tps'] += 1
                 if decode_tps is not None and decode_tps > 0:
                     self.ewma_decode_tps = _ewma(self.ewma_decode_tps, decode_tps, self.ewma_alpha)
@@ -159,6 +175,8 @@ class InferenceTelemetry:
             self.last = {'completed_at': _timestamp(), 'outcome': 'completed' if success else 'failed',
                          'input_tokens': request.tokens[0] if measured else None,
                          'output_tokens': request.tokens[1] if measured else None,
+                         'cached_tokens': cached, 'uncached_tokens': uncached,
+                         'uncached_tokens_per_second': uncached_tps,
                          'response_seconds': elapsed,
                          'output_tokens_per_second': request.tokens[1] / elapsed if measured and elapsed else None,
                          'wait_seconds': _span(request.started, request.ready_at),
@@ -172,6 +190,7 @@ class RequestMeasurement:
     def __init__(self, owner, started):
         self.owner, self.started = owner, started
         self.tokens = None
+        self.cached_tokens = None
         self.ready_at = self.first_token_at = None
         self.finished = False
         self.buffer = bytearray()
@@ -199,6 +218,9 @@ class RequestMeasurement:
         pair = usage.get('prompt_tokens'), usage.get('completion_tokens')
         if all(type(value) is int and 0 <= value <= MAX_TOKENS for value in pair):
             self.tokens = pair
+            details = usage.get('prompt_tokens_details')
+            cached = details.get('cached_tokens') if isinstance(details, dict) else None
+            self.cached_tokens = cached if type(cached) is int and 0 <= cached <= pair[0] else None
 
     def observe_json(self, payload):
         """Read a streamed chunk: its first generated text marks the end of prompt processing."""

@@ -10,6 +10,31 @@ The worker keeps up to 128 prefixes within the configured KV cache budget. It sk
 
 The supported runtime is MLX-LM 0.31.3 with MLX 0.32.0. The runtime and cache implementation must match the serving preview. Preview again after upgrading either one.
 
+### Schedule one request at a time
+
+For queued work that alternates between more system prompts than the cache
+can hold, try `--serial-prefix-scheduling` with `--shared-prefix-cache-mib`.
+Include both flags in the preview and the confirmed launch.
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 128 --serial-prefix-scheduling --json
+```
+
+This option limits the endpoint to one active request. Omit it to keep the
+default parallelism and queue order. Compare time to first token and completed
+requests per second on your workload before choosing serial operation.
+
+After a successful request, the scheduler first selects the next caller by
+deficit round robin. If the same caller has the next turn, the first matching
+request among that caller's next four may run first. A waiting request can be
+passed only once. Queue positions update after a promotion.
+
+Scheduling compares short-lived digests of leading text system messages,
+tool definitions and chat template options. The system messages must lead
+directly into a user message. Requests larger than 256 KiB and unsupported
+message layouts keep their places. The worker verifies the actual tokens
+before reusing any cache entry.
+
 ## Prompt prefix cache
 
 A JIT MLX-VLM endpoint can reuse the prompt prefix of an earlier request, so a growing agent
@@ -611,6 +636,18 @@ stages. `prompt_tokens_per_second` uses the time from worker acceptance to
 first output, and `decode_tokens_per_second` counts subsequent tokens over
 the remaining time. Unstreamed replies report `null` for these streamed fields.
 Queue wait stays out of the service duration used to estimate future waits.
+
+`queue.prefix_promotions` counts changes in dispatch order. To check actual
+reuse, inspect `inference_telemetry`. Only successful replies with a valid
+`usage.prompt_tokens_details.cached_tokens` count toward
+`cache_measured_requests`. For that subset, `cache_hits` counts requests with
+positive reuse and `cached_tokens` and `uncached_tokens` sum prompt tokens.
+Those three totals are `null` until a worker reports cache usage.
+
+`last_request` includes both token counts and, for measured streams,
+`uncached_tokens_per_second`. The prefill estimate uses the uncached count
+when available and falls back to the full prompt count for workers that
+omit cache usage. A fully cached prompt adds no prefill speed sample.
 
 Token totals include only completed replies with valid worker-reported usage.
 `measured_requests` identifies that subset; missing usage is `null`, not an estimate

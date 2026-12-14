@@ -226,6 +226,7 @@ def _require_shared_prefix_identity(plan):
         if (not plan.get('jit') or plan.get('runtime') != 'mlx_lm' or not plan.get('access_key_file')
                 or not plan.get('api_key_sha256') or not plan.get('private_worker')
                 or type(config['mib']) is not int or not 16 <= config['mib'] <= 2048
+                or ('scheduling' in config and config['scheduling'] != 'serial')
                 or config['runtime'] != identity(runtime_python(plan['worker_argv'][0]))):
             raise ValueError('Shared prefix configuration changed.')
     except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):

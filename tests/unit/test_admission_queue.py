@@ -26,6 +26,101 @@ DIGEST = hashlib.sha256(AUTH_PROBE.encode()).hexdigest()
 
 
 class FairAdmissionQueueUnitTests(unittest.TestCase):
+    def test_prefix_preference_respects_caller_turns_and_bounds_delay(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        queue = FairAdmissionQueue(max_active=1)
+        active = queue.enqueue("a", prefix_key=b"A")
+        first = queue.enqueue("a", prefix_key=b"B")
+        second = queue.enqueue("a", prefix_key=b"C")
+        match = queue.enqueue("a", prefix_key=b"A")
+        repeat = queue.enqueue("a", prefix_key=b"A")
+        other = queue.enqueue("b", prefix_key=b"D")
+        self.assertEqual((first.position, other.position, match.position), (1, 2, 4))
+        active.release(successful=True)
+        self.assertEqual(match.state, "active")
+        self.assertEqual((other.position, first.position, second.position, repeat.position), (1, 2, 3, 4))
+        match.release(successful=True)
+        self.assertEqual(other.state, "active")
+        other.release(successful=True)
+        self.assertEqual(first.state, "active")
+        self.assertEqual((second.position, repeat.position), (1, 2))
+        self.assertEqual(queue.snapshot()["prefix_promotions"], 1)
+
+        queue = FairAdmissionQueue(max_active=1)
+        active = queue.enqueue(prefix_key=b"A")
+        oldest = queue.enqueue(prefix_key=b"B")
+        one, two = [queue.enqueue(prefix_key=b"A") for _ in range(2)]
+        active.release(successful=True)
+        self.assertEqual(one.state, "active")
+        one.release(successful=True)
+        self.assertEqual((oldest.state, two.position), ("active", 1))
+
+    def test_prefix_preference_stops_at_cancellation_failure_and_window(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for case in ("cancel", "failed", "fifth", "unrelated", "weighted", "no_hint"):
+            with self.subTest(case=case):
+                queue = FairAdmissionQueue(max_active=1)
+                running = queue.enqueue("a", prefix_key=b"A")
+                first = queue.enqueue("a", prefix_key=None if case == "no_hint" else b"B")
+                if case == "fifth":
+                    for _ in range(3):
+                        queue.enqueue("a", prefix_key=b"C")
+                match = queue.enqueue("b" if case == "unrelated" else "a", prefix_key=b"A",
+                                      cost=2 if case == "weighted" else 1)
+                if case == "cancel":
+                    self.assertTrue(match.cancel())
+                running.release(successful=case != "failed")
+                self.assertEqual(first.state, "active")
+                self.assertEqual(queue.snapshot()["prefix_promotions"], 0)
+
+    def test_parallel_queues_keep_dispatch_order_even_with_matching_prefixes(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        queue = FairAdmissionQueue(max_active=2)
+        active = queue.enqueue(prefix_key=b"A")
+        queue.enqueue(prefix_key=b"C")
+        first = queue.enqueue(prefix_key=b"B")
+        match = queue.enqueue(prefix_key=b"A")
+        active.release(successful=True)
+        self.assertEqual((first.state, match.position), ("active", 1))
+        self.assertEqual(queue.snapshot()["prefix_promotions"], 0)
+
+    def test_shared_prefix_scheduling_is_scoped_to_eligible_chat_requests(self):
+        from mlx_agent.jit_serve import ModelWorker
+
+        def enqueue(worker, instruction, text="user", *, chat=True, **options):
+            body = {"messages": [{"role": "system", "content": instruction},
+                                 {"role": "user", "content": text}], **options}
+            return worker.enqueue_inference({}, body, chat=chat, request_bytes=len(json.dumps(body)))
+
+        config = dict(local_path="/unused", runtime="mlx_lm")
+        for case in ("match", "off", "legacy", "tools", "template", "completion", "boundary", "large"):
+            with self.subTest(case=case):
+                cache = {"mib": 16, "scheduling": "serial"}
+                if case in ("off", "legacy"):
+                    cache = None if case == "off" else {"mib": 16}
+                    original = ModelWorker(dict(config, shared_prefix_cache=cache))
+                    self.assertEqual(original.admission_queue.max_active, 4)
+                    worker = ModelWorker(dict(config, max_active_requests=1, shared_prefix_cache=cache))
+                else:
+                    worker = ModelWorker(dict(config, shared_prefix_cache=cache))
+                self.assertEqual(worker.admission_queue.max_active, 1)
+                active = enqueue(worker, "repeated instruction")
+                first = enqueue(worker, "other")
+                options = {"tools": [{"type": "function"}]} if case == "tools" else {}
+                if case == "template":
+                    options["chat_template_kwargs"] = {"current_date": "different"}
+                if case == "boundary":
+                    options["messages"] = [{"role": "system", "content": "repeated instruction"}]
+                candidate = enqueue(worker, "repeated instruction", "z" * 300000 if case == "large" else "new",
+                                    chat=case != "completion", **options)
+                active.release(successful=True)
+                self.assertEqual((candidate if case == "match" else first).state, "active")
+                self.assertIsNone(candidate.payload)
+                self.assertNotIn("repeated instruction", json.dumps(worker.admission_queue.snapshot()))
+
     def test_immediate_admission_queueing_and_cap_rejection(self):
         from mlx_agent.admission_queue import FairAdmissionQueue, QueueFullError
 
@@ -645,7 +740,8 @@ class JitServeQueueTests(unittest.TestCase):
             "            self.send_header('Connection', 'close')\n"
             "            self.end_headers()\n"
             "            self.wfile.write(b'data: ' + json.dumps({'choices':[{'delta':{'content':'ok'}}]}).encode() + b'\\n\\n')\n"
-            "            self.wfile.write(b'data: ' + json.dumps({'choices':[],'usage':{'prompt_tokens':10,'completion_tokens':4}}).encode() + b'\\n\\n')\n"
+            "            usage = {'prompt_tokens':10,'completion_tokens':4,'prompt_tokens_details':{'cached_tokens':6}}\n"
+            "            self.wfile.write(b'data: ' + json.dumps({'choices':[],'usage':usage}).encode() + b'\\n\\n')\n"
             "            self.wfile.write(b'data: [DONE]\\n\\n')\n"
             "            self.wfile.flush()\n"
             "            return\n"
@@ -784,6 +880,8 @@ class JitServeQueueTests(unittest.TestCase):
             self.assertEqual(snap["queue"]["max_active"], 1)
             self.assertEqual(snap["queue"]["max_queued"], 2)
             last = snap["inference_telemetry"]["last_request"]
+            self.assertEqual((last["cached_tokens"], last["uncached_tokens"]), (6, 4))
+            self.assertEqual(snap["inference_telemetry"]["cache_hits"], 2)
             self.assertGreaterEqual(last["wait_seconds"], queued_seconds)
             self.assertGreaterEqual(last["first_token_seconds"], last["wait_seconds"])
             self.assertGreaterEqual(last["response_seconds"], last["first_token_seconds"])

@@ -256,6 +256,26 @@ class MemoryRegistry:
             row['reserved_bytes']=amount
             return dict(details,registry=self._summary(rows),allocation=dict(row))
 
+    def admit_resident(self, key, *, workspace_bytes=None):
+        """Check the shared budget before publishing a warm workspace reservation."""
+        if workspace_bytes is not None and not _bytes(workspace_bytes):
+            raise MemoryAdmissionError('memory_unknown', 'Invalid workspace estimate.')
+        with self._locked() as rows:
+            if workspace_bytes is not None:
+                row = self._own(rows, key)
+                if row['phase'] != 'resident' or 'execution_bytes' in row:
+                    raise MemoryAdmissionError('memory_owner_changed', 'The worker reservation changed.')
+                # One workspace per worker, including when several requests overlap.
+                # _locked publishes the proposed row only on successful exit.
+                row['reserved_bytes'] = workspace_bytes
+            budget = self._budget_status(rows)
+            if budget is not None and not budget.get('within_budget'):
+                raise MemoryAdmissionError('agent_memory_budget_exceeded',
+                    'The shared agent memory budget is unavailable or exhausted.',
+                    dict(budget.get('allocations', {}).get(key, {}), agent_budget=budget))
+            if workspace_bytes is not None:
+                return dict(registry=self._summary(rows), allocation=dict(row))
+
     def release(self,key):
         with self._locked() as rows:
             if key in rows:
@@ -458,15 +478,18 @@ class MemoryRegistry:
                 os.close(directory)
         return result
 
+    def _budget_status(self, rows):
+        try:
+            return self._agent_budget(rows)
+        except MemoryAdmissionError as error:
+            if error.code != 'memory_unknown':
+                raise
+            return {'status': 'unavailable', 'error': str(error), 'within_budget': False}
+
     def snapshot(self):
         with self._locked() as rows:
             result = self._summary(rows)
-            try:
-                budget = self._agent_budget(rows)
-            except MemoryAdmissionError as error:
-                if error.code != 'memory_unknown':
-                    raise
-                budget = {'status': 'unavailable', 'error': str(error), 'within_budget': False}
+            budget = self._budget_status(rows)
             if budget is not None:
                 result['agent_budget'] = budget
             return result

@@ -14,6 +14,7 @@ from .backends import (
     load_manifests,
     load_registries,
     lookup,
+    task_manifests,
 )
 from .inference_runner import InferenceError, RunnerContract, invoke
 
@@ -70,6 +71,7 @@ def plan_transcribe(model_path, audio_path, language=None, manifests=None, regis
                                   "Pass --frame-len 0.5, for example.")
         frame_len = float(frame_len)
     manifests = load_manifests() if manifests is None else manifests
+    manifests = task_manifests(manifests, "speech_to_text")
     registries = load_registries(manifests, root) if registries is None else registries
     backends = sorted({hit["backend"] for hit in lookup(model_type, manifests, registries) if hit["category"] == "speech_to_text"})
     if not backends:

@@ -47,6 +47,22 @@ class TaskServingTests(unittest.TestCase):
         self.registries = synthetic_registries(self.manifests, tuple(self.manifests))
         self.registries["mlx-embeddings"]["registry"] = with_ports(self.manifests["mlx-embeddings"]["registry"], self.manifests["mlx-embeddings"])
 
+    def test_task_response_uses_one_live_wait_estimate(self):
+        worker = task_serving.TaskModelWorker({
+            'local_path': str(self.model), 'task_state_dir': str(self.root / 'tasks'),
+            'worker_argv': [sys.executable], 'port': 0,
+        })
+        worker.admission_queue.enqueue()
+        ticket = worker.admission_queue.enqueue()
+        estimates = iter((1250, 2750))
+        worker.admission_queue._estimator = lambda **kwargs: next(estimates)
+        with patch.object(worker, 'record', return_value={'id': ticket.id}):
+            body, headers = worker.record_with_queue(ticket.id)
+        self.assertEqual(body['queue'], {'position': 1, 'depth': 1, 'estimated_wait_seconds': 1.25})
+        self.assertEqual(headers['X-MLX-Estimated-Wait-Ms'], '1250')
+        self.assertEqual(headers['X-MLX-Queue-Position'], '1')
+        self.assertEqual(headers['X-MLX-Active-Requests'], '1')
+
     def test_local_classifier_resolves_to_task_endpoint(self):
         runtime, python = resolve_serve_runtime(None, str(self.model), 'auto', load_recipes(),
             manifests=self.manifests, registries=self.registries, backend_root=self.root / 'backends')

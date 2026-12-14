@@ -72,7 +72,7 @@ class QueueTicket:
         self._queue = queue
         self.id = ticket_id
         self.caller = caller
-        self.cost = cost
+        self._cost = cost
         self.payload = payload
         self.enqueued_at = enqueued_at
         self.admitted_at = None
@@ -81,6 +81,19 @@ class QueueTicket:
         self.initial_position = 0
         self.initial_depth = 0
         self.initial_estimated_wait_ms = 0
+
+    @property
+    def cost(self):
+        return self._cost
+
+    @cost.setter
+    def cost(self, value):
+        cost = float(value)
+        if not math.isfinite(cost) or cost <= 0:
+            raise ValueError("cost must be a positive finite number.")
+        with self._queue._lock:
+            self._cost = cost
+            self._queue._positions = None
 
     @property
     def position(self):
@@ -128,7 +141,7 @@ class FairAdmissionQueue:
             raise ValueError("quantum must be a positive finite number.")
         self.max_active = max_active
         self.max_queued = max_queued
-        self.quantum = float(quantum)
+        self._quantum = float(quantum)
         self._estimator = estimator
         self._clock = clock
         self._track_admitted = bool(track_admitted)
@@ -137,6 +150,7 @@ class FairAdmissionQueue:
         self._active = {}
         self._queues = collections.OrderedDict()
         self._deficits = {}
+        self._positions = None
         self._tickets = {}
         self._admitted_queue = collections.deque()
         self._queued_count = 0
@@ -145,6 +159,18 @@ class FairAdmissionQueue:
         self._total_admitted = 0
         self._total_cancelled = 0
         self._total_rejected = 0
+
+    @property
+    def quantum(self):
+        return self._quantum
+
+    @quantum.setter
+    def quantum(self, value):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("quantum must be a positive finite number.")
+        with self._lock:
+            self._quantum = float(value)
+            self._positions = None
 
     @property
     def active_count(self):
@@ -187,31 +213,24 @@ class FairAdmissionQueue:
         return int(round((position / float(self.max_active)) * DEFAULT_WAIT_PER_SLOT_MS))
 
     def _drr_order_locked(self):
-        if not self._queued_count:
-            return []
-        queues = collections.OrderedDict(
-            (caller, collections.deque(items))
-            for caller, items in self._queues.items()
-            if items
-        )
-        deficits = {caller: self._deficits.get(caller, 0.0) for caller in queues}
-        order = []
-        while queues:
-            caller, items = next(iter(queues.items()))
-            head = items[0]
-            if deficits[caller] < head.cost:
-                deficits[caller] += self.quantum
-            if deficits[caller] >= head.cost:
-                ticket = items.popleft()
-                deficits[caller] -= ticket.cost
-                order.append(ticket)
-                if not items:
-                    del queues[caller]
-                    deficits.pop(caller, None)
-                elif deficits[caller] < items[0].cost:
-                    queues.move_to_end(caller)
-            else:
-                queues.move_to_end(caller)
+        """Simulate dispatch once for all queued tickets without spending deficits."""
+        # The lock keeps caller queues stable. Rotate cursors instead of copying them.
+        pending = collections.deque()
+        for caller, items in self._queues.items():
+            if items:
+                tickets = iter(items)
+                pending.append((tickets, next(tickets), self._deficits[caller]))
+        order = {}
+        while pending:
+            tickets, ticket, deficit = pending.popleft()
+            if deficit < ticket.cost:
+                deficit += self._quantum
+            while ticket is not None and deficit >= ticket.cost:
+                deficit -= ticket.cost
+                order[ticket] = len(order) + 1
+                ticket = next(tickets, None)
+            if ticket is not None:
+                pending.append((tickets, ticket, deficit))
         return order
 
     def _pop_drr_locked(self):
@@ -221,14 +240,15 @@ class FairAdmissionQueue:
                 del self._queues[caller]
                 self._deficits.pop(caller, None)
                 continue
-            head = items[0]
+            cost = items[0].cost
             deficit = self._deficits.get(caller, 0.0)
-            if deficit < head.cost:
-                deficit += self.quantum
-            if deficit >= head.cost:
+            if deficit < cost:
+                deficit += self._quantum
+            if deficit >= cost:
                 ticket = items.popleft()
-                deficit -= ticket.cost
+                deficit -= cost
                 self._queued_count -= 1
+                self._positions = None
                 if not items:
                     del self._queues[caller]
                     self._deficits.pop(caller, None)
@@ -244,10 +264,9 @@ class FairAdmissionQueue:
     def _position_locked(self, ticket):
         if ticket is None or ticket.state != "queued":
             return 0
-        for index, queued in enumerate(self._drr_order_locked(), start=1):
-            if queued is ticket:
-                return index
-        return 0
+        if self._positions is None:
+            self._positions = self._drr_order_locked()
+        return self._positions.get(ticket, 0)
 
     def _promote_locked(self):
         promoted = []
@@ -325,6 +344,7 @@ class FairAdmissionQueue:
                 self._deficits.setdefault(cleaned_caller, 0.0)
             queue.append(ticket)
             self._queued_count += 1
+            self._positions = None
             self._tickets[tid] = ticket
             self._total_enqueued += 1
             ticket.initial_position = self._position_locked(ticket)
@@ -424,6 +444,7 @@ class FairAdmissionQueue:
                     self._deficits.pop(ticket.caller, None)
             if removed:
                 self._queued_count -= 1
+                self._positions = None
             ticket.state = "cancelled"
             ticket.finished_at = self._clock()
             self._tickets.pop(ticket.id, None)
@@ -446,6 +467,7 @@ class FairAdmissionQueue:
                     cancelled.append(ticket)
             self._queues.clear()
             self._deficits.clear()
+            self._positions = None
             self._queued_count = 0
             self._cond.notify_all()
         return cancelled

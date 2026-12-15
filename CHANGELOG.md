@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Verify explicit positions, quantity ranks and handoffs with `generate_answers.py --mode selective --verify-choices`. Compare the same 64 questions with reordered options using the `choices` suite.
+
 ## 0.18.0 - 2026-12-15
 
 - Check arithmetic in `constrained` and `reasoned` answers with `generate_answers.py --verify-arithmetic`, and score it with the 96-question `verification` suite in `answer_quality.py`.

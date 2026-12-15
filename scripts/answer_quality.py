@@ -10,8 +10,9 @@ BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks"
 SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl",
           "verification": "verification-holdout.jsonl", "selection": "selection-holdout.jsonl",
           "choices": "choice-holdout.jsonl", "semantic": "semantic-holdout.jsonl",
-          "constraints": "constraint-holdout.jsonl"}
-CHOICE_SUITES = ("choices", "semantic", "constraints")
+          "constraints": "constraint-holdout.jsonl", "totals": "totals-holdout.jsonl"}
+VARIABLE_CHOICE_SUITES = ("constraints", "totals")
+CHOICE_SUITES = ("choices", "semantic", *VARIABLE_CHOICE_SUITES)
 ANSWER_LINE = re.compile(
     r"(?:(?:so|therefore),\s+)?(?:the )?(?:final )?answer(?::| is\b:?)\s*(.*)",
     re.IGNORECASE,
@@ -124,21 +125,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, default="short",
                         help="short (32, default), reasoning (80), verification (96), selection (48), "
-                             "choices (64), semantic (64) or constraints (80)")
+                             "choices (64), semantic (64), constraints (80) or totals (80)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
     parser.add_argument("--model-only", action="store_true",
                         help="score model_answer without credit for solver-only answers")
     parser.add_argument("--rotate-choices", action="store_true",
-                        help="move the first option to the end in choices, semantic or constraints exports")
+                        help="move the first option to the end for " + ", ".join(CHOICE_SUITES))
     parser.add_argument("--with-formats", action="store_true",
                         help="include choice sets or integer limits with holdout prompts")
     args = parser.parse_args()
     if args.model_only and not args.score:
         parser.error("--model-only requires --score")
     if args.rotate_choices and (not args.prompts or args.suite not in CHOICE_SUITES):
-        parser.error("--rotate-choices requires --prompts with --suite choices, semantic or constraints")
+        parser.error("--rotate-choices requires --prompts with one of " + ", ".join(CHOICE_SUITES))
     if args.with_formats and (not args.prompts or args.suite == "short"):
         parser.error("--with-formats requires --prompts and a holdout suite")
     try:
@@ -151,7 +152,7 @@ def main():
                 item = {"id": case["id"], "prompt": case["prompt"]}
                 if args.suite in CHOICE_SUITES:
                     item["prompt"], labels = choice_prompt(
-                        item["prompt"], args.rotate_choices, variable=args.suite == "constraints",
+                        item["prompt"], args.rotate_choices, variable=args.suite in VARIABLE_CHOICE_SUITES,
                     )
                     if args.with_formats:
                         item["choices"] = labels

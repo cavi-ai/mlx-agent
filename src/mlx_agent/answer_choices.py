@@ -168,35 +168,6 @@ class SemanticChoice:
         return self.proof, "matched" if prediction == self.proof else "corrected"
 
 
-def _scores(lines, query, names):
-    request = re.fullmatch(
-        r"Who (collected|found|scored|earned|gathered|counted|saved|has) the "
-        r"(?:([a-z]+) )?(most|fewest) ([a-z]+)", query,
-    )
-    if not request:
-        return None
-    verb, ordinal, direction, unit = request.groups()
-    ordinal = ordinal or "first"
-    if ordinal not in _ORDINALS[:len(names)] or len(lines) != len(names):
-        return None
-    values = {}
-    for line in lines:
-        item = re.fullmatch(rf"([A-Za-z]+) {verb} (0|[1-9][0-9]{{0,11}}) {unit}", line)
-        if not item or item[1] not in names or item[1] in values:
-            return None
-        values[item[1]] = int(item[2])
-    if len(set(values.values())) != len(names):
-        return None
-    # Show the unsorted inputs in source order, regardless of the requested rank.
-    table = "\n".join(f"{name} = {value}" for name, value in values.items())
-    descending = direction == "most"
-    order = "largest to smallest" if descending else "smallest to largest"
-    rank = _ORDINALS.index(ordinal)
-    prompt = (f"{unit.capitalize()} per person\n{table}\n"
-              f"Sort the people by count from {order}. Who is {ordinal} in the sorted list?")
-    return SemanticChoice("quantity", prompt, sorted(values, key=values.get, reverse=descending)[rank])
-
-
 def _events(lines, query, names):
     request = re.fullmatch(r"Who (arrived|finished|started|left|returned) ([a-z]+)", query)
     if not request or request[2] not in (*_ORDINALS[:len(names)], "last"):
@@ -334,7 +305,7 @@ def semantic_choice(question):
         if answer is not None:
             return SemanticChoice(order.kind, order.prompt, answer)
         return None
-    for parse in (_scores, _events, _transfers, _exclusions, _eligibility):
+    for parse in (_events, _transfers, _exclusions, _eligibility):
         result = parse(lines, query, names)
         if result is not None:
             return result

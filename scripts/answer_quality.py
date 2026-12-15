@@ -79,6 +79,26 @@ def score(cases, lines):
             "content_only_ids": sorted(content - exact), "truncated_ids": sorted(truncated)}
 
 
+def answer_format(category, prompt):
+    """Build the answer space from the question alone, without an answer key."""
+    if category in ("packing", "elapsed", "transfer", "units"):
+        return {"max_digits": 6}
+    if category == "ordering":
+        pairs = re.findall(r"(\w+) finished before (\w+)", prompt)
+        options = {name for pair in pairs for name in pair}
+    elif category == "lookup":
+        options = set(re.findall(r"locker \d+ contains (\w+)", prompt))
+    elif category == "filtering":
+        options = set(re.findall(r"(\w+) \d+", prompt.split(".")[0]))
+    elif category == "routing":
+        options = set(re.findall(r"(?:choose |and )(\w+)(?=\.| for a (?:silver|gold) badge)", prompt))
+    else:
+        raise ValueError("Unknown reasoning category.")
+    if len(options) != (3 if category == "routing" else 4):
+        raise ValueError("Could not extract all alternatives from the prompt.")
+    return {"choices": sorted(options)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, default="short",
@@ -86,7 +106,11 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
+    parser.add_argument("--with-formats", action="store_true",
+                        help="include choice sets or integer limits with reasoning prompts")
     args = parser.parse_args()
+    if args.with_formats and (not args.prompts or args.suite != "reasoning"):
+        parser.error("--with-formats requires --suite reasoning --prompts")
     try:
         questions = BENCHMARKS / SUITES[args.suite]
         cases = [json.loads(line) for line in questions.read_text(encoding="utf-8").splitlines()]
@@ -94,7 +118,10 @@ def main():
             raise ValueError("Expected questions with unique IDs.")
         if args.prompts:
             for case in cases:
-                print(json.dumps({"id": case["id"], "prompt": case["prompt"]}))
+                item = {"id": case["id"], "prompt": case["prompt"]}
+                if args.with_formats:
+                    item.update(answer_format(case["category"], case["prompt"]))
+                print(json.dumps(item))
         else:
             print(json.dumps(score(cases, sys.stdin), sort_keys=True))
     except (OSError, ValueError) as error:

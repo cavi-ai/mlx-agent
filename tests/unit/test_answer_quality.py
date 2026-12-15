@@ -19,6 +19,27 @@ def invoke(*options, answers=()):
 
 
 class AnswerQualityTests(unittest.TestCase):
+    def test_reasoning_formats_cover_every_alternative_without_exporting_keys(self):
+        cases = [json.loads(line) for line in (ROOT / "benchmarks/reasoning-holdout.jsonl").read_text().splitlines()]
+        export = invoke("--suite", "reasoning", "--prompts", "--with-formats")
+        self.assertEqual(export.returncode, 0, export.stderr)
+        rows = [json.loads(line) for line in export.stdout.splitlines()]
+        for case, row in zip(cases, rows, strict=True):
+            self.assertEqual(row.pop("id"), case["id"])
+            self.assertEqual(row.pop("prompt"), case["prompt"])
+            if case["expected"].isdigit():
+                self.assertEqual(row, {"max_digits": 6})
+                self.assertLessEqual(len(case["expected"]), row["max_digits"])
+            else:
+                self.assertEqual(set(row), {"choices"})
+                choices = row["choices"]
+                self.assertEqual(choices, sorted(set(choices)))
+                self.assertEqual(len(choices), 3 if case["category"] == "routing" else 4)
+                self.assertTrue(all(item in case["prompt"] for item in choices))
+                self.assertIn(case["expected"], choices)
+        self.assertEqual(invoke("--prompts", "--with-formats").returncode, 2)
+        self.assertEqual(invoke("--suite", "reasoning", "--score", "--with-formats").returncode, 2)
+
     def test_reasoning_suite_is_distinct_and_graded_by_id(self):
         cases = [json.loads(line) for line in (ROOT / "benchmarks/reasoning-holdout.jsonl").read_text().splitlines()]
         export = invoke("--suite", "reasoning", "--prompts")

@@ -49,9 +49,12 @@ python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx
 The gateway starts with automatic scheduling. With two distinct instructions
 in flight from one caller, a third may exceed the estimated cache budget.
 The gateway can then wait up to 5 ms for one of the next two requests to
-repeat an active instruction. A match switches that burst to adaptive pairs.
-This can move a repeat ahead of waiting work under the same bounded rules
-as adaptive scheduling. Choose automatic scheduling to preserve queue order.
+repeat an active instruction. A match switches that burst to pairs.
+When the queue head or the first repeat in a pair matches the request that
+just finished, it can take the free slot while the other request runs. The
+queue keeps the order of matching requests and the same limits on passing
+waiting work as adaptive scheduling. Choose automatic scheduling to
+preserve queue order.
 
 Pairs end when the next four eligible jobs show no further reuse, the queue
 drains or a competing caller needs service. A cancellation, failure or full

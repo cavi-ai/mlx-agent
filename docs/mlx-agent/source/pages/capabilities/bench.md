@@ -93,7 +93,7 @@ derives the alternatives from the question. Keep scoring keys out of the input.
 | Mode | Per-answer limit |
 |---|---|
 | `fixed` (default) | `--max-tokens` (default 128, range 1–512) |
-| `adaptive` | Up to 96 tokens for choices or 256 for integers, capped by `--max-tokens` |
+| `adaptive` | Up to 128 tokens for choices or 256 for integers, capped by `--max-tokens` |
 | `constrained` | Longest allowed answer plus one stop token. Rejects an insufficient ceiling before generation |
 
 Use `--mode adaptive --max-tokens 256` to allow the full integer budget.

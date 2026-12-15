@@ -21,7 +21,7 @@ class Question:
         if not self.choices and not self.max_digits:
             raise ValueError("Adaptive and constrained runs require choices or max_digits.")
         if mode == "adaptive":
-            return min(ceiling, 96 if self.choices else 256)
+            return min(ceiling, 128 if self.choices else 256)
         if mode != "constrained":
             raise ValueError("Unknown answer mode.")
         return ceiling

@@ -126,6 +126,23 @@ def worker_entry(runtime):
     return [str(python), str(launcher)]
 
 
+def _config_digest(path):
+    """Only small regular files are eligible for sharing a model-check verdict."""
+    from .gguf import MAX_CONFIG_BYTES
+
+    try:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONFIG_BYTES:
+                return None
+            data = stream.read(MAX_CONFIG_BYTES + 1)
+            if data and len(data) == info.st_size:
+                return hashlib.sha256(data).digest()
+    except OSError:
+        pass
+    return None
+
+
 def annotate_support(outputs, run=subprocess.run):
     """Add ``splash`` to each quantized MLX output: the family Splash's engine finds its config to describe, else its refusal.
 
@@ -140,11 +157,19 @@ def annotate_support(outputs, run=subprocess.run):
         return outputs
     if engine is None:
         return outputs
+    # This invocation checks config bytes with fixed flags, never model weights.
+    # A later scan may see a different runtime or config, so keep verdicts local.
+    verdicts = {}
     for output in outputs:
         if output.get("runtime") is not None or not isinstance(output.get("quantization"), dict):
             continue
+        config = Path(output["path"]) / "config.json"
+        digest = _config_digest(config)
+        if digest in verdicts:
+            output["splash"] = verdicts[digest].copy()
+            continue
         try:
-            result = run([str(engine), "model-check", "mlx-affine", "none", str(Path(output["path"]) / "config.json")],
+            result = run([str(engine), "model-check", "mlx-affine", "none", str(config)],
                          capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             return outputs
@@ -155,11 +180,18 @@ def annotate_support(outputs, run=subprocess.run):
                 family = json.loads(result.stdout)["family"]
             except (ValueError, TypeError, KeyError):
                 continue
-            if isinstance(family, str):
-                output["splash"] = {"family": family}
-            continue
-        refusals = [line[len("error: "):] for line in (result.stderr or "").splitlines() if line.startswith("error: ")]
-        output["splash"] = {"family": None, "reason": refusals[-1] if refusals else None}
+            if not isinstance(family, str):
+                continue
+            output["splash"] = {"family": family}
+        else:
+            refusals = [line[len("error: "):] for line in (result.stderr or "").splitlines() if line.startswith("error: ")]
+            reason = refusals[-1] if refusals else None
+            output["splash"] = {"family": None, "reason": reason}
+            # I/O errors and diagnostics naming one folder belong to that folder only.
+            if not reason or not reason.startswith("no supported model has this architecture") or str(config) in reason:
+                continue
+        if digest is not None and _config_digest(config) == digest:
+            verdicts[digest] = output["splash"]
     return outputs
 
 

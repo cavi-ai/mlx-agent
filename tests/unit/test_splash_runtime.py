@@ -552,6 +552,35 @@ class SplashServeTests(unittest.TestCase):
         with self.assertRaises(ServeError):
             recheck_bound_identity(config)
 
+    @patch("mlx_agent.splash_runtime._engine", return_value="engine")
+    @patch("mlx_agent.splash_runtime.installed_runtime")
+    def test_support_is_shared_by_config_within_one_scan_only(self, runtime, engine):
+        from mlx_agent.splash_runtime import annotate_support
+        items = []
+        for index, kind in enumerate(["one", "one", "two", "two", "three", "three"]):
+            folder = self.root / str(index)
+            folder.mkdir()
+            (folder / "config.json").write_text(json.dumps({"model_type": kind}))
+            items.append({"path": str(folder), "quantization": {}})
+        ok = Mock(returncode=0, stdout='{"family":"one"}')
+        rejected = Mock(returncode=70, stderr="error: no supported model has this architecture")
+        unreadable = Mock(returncode=70, stderr="error: cannot read this file")
+        run = Mock(side_effect=[ok, rejected, unreadable, ok])
+        annotate_support(items, run=run)
+        self.assertEqual(run.call_count, 4)
+        self.assertEqual(items[0]["splash"], items[1]["splash"])
+        self.assertIsNot(items[0]["splash"], items[1]["splash"])
+        self.assertEqual(items[2]["splash"], items[3]["splash"])
+        self.assertEqual(items[4]["splash"]["reason"], "cannot read this file")
+        self.assertEqual(items[5]["splash"]["family"], "one")
+
+        (self.root / "1/config.json").write_text('{"model_type":"new"}')
+        run = Mock(side_effect=[rejected, ok])
+        annotate_support(items[:2], run=run)
+        self.assertEqual(run.call_count, 2)
+        self.assertIsNone(items[0]["splash"]["family"])
+        self.assertEqual(items[1]["splash"]["family"], "one")
+
     def test_support_scan_skips_launcher_without_eligible_outputs(self):
         from mlx_agent.splash_runtime import annotate_support
         run = Mock(return_value=Mock(stdout="Splash 1.7.0", returncode=0))

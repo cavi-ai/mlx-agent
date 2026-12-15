@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from mlx_agent.bounded_answers import AnswerConstraint, Question, prepare, read_questions, review_decision
+from mlx_agent.bounded_answers import AnswerConstraint, Question, needs_review, prepare, read_questions
 
 
 class Characters:
@@ -47,11 +47,10 @@ class AnswerTests(unittest.TestCase):
             self.assertLessEqual(plan.limit, ceiling)
             self.assertGreater(plan.draft_limit, 0)
 
-    def test_review_only_revises_a_weak_prediction_with_strong_support(self):
-        self.assertEqual(review_decision("red", .6, "blue", .8), ("blue", "revised"))
-        self.assertEqual(review_decision("red", .6, "blue", .7), ("red", "unresolved"))
-        self.assertEqual(review_decision("red", .8, "blue", .9), ("red", "unresolved"))
-        self.assertEqual(review_decision("red", .4, "red", .4), ("red", "agreed"))
+    def test_review_checks_both_weak_predictions_and_unfinished_drafts(self):
+        self.assertFalse(needs_review(.8, False))
+        self.assertTrue(needs_review(.799, False))
+        self.assertTrue(needs_review(1.0, True))
 
     def test_only_selective_verified_arithmetic_can_skip_weights(self):
         script = Path(__file__).resolve().parents[2] / "scripts/generate_answers.py"
@@ -72,7 +71,16 @@ class AnswerTests(unittest.TestCase):
             row = json.loads(result.stdout)
             self.assertEqual((row["answer"], row["model_answer"], row["verification"]), ("0", "", "calculated"))
             self.assertEqual((row["input_tokens"], row["output_tokens"], row["requests"]), (0, 0, 0))
+            stock = dict(id="count", prompt="A bin holds 12 tokens. Each round 3 tokens are removed "
+                         "and 1 is added. How many tokens remain after 2 rounds?", max_digits=2)
+            tracked = run(*flags, "--verify-counts", extra=[stock])
+            self.assertEqual(tracked.returncode, 0, tracked.stderr)
+            zero, count = map(json.loads, tracked.stdout.splitlines())
+            self.assertEqual(zero, row)
+            self.assertEqual((count["answer"], count["model_answer"], count["verification"],
+                              count["state_steps"], count["requests"]), ("8", "", "counted", 2, 0))
             for invalid in (run("--mode", "selective"), run("--mode", "reasoned", "--verify-arithmetic"),
+                            run(*flags, extra=[stock]),
                             run(*flags, extra=[dict(id="fraction", prompt="5 / 3", max_digits=1)])):
                 self.assertEqual((invalid.returncode, invalid.stdout), (2, ""))
                 self.assertIn("local MLX snapshot", invalid.stderr)

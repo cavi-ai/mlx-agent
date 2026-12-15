@@ -174,6 +174,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.workflow,
         )
 
+    def test_pypi_receives_attested_files_from_trusted_publishing_only(self):
+        gitlab = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
+        for marker in ("aud: sigstore", "pypi_attestations sign", "aud: pypi", "twine upload --attestations"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, gitlab)
+        for workflow in (self.workflow, gitlab):
+            self.assertNotIn("PYPI_TOKEN", workflow)
+            self.assertNotIn("uv publish", workflow)
+
     def test_tagging_never_queues_an_unclaimable_job(self):
         apple = (ROOT / ".github" / "workflows" / "apple-silicon.yml").read_text(encoding="utf-8")
         self.assertIn("MLX_AGENT_LIVE_RUNTIME_HEALTH", apple)

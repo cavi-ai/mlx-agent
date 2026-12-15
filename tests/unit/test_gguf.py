@@ -7,8 +7,9 @@ from contextlib import redirect_stdout
 from os.path import relpath
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from mlx_agent import cli
+from mlx_agent import cli, gguf
 from mlx_agent.gguf import (
     GGUFError,
     describe_gguf,
@@ -539,6 +540,47 @@ class MLXDuplicateTests(unittest.TestCase):
         self.assertEqual(exact[0]["reclaimable_bytes"], sum(item.stat().st_size for item in copy.iterdir()))
         self.assertEqual(report["totals"]["reclaimable_bytes"], exact[0]["reclaimable_bytes"])
         self.assertTrue(exact[0]["group_id"].startswith("exact:mlx:"))
+
+    def test_inventory_shares_one_walk_but_counts_hidden_files_only_for_storage(self):
+        first = write_mlx_model(self.root / "one" / "Model-4bit")
+        second = write_mlx_model(self.root / "two" / "Model-4bit")
+        for location in (first, second):
+            (location / "data").mkdir()
+            (location / "data" / "tags").write_bytes(b"tags")
+        hidden = first / ".cache"
+        hidden.mkdir()
+        (hidden / "extra.safetensors").write_bytes(b"extra")
+        (hidden / "lost").symlink_to("missing")
+        with patch.object(gguf, "_model_files", wraps=gguf._model_files) as collect:
+            report = inventory([self.root])
+        self.assertCountEqual([call.args[0] for call in collect.call_args_list], [str(first), str(second)])
+        sizes = {item["path"]: item["bytes"] for item in report["outputs"]}
+        self.assertEqual(sizes[str(first)], sizes[str(second)] + 5)
+        self.assertEqual(len([g for g in report["duplicates"] if g["kind"] == "exact"]), 1)
+
+        # A newly broken visible cache link disqualifies this folder on the next scan.
+        (first / "data" / "lost").symlink_to("missing")
+        updated = inventory([self.root])
+        self.assertFalse([g for g in updated["duplicates"] if g["kind"] == "exact"])
+        self.assertEqual(sizes, {item["path"]: item["bytes"] for item in updated["outputs"]})
+
+    def test_inventory_preserves_parent_components_after_a_symlink(self):
+        child = self.root / "real" / "child"
+        child.mkdir(parents=True)
+        link = self.root / "alias"
+        link.symlink_to(child, target_is_directory=True)
+        model = write_mlx_model(child.parent / "models" / "Model-4bit")
+        direct = self.root / "direct"
+        write_mlx_model(direct / model.name)
+        configured = link / ".." / "models"
+
+        report = inventory([], [configured, direct])
+
+        expected = sum(file.stat().st_size for file in model.iterdir())
+        sizes = {item["path"]: item["bytes"] for item in report["outputs"]}
+        self.assertEqual(sizes[str(configured / model.name)], expected)
+        self.assertEqual(sizes[str(direct / model.name)], expected)
+        self.assertEqual(len([g for g in report["duplicates"] if g["kind"] == "exact"]), 1)
 
     def test_mlx_bit_widths_of_one_model_group_as_variant(self):
         write_mlx_model(self.root / "Mu-Model-MLX-4bit", bits=4, weights=b"four")

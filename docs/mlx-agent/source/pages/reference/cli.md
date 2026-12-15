@@ -34,7 +34,7 @@ python3 scripts/mlx-agent intake fetch --help
 | `intake fetch/status` | Review/download a model source; inspect job receipts. |
 | `intake port-analysis/port-plan` | Inspect architecture facts or draft guidance with a local model. |
 | `backend list/install/remove` | Inspect or manage optional dependencies. |
-| `convert scan` | Inventory GGUF files and candidate duplicates without deletion. |
+| `convert scan` | Inventory GGUF files and MLX folders. Storage, standalone assets and duplicate review share file identities for this scan. Quantized copies with identical configs can share a Splash architecture check. The next scan reads the folders and checks runtime support again. |
 | `convert start/status` | Quantize local checkpoints; inspect conversion jobs. |
 | `convert transcribe/separate/decide/generate/speak/music/describe/video/mesh` | Execute supported local inference tasks. |
 | `task capabilities/start/status/list/result/cancel/verify-model` | Manage durable local classification and media tasks. See [Durable inference tasks](../lifecycle/tasks.md). |

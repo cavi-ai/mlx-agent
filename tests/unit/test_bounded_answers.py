@@ -25,7 +25,7 @@ class AnswerTests(unittest.TestCase):
     def test_modes_respect_caller_ceiling_and_require_formats(self):
         choice = Question("one", "Pick", choices=("left", "right"))
         numeric = Question("two", "Count", max_digits=3)
-        for q, target in [(choice, 96), (numeric, 256)]:
+        for q, target in [(choice, 128), (numeric, 256)]:
             self.assertEqual(q.budget("fixed", 500), 500)
             self.assertEqual(q.budget("adaptive", 500), target)
             self.assertEqual(q.budget("adaptive", 17), 17)

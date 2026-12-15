@@ -10,6 +10,32 @@ The worker keeps up to 128 prefixes within the configured KV cache budget. It sk
 
 The supported runtime is MLX-LM 0.31.3 with MLX 0.32.0. The runtime and cache implementation must match the serving preview. Preview again after upgrading either one.
 
+### Choose concurrency from the incoming requests
+
+Use `--auto-prefix-scheduling` when some bursts repeat a system prompt and
+others use independent instructions. Include the flag in both the preview
+and the confirmed launch. Choose at most one scheduling flag. With none
+selected, the gateway uses the normal queue and concurrency limit.
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 256 --auto-prefix-scheduling --json
+```
+
+When one or two eligible requests from one caller are active, a repeat can
+wait briefly for its matching request to finish. The worker can then reuse
+the verified instruction tokens. Independent work keeps the configured
+parallelism. Automatic scheduling preserves caller turns and queue order.
+
+The gateway allows one hold per busy period and resets when idle. A new
+prefix, another caller, a full queue needing space, a failure, cancellation
+or the 250 ms deadline releases the hold. More repeats cannot extend it.
+If the leading generation takes longer, the next request can start before
+the prefix is available.
+
+Check `queue.prefix_scheduling` for the selected mode and `queue.prefix_holds`
+for the number of waits. Compare `inference_telemetry.cache_hits` and latency
+on the same workload. A hold alone does not establish cache reuse.
+
 ### Schedule one request at a time
 
 For queued work that alternates between more system prompts than the cache
@@ -20,8 +46,7 @@ Include both flags in the preview and the confirmed launch.
 python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 128 --serial-prefix-scheduling --json
 ```
 
-This option limits the endpoint to one active request. Omit it to keep the
-default parallelism and queue order. Compare time to first token and completed
+This option limits the endpoint to one active request. Compare time to first token and completed
 requests per second on your workload before choosing serial operation.
 
 After a successful request, the scheduler first selects the next caller by
@@ -39,8 +64,7 @@ before reusing any cache entry.
 
 Use `--adaptive-prefix-scheduling` for bursts that revisit several long system
 prompts. Include it with `--shared-prefix-cache-mib` in both the preview and
-confirmed launch. Choose either adaptive or serial scheduling. Omitting both
-keeps the default concurrency and queue order.
+confirmed launch.
 
 ```bash
 python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 256 --adaptive-prefix-scheduling --json

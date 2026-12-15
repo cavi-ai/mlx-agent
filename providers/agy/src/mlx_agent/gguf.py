@@ -1036,7 +1036,8 @@ def _model_files(directory, *, storage, compare):
             part.startswith(".") or part in _SKIP_DIRECTORIES for part in relative.split(os.sep)
         )
         for name in sorted(names):
-            path = os.path.normpath(os.path.join(folder, name))
+            # A parent component after a symlink must be resolved by the filesystem.
+            path = name if folder == "." else os.path.join(folder, name)
             try:
                 info = os.stat(path)
             except OSError:

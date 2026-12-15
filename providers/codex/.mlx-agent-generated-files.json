@@ -119,6 +119,7 @@
     "src/mlx_agent/admission_queue.py",
     "src/mlx_agent/adoption.py",
     "src/mlx_agent/allocator_cache.py",
+    "src/mlx_agent/answer_arithmetic.py",
     "src/mlx_agent/atomicio.py",
     "src/mlx_agent/backend_install.py",
     "src/mlx_agent/backend_runner.py",

@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from mlx_agent.answer_arithmetic import verify_arithmetic
 from mlx_agent.bounded_answers import generate, prepare, read_questions
 from mlx_agent.shared_prefix_cache import identity_here, supported
 
@@ -34,32 +35,37 @@ def run(args, questions):
     batch = []
     for question in questions:
         prepared = prepare(question, tokenizer, args.mode, args.max_tokens)
-        prompt, limit, _ = prepared
-        if not prompt or len(prompt) + limit > context:
-            raise ValueError("Prompt and answer must fit the model context.")
+        prepared.check_context(context)
         batch.append((question, prepared))
 
     if args.plan:
-        for question, (prompt, limit, _) in batch:
-            print(json.dumps({"id": question.id, "input_tokens": len(prompt), "limit": limit}))
+        for question, prepared in batch:
+            print(json.dumps({"id": question.id, **prepared.summary()}))
         return
 
     model, _ = load_model(path, model_config={"model_file": None})
     for question, prepared in batch:
         result = generate(model, tokenizer, question, prepared, args.sampling, args.seed)
+        if args.verify_arithmetic:
+            result["model_answer"] = result["answer"]
+            result["answer"], result["verification"] = verify_arithmetic(question, result["answer"])
         print(json.dumps(result), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-path", type=Path, required=True, help="local MLX snapshot directory")
-    parser.add_argument("--mode", choices=("fixed", "adaptive", "constrained"), default="fixed")
+    parser.add_argument("--mode", choices=("fixed", "adaptive", "constrained", "reasoned"), default="fixed")
+    parser.add_argument("--verify-arithmetic", action="store_true",
+                        help="check explicit integer expressions and retain the original model answer")
     parser.add_argument("--sampling", choices=("greedy", "qwen3"), default="greedy",
                         help="greedy or Qwen3 non-thinking sampling")
     parser.add_argument("--seed", type=int, default=42, help="base seed for sampling by question ID")
     parser.add_argument("--max-tokens", type=int, default=128, help="per-answer ceiling, 1–512")
     parser.add_argument("--plan", action="store_true", help="count tokens without loading weights")
     args = parser.parse_args()
+    if args.verify_arithmetic and args.mode not in ("constrained", "reasoned"):
+        parser.error("--verify-arithmetic requires --mode constrained or reasoned")
     try:
         questions = read_questions(iter(lambda: sys.stdin.readline(65537), ""))
         for question in questions:

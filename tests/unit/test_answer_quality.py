@@ -19,6 +19,25 @@ def invoke(*options, answers=()):
 
 
 class AnswerQualityTests(unittest.TestCase):
+    def test_content_accepts_markdown_labels_and_rejects_ambiguous_endings(self):
+        variants = {
+            "arithmetic-01": "Work shown above.\n**Final answer:** 76",
+            "arithmetic-02": "The answer is:\n\n**120.**",
+            "arithmetic-03": r"**Answer:** $\boxed{12}$",
+            "arithmetic-04": "Therefore, the answer is 48.",
+            "arithmetic-05": "One possible answer is 15:30.",
+            "logic-01": "Answer: Mei\nCorrection: Lena",
+            "logic-02": "**Answer:** NO or YES",
+            "logic-03": "I cannot tell.\n**NO**",
+        }
+        answers = [{"id": r["id"], "answer": variants.get(r["id"], r["expected"])} for r in CASES]
+        scored = invoke("--score", answers=answers)
+        self.assertEqual(scored.returncode, 0, scored.stderr)
+        report = json.loads(scored.stdout)
+        self.assertEqual(report["correct"], 24)
+        self.assertEqual(report["content_only_ids"], sorted(variants)[:4])
+        self.assertEqual(report["content"]["missed_ids"], sorted(variants)[4:])
+
     def test_content_recovers_final_values_without_searching_for_the_key(self):
         replies = {
             "reading-04": "Eli.",

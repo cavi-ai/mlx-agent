@@ -19,6 +19,25 @@ def invoke(*options, answers=()):
 
 
 class AnswerQualityTests(unittest.TestCase):
+    def test_reasoning_suite_is_distinct_and_graded_by_id(self):
+        cases = [json.loads(line) for line in (ROOT / "benchmarks/reasoning-holdout.jsonl").read_text().splitlines()]
+        export = invoke("--suite", "reasoning", "--prompts")
+        self.assertEqual(export.returncode, 0, export.stderr)
+        prompts = [json.loads(line) for line in export.stdout.splitlines()]
+        self.assertEqual(prompts, [{"id": row["id"], "prompt": row["prompt"]} for row in cases])
+        for key in ("id", "prompt"):
+            values = {row[key] for row in prompts}
+            self.assertEqual(len(values), 80)
+            self.assertTrue(values.isdisjoint(row[key] for row in CASES))
+        answers = [{"id": row["id"], "answer": row["expected"]} for row in reversed(cases)]
+        answers[0]["truncated"] = True
+        scored = invoke("--suite", "reasoning", "--score", answers=answers)
+        self.assertEqual(scored.returncode, 0, scored.stderr)
+        report = json.loads(scored.stdout)
+        self.assertEqual((report["correct"], report["content"]["correct"], report["total"]), (79, 79, 80))
+        self.assertEqual(report["missed_ids"], [answers[0]["id"]])
+        self.assertEqual(invoke("--score", answers=answers).returncode, 2)
+
     def test_content_accepts_markdown_labels_and_rejects_ambiguous_endings(self):
         variants = {
             "arithmetic-01": "Work shown above.\n**Final answer:** 76",

@@ -100,7 +100,7 @@ def plan_describe(model_path, prompt, image=None, video=None, max_tokens=256, te
     if not hits or not is_vision_type(model_type, manifests, registries):
         raise DescribeError(
             "not_vision_model", "No vision-language backend implements model_type {0!r} with a vision tower.".format(model_type),
-            "Describing media applies to converted vision-language models such as Qwen2.5-VL.",
+            "Describing media applies to converted vision-language models such as Qwen3-VL.",
         )
     manifest = manifests[hits[0]["backend"]]
     if not is_installed(manifest, root):
@@ -131,7 +131,7 @@ def _video_unsupported(plan, detail):
 
 def _not_vision_model(plan, detail):
     return ("The {0} backend has no image path for model_type {1!r}.".format(plan["backend"], plan["model_type"]),
-            "Describing media applies to converted vision-language models such as Qwen2.5-VL.")
+            "Describing media applies to converted vision-language models such as Qwen3-VL.")
 
 
 CONTRACT = RunnerContract(

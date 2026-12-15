@@ -42,6 +42,37 @@ class _Measurement:
 
 
 class BenchCliTests(unittest.TestCase):
+    def test_mlx_lm_default_measures_only_the_selected_repo(self):
+        primary = "mlx-community/Qwen3-0.6B-4bit"
+        for args, selected in (([], primary), (["--repo", "org/other"], "org/other")):
+            runtime = FakeStreamingRuntime(["org/other", primary], include_openai_usage=True)
+            with self.subTest(args=args), patch("mlx_agent.cli._bench_runtime_client", return_value=runtime):
+                code, text = run(["bench", "run", "--runtime", "mlx_lm", "--runs", "1", "--json"] + args)
+                self.assertEqual(code, 0, text)
+                self.assertEqual(json.loads(text)["data"]["measurement"]["repo"], selected)
+
+    def test_missing_primary_never_falls_back_to_another_model(self):
+        runtime = FakeStreamingRuntime(["org/other"])
+        with patch("mlx_agent.cli._bench_runtime_client", return_value=runtime):
+            code, text = run(["bench", "run", "--runtime", "mlx_lm", "--json"])
+        self.assertNotEqual(code, 0)
+        error = json.loads(text)["error"]
+        self.assertEqual(error["code"], "model_not_serving")
+        self.assertIn("mlx-community/Qwen3-0.6B-4bit", error["message"])
+        self.assertIn("--repo", error["remediation"])
+        self.assertEqual(runtime.calls, 0)
+
+    def test_missing_repo_for_other_runtimes_stops_before_inventory(self):
+        with patch("mlx_agent.cli._bench_runtime_client") as client:
+            for name in cli._BENCH_RUNTIMES:
+                if name == "mlx_lm":
+                    continue
+                with self.subTest(runtime=name):
+                    code, text = run(["bench", "run", "--runtime", name, "--json"])
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("--repo", json.loads(text)["error"]["message"])
+            client.assert_not_called()
+
     def test_real_host_inventory_contract_reaches_the_exported_chip(self):
         def sysctl(command, **kwargs):
             return "Apple M4" if command[-1] == "machdep.cpu.brand_string" else b"8589934592"

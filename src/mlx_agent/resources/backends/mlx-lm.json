@@ -115,8 +115,7 @@
         "kimi_k2": "deepseek_v3",
         "llava": "mistral3",
         "mistral": "llama",
-        "phi_msft": "phixtral",
-        "qwen2_5_vl": "qwen2_vl"
+        "phi_msft": "phixtral"
       }
     }
   }

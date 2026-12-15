@@ -54,20 +54,26 @@ def _calculate(tokens):
     return result
 
 
-def verify_arithmetic(question, answer):
-    """Return the answer and a status. Never infer an equation from prose or a draft."""
+def explicit_result(question):
+    """Return a format-safe result only for a complete explicit calculation."""
     if not question.max_digits or len(question.prompt) > 256:
-        return answer, "unchecked"
+        return None
     match = _REQUEST.fullmatch(question.prompt.strip())
     if not match:
-        return answer, "unchecked"
+        return None
     tokens = re.findall(r"[0-9]+|[()+*/-]", match[1])
     if len(tokens) > 63 or not any(t in _PRECEDENCE for t in tokens):
-        return answer, "unchecked"
+        return None
     try:
         value = str(_calculate(tokens))
     except ValueError:
-        return answer, "unchecked"
-    if not question.accepts(value):
+        return None
+    return value if question.accepts(value) else None
+
+
+def verify_arithmetic(question, answer):
+    """Return the answer and a status. Never infer an equation from prose or a draft."""
+    value = explicit_result(question)
+    if value is None:
         return answer, "unchecked"
     return value, "matched" if answer == value else "corrected"

@@ -96,9 +96,10 @@ alternatives from the question. Keep scoring keys out of the input.
 | `adaptive` | Up to 128 tokens for choices or 256 for integers, capped by `--max-tokens` |
 | `constrained` | Longest allowed answer plus one stop token. Rejects an insufficient ceiling before generation |
 | `reasoned` | Adaptive budget shared by a draft and a constrained final answer |
+| `selective` | Adaptive budget shared by a shorter draft, a constrained answer and an optional review |
 
 Use `--mode adaptive --max-tokens 256` to allow the full integer budget.
-The `constrained` and `reasoned` modes restrict the final answer. Supply 2–64 distinct
+The `constrained`, `reasoned` and `selective` modes restrict the final answer. Supply 2–64 distinct
 choices or a digit limit from 1 to 12 for an unsigned integer without leading
 zeros. A valid format can still contain the wrong answer.
 
@@ -133,7 +134,7 @@ Actual `input_tokens` and `output_tokens` include both requests.
 `draft_tokens` and `draft_truncated` describe the first stage without exposing
 draft text. Only the final generation sets `truncated`.
 
-`--verify-arithmetic` works with `constrained` and `reasoned`. It preserves
+For `constrained` and `reasoned`, `--verify-arithmetic` preserves
 `model_answer` and checks the entire question independently of the generated
 text. For example, `Calculate (12 + 3) * 4.` has the checked answer `60`.
 The checker accepts unsigned decimal operands, parentheses, `+`, `-`, `*`
@@ -145,6 +146,49 @@ the calculation replaces the prediction. For choices, prose, unsupported
 expressions or results outside the requested format, `unchecked` preserves
 the prediction. Compare category scores to see which gains came from the
 checker. `--model-only` requires a `model_answer` on every row.
+
+### Spend fewer tokens with selective reasoning
+
+The `selection` suite has 12 questions each on calculations, repeated
+changes, other word problems and choices. Compare both modes on the same IDs.
+
+```bash
+python3 scripts/answer_quality.py --suite selection --prompts --with-formats > questions.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode reasoned --max-tokens 256 --sampling qwen3 --verify-arithmetic < questions.jsonl > reasoned.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --max-tokens 256 --sampling qwen3 --verify-arithmetic --verify-counts < questions.jsonl > selective.jsonl
+python3 scripts/answer_quality.py --suite selection --score < reasoned.jsonl
+python3 scripts/answer_quality.py --suite selection --score < selective.jsonl
+```
+
+In `selective` mode, `--verify-arithmetic` solves supported explicit calculations
+before generation. These rows have `verification` set to `calculated`, zero model
+requests and an empty `model_answer`. They earn no credit under `--model-only`.
+An all-calculation batch can skip loading the tokenizer and weights. Omit
+both verification options to get a model answer for every question.
+
+For model requests the draft is capped at 80 tokens for choices or 128 for
+integers. A review slot is reserved only when two complete answers and at
+least 16 draft tokens fit. Use `--plan` to see `requests_max`,
+`input_tokens_max` and the combined output `limit`. Actual counts include
+every pass.
+
+The separate `--verify-counts` option evaluates a narrow form of repeated
+counting in selective mode. For example, `A bin holds 12 tokens. Each round
+3 tokens are removed and 1 is added. How many tokens remain after 2 rounds?`
+returns 8 with `verification` set to `counted`, `state_steps` set to 2 and an
+empty model prediction. Use one stock, two ordered changes per cycle, matching
+units and up to 32 cycles. Unsupported wording, an overdraw at any step or
+a result outside the answer format falls back to model generation.
+
+`first_confidence` is the lowest probability assigned to a selected token
+where the output format allowed more than one token. This score depends
+on the allowed alternatives and cannot establish correctness. Below 0.8,
+or after a truncated draft, the model can read the same draft again with a
+different cue and greedy decoding. The reviewer does not see the first answer.
+The original prediction stays in place even if the reviewer is more confident.
+Compare `first_answer`, `review_answer` and `review_confidence` when a review
+runs. The `review` field records `agreed`, `unresolved`,
+`not_needed` or `no_budget`.
 
 ## Workloads
 

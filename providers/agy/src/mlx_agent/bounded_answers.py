@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
+
+REVIEW_THRESHOLD = 0.8
 
 
 @dataclass(frozen=True)
@@ -19,8 +22,8 @@ class Question:
         if mode == "fixed":
             return ceiling
         if not self.choices and not self.max_digits:
-            raise ValueError("Adaptive, constrained and reasoned runs require choices or max_digits.")
-        if mode in ("adaptive", "reasoned"):
+            raise ValueError("This mode requires choices or max_digits.")
+        if mode in ("adaptive", "reasoned", "selective"):
             return min(ceiling, 128 if self.choices else 256)
         if mode != "constrained":
             raise ValueError("Unknown answer mode.")
@@ -143,15 +146,28 @@ class AnswerPlan:
     constraint: AnswerConstraint | None
     draft_limit: int = 0
     suffix: tuple[int, ...] = ()
+    selective: bool = False
+    review_suffix: tuple[int, ...] = ()
+
+    @property
+    def final_limit(self):
+        return self.constraint.limit if self.constraint else self.limit
 
     def check_context(self, context):
-        # The second call continues the first prompt, draft and final-answer cue.
-        if not self.prompt or len(self.prompt) + self.limit + len(self.suffix) > context:
+        # The two verdicts share a draft. Neither sees the other's tokens.
+        cue = max(len(self.suffix), len(self.review_suffix))
+        if not self.prompt or len(self.prompt) + self.draft_limit + cue + self.final_limit > context:
             raise ValueError("Prompt and answer must fit the model context.")
 
     def summary(self):
         if not self.draft_limit:
             return {"input_tokens": len(self.prompt), "limit": self.limit}
+        if self.selective:
+            calls = 3 if self.review_suffix else 2
+            inputs = (calls * len(self.prompt) + (calls - 1) * self.draft_limit
+                      + len(self.suffix) + len(self.review_suffix))
+            return {"requests_max": calls, "limit": self.limit, "draft_limit": self.draft_limit,
+                    "input_tokens_max": inputs}
         return {"requests": 2, "limit": self.limit, "draft_limit": self.draft_limit,
                 "input_tokens_max": 2 * len(self.prompt) + self.draft_limit + len(self.suffix)}
 
@@ -161,19 +177,30 @@ def prepare(question, tokenizer, mode, ceiling):
     constraint = None
     draft_limit = 0
     suffix = ()
+    selective = mode == "selective"
+    review_suffix = ()
     messages = [{"role": "user", "content": question.prompt}]
-    if mode in ("constrained", "reasoned"):
+    if mode in ("constrained", "reasoned", "selective"):
         constraint = AnswerConstraint(question, tokenizer)
         if constraint.limit > limit:
             raise ValueError("Budget cannot fit every valid answer and its stop token.")
-        if mode == "reasoned":
+        if mode in ("reasoned", "selective"):
             draft_limit = limit - constraint.limit
             if not draft_limit:
                 raise ValueError("Reserve at least one token for the draft.")
-            messages.insert(0, {"role": "system", "content": (
-                "Work out the question briefly. Include the relevant calculation or logic "
-                "and the result. The requested reply format applies to the final answer."
-            )})
+            instruction = ("Work out the question briefly. Include the relevant calculation or logic "
+                           "and the result. The requested reply format applies to the final answer.")
+            if selective:
+                draft_limit = min(draft_limit, 80 if question.choices else 128)
+                # Keep at least 16 draft tokens before reserving a review.
+                if 16 + 2 * constraint.limit <= limit:
+                    draft_limit = min(draft_limit, limit - 2 * constraint.limit)
+                    review_suffix = tuple(tokenizer.encode(
+                        "\n\nRecheck the question against the work above. Correct answer:\n",
+                        add_special_tokens=False,
+                    ))
+                limit = draft_limit + (2 if review_suffix else 1) * constraint.limit
+            messages.insert(0, {"role": "system", "content": instruction})
             suffix = tuple(tokenizer.encode("\n\nFinal answer:\n", add_special_tokens=False))
         else:
             limit = constraint.limit
@@ -182,10 +209,11 @@ def prepare(question, tokenizer, mode, ceiling):
     )
     if tokenizer.has_thinking and tokenizer.rfind_think_start(prompt) > tokenizer.rfind_think_end(prompt):
         raise ValueError("Chat template left thinking enabled.")
-    return AnswerPlan(prompt, limit, constraint, draft_limit, suffix)
+    return AnswerPlan(prompt, limit, constraint, draft_limit, suffix, selective=selective,
+                      review_suffix=review_suffix)
 
 
-def _sample(model, tokenizer, prompt, limit, constraint, sampling, seed, key):
+def _sample(model, tokenizer, prompt, limit, constraint, sampling, seed, key, *, measure=False):
     import mlx.core as mx
     from mlx_lm import stream_generate
     from mlx_lm.sample_utils import make_sampler
@@ -200,37 +228,70 @@ def _sample(model, tokenizer, prompt, limit, constraint, sampling, seed, key):
     else:
         raise ValueError("Unknown sampling policy.")
     pieces, tokens = [], []
+    weakest = 1.0
     step = None
     for step in stream_generate(model, tokenizer, prompt, max_tokens=limit, sampler=sampler,
                                 logits_processors=[constraint.processor()] if constraint else None):
         pieces.append(step.text)
+        # MLX-LM supplies log probabilities after the grammar mask and before
+        # sampling. A forced transition carries no information about the choice.
+        if measure and len(constraint.allowed(tuple(tokens))) > 1:
+            logp = step.logprobs[step.token].item()
+            weakest = min(weakest, math.exp(min(0.0, logp)) if math.isfinite(logp) else 0.0)
         tokens.append(step.token)
     if step is None or step.finish_reason not in ("stop", "length"):
         raise ValueError("Generation ended without a final result.")
     if step.prompt_tokens != len(prompt) or step.generation_tokens != len(tokens) or len(tokens) > limit:
         raise ValueError("Generation token counts did not match the request.")
-    return "".join(pieces), tokens, step.finish_reason == "length"
+    return "".join(pieces), tokens, step.finish_reason == "length", weakest
+
+
+def needs_review(confidence, draft_truncated):
+    """Use conditional likelihood to trigger review, never to override a prediction."""
+    return draft_truncated or confidence < REVIEW_THRESHOLD
 
 
 def generate(model, tokenizer, question, prepared, sampling, seed):
     prompt = prepared.prompt
     draft = []
     extra = {}
+    inputs = 0
     if prepared.draft_limit:
-        _, draft, cut = _sample(model, tokenizer, prompt, prepared.draft_limit, None,
-                                sampling, seed, "draft:" + question.id)
+        _, draft, cut, _ = _sample(model, tokenizer, prompt, prepared.draft_limit, None,
+                                   sampling, seed, "draft:" + question.id)
         # Continue in the same assistant turn. Never replay generated control tokens.
         special = set(tokenizer.all_special_ids) | set(tokenizer.eos_token_ids)
         end = next((i for i, token in enumerate(draft) if token in special), len(draft))
-        prompt = [*prompt, *draft[:end], *prepared.suffix]
+        inputs += len(prompt)
+        continuation = [*prompt, *draft[:end]]
+        prompt = [*continuation, *prepared.suffix]
         extra = {"requests": 2, "draft_tokens": len(draft), "draft_truncated": cut}
 
-    answer, tokens, truncated = _sample(
-        model, tokenizer, prompt, prepared.limit - prepared.draft_limit, prepared.constraint,
-        sampling, seed, question.id,
+    answer, tokens, truncated, confidence = _sample(
+        model, tokenizer, prompt, prepared.final_limit, prepared.constraint,
+        sampling, seed, question.id, measure=prepared.selective,
     )
     if prepared.constraint and (truncated or not question.accepts(answer)):
         raise ValueError("Generation did not complete a valid constrained answer.")
+    inputs += len(prompt)
+    outputs = len(tokens) + len(draft)
+    if prepared.selective:
+        extra.update(first_confidence=confidence, review="not_needed")
+        if needs_review(confidence, cut):
+            if prepared.review_suffix:
+                review_prompt = [*continuation, *prepared.review_suffix]
+                second, reviewed, incomplete, score = _sample(
+                    model, tokenizer, review_prompt, prepared.final_limit, prepared.constraint,
+                    "greedy", seed, question.id, measure=True,
+                )
+                if incomplete or not question.accepts(second):
+                    raise ValueError("Review did not complete a valid constrained answer.")
+                inputs += len(review_prompt)
+                outputs += len(reviewed)
+                extra.update(requests=3, first_answer=answer, review_answer=second,
+                             review_confidence=score)
+                extra["review"] = "agreed" if answer == second else "unresolved"
+            else:
+                extra["review"] = "no_budget"
     return {"id": question.id, "answer": answer, "truncated": truncated,
-            "input_tokens": len(prompt) + (len(prepared.prompt) if prepared.draft_limit else 0),
-            "output_tokens": len(tokens) + len(draft), "limit": prepared.limit, **extra}
+            "input_tokens": inputs, "output_tokens": outputs, "limit": prepared.limit, **extra}

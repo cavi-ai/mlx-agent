@@ -8,7 +8,7 @@ import sys
 
 BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks"
 SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl",
-          "verification": "verification-holdout.jsonl"}
+          "verification": "verification-holdout.jsonl", "selection": "selection-holdout.jsonl"}
 ANSWER_LINE = re.compile(
     r"(?:(?:so|therefore),\s+)?(?:the )?(?:final )?answer(?::| is\b:?)\s*(.*)",
     re.IGNORECASE,
@@ -83,7 +83,7 @@ def score(cases, lines, *, model_only=False):
 
 def answer_format(category, prompt):
     """Build the answer space from the question alone, without an answer key."""
-    if category in ("packing", "elapsed", "transfer", "units", "expression", "story"):
+    if category in ("packing", "elapsed", "transfer", "units", "expression", "story", "updates"):
         return {"max_digits": 6}
     if category == "choice":
         match = re.search(r"Reply with one of (\w+(?:, \w+){3})\.$", prompt)
@@ -107,19 +107,19 @@ def answer_format(category, prompt):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, default="short",
-                        help="short (32 questions, default), reasoning (80) or verification (96)")
+                        help="short (32 questions, default), reasoning (80), verification (96) or selection (48)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
     parser.add_argument("--model-only", action="store_true",
                         help="score model_answer before arithmetic verification")
     parser.add_argument("--with-formats", action="store_true",
-                        help="include choice sets or integer limits with reasoning or verification prompts")
+                        help="include choice sets or integer limits with holdout prompts")
     args = parser.parse_args()
     if args.model_only and not args.score:
         parser.error("--model-only requires --score")
     if args.with_formats and (not args.prompts or args.suite == "short"):
-        parser.error("--with-formats requires --prompts and the reasoning or verification suite")
+        parser.error("--with-formats requires --prompts and a holdout suite")
     try:
         questions = BENCHMARKS / SUITES[args.suite]
         cases = [json.loads(line) for line in questions.read_text(encoding="utf-8").splitlines()]

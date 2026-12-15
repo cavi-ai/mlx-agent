@@ -20,6 +20,34 @@ def invoke(*options, answers=()):
 
 
 class AnswerQualityTests(unittest.TestCase):
+    def test_selection_export_is_fresh_and_has_no_keys_or_calculated_answers(self):
+        def cases(name):
+            path = ROOT / "benchmarks" / (name + ".jsonl")
+            return list(map(json.loads, path.read_text().splitlines()))
+
+        fresh = cases("selection-holdout")
+        old = CASES + cases("reasoning-holdout") + cases("verification-holdout")
+        result = invoke("--suite", "selection", "--prompts", "--with-formats")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        items = list(map(json.loads, result.stdout.splitlines()))
+        for key in ("prompt", "id"):
+            values = {item[key] for item in items}
+            self.assertEqual(len(values), 48)
+            self.assertTrue(values.isdisjoint(row[key] for row in old))
+        answers = []
+        for item, row in zip(items, fresh, strict=True):
+            self.assertEqual(item.pop("id"), row["id"])
+            self.assertEqual(item.pop("prompt"), row["prompt"])
+            if row["category"] == "choice":
+                self.assertEqual(item, {"choices": ["ash", "birch", "oak", "pine"]})
+            else:
+                self.assertEqual(item, {"max_digits": 6})
+            answers.append({"id": row["id"], "answer": row["expected"],
+                            "model_answer": "" if row["category"] == "expression" else row["expected"]})
+        args = ("--suite", "selection", "--score")
+        self.assertEqual(json.loads(invoke(*args, answers=answers).stdout)["correct"], 48)
+        self.assertEqual(json.loads(invoke(*args, "--model-only", answers=answers).stdout)["correct"], 36)
+
     def test_equal_share_questions_have_no_remainder(self):
         path = ROOT / "benchmarks/verification-holdout.jsonl"
         shares = [r for r in map(json.loads, path.read_text().splitlines()) if "shared equally" in r["prompt"]]

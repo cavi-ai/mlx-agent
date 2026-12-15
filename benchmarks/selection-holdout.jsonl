@@ -1,0 +1,48 @@
+{"id":"new-expression-01","category":"expression","prompt":"Calculate 82 - 12 * 5. Reply with one integer.","expected":"22"}
+{"id":"new-expression-02","category":"expression","prompt":"Compute 138 + 42 / 6. Reply with one integer.","expected":"145"}
+{"id":"new-expression-03","category":"expression","prompt":"What is 906 / 3 + 14? Reply with one integer.","expected":"316"}
+{"id":"new-expression-04","category":"expression","prompt":"Calculate 28 * (9 + 7). Reply with one integer.","expected":"448"}
+{"id":"new-expression-05","category":"expression","prompt":"Evaluate (33 - 12) * 11. Reply with one integer.","expected":"231"}
+{"id":"new-expression-06","category":"expression","prompt":"Compute (91 + 29) / 15. Reply with one integer.","expected":"8"}
+{"id":"new-expression-07","category":"expression","prompt":"Evaluate 48 / 4 / 3. Reply with one integer.","expected":"4"}
+{"id":"new-expression-08","category":"expression","prompt":"What is 36 / 6 * 5? Reply with one integer.","expected":"30"}
+{"id":"new-expression-09","category":"expression","prompt":"Calculate 93 - 24 - 19. Reply with one integer.","expected":"50"}
+{"id":"new-expression-10","category":"expression","prompt":"Compute 6 * (12 - (3 + 2)). Reply with one integer.","expected":"42"}
+{"id":"new-expression-11","category":"expression","prompt":"Evaluate (16 + 28) * (81 / 9). Reply with one integer.","expected":"396"}
+{"id":"new-expression-12","category":"expression","prompt":"What is 4 * (24 / 6 - 4)? Reply with one integer.","expected":"0"}
+{"id":"new-updates-01","category":"updates","prompt":"A shuttle begins with 47 riders. At each station 8 riders exit and 3 enter. How many riders remain after 4 stations? Reply with one integer.","expected":"27"}
+{"id":"new-updates-02","category":"updates","prompt":"A shuttle begins with 13 riders. At each station 4 riders exit and 10 enter. How many riders remain after 6 stations? Reply with one integer.","expected":"49"}
+{"id":"new-updates-03","category":"updates","prompt":"A shuttle begins with 59 riders. At each station 6 riders exit and 1 enter. How many riders remain after 10 stations? Reply with one integer.","expected":"9"}
+{"id":"new-updates-04","category":"updates","prompt":"A warehouse starts with 28 crates. Every day 3 crates arrive and 8 crates leave. How many crates are left after 4 days? Reply with one integer.","expected":"8"}
+{"id":"new-updates-05","category":"updates","prompt":"A warehouse starts with 16 crates. Every day 8 crates arrive and 5 crates leave. How many crates are left after 9 days? Reply with one integer.","expected":"43"}
+{"id":"new-updates-06","category":"updates","prompt":"A warehouse starts with 45 crates. Every day 7 crates arrive and 7 crates leave. How many crates are left after 5 days? Reply with one integer.","expected":"45"}
+{"id":"new-updates-07","category":"updates","prompt":"A bin holds 85 tokens. Each round 15 tokens are removed and 5 are added. How many tokens remain after 8 rounds? Reply with one integer.","expected":"5"}
+{"id":"new-updates-08","category":"updates","prompt":"A bin holds 13 tokens. Each round 2 tokens are removed and 8 are added. How many tokens remain after 5 rounds? Reply with one integer.","expected":"43"}
+{"id":"new-updates-09","category":"updates","prompt":"A bin holds 52 tokens. Each round 9 tokens are removed and 4 are added. How many tokens remain after 6 rounds? Reply with one integer.","expected":"22"}
+{"id":"new-updates-10","category":"updates","prompt":"A club has 35 members. During each week 3 members join and 6 leave. How many members are there after 4 weeks? Reply with one integer.","expected":"23"}
+{"id":"new-updates-11","category":"updates","prompt":"A club has 12 members. During each week 9 members join and 4 leave. How many members are there after 5 weeks? Reply with one integer.","expected":"37"}
+{"id":"new-updates-12","category":"updates","prompt":"A club has 41 members. During each week 5 members join and 8 leave. How many members are there after 7 weeks? Reply with one integer.","expected":"20"}
+{"id":"new-story-01","category":"story","prompt":"A garage starts with 30 bikes. On the first day 9 bikes arrive. Then 3 bikes leave each day for 7 more days. How many bikes are left? Reply with one integer.","expected":"18"}
+{"id":"new-story-02","category":"story","prompt":"A garage starts with 25 bikes. On the first day 8 bikes arrive. Then 4 bikes leave each day for 5 more days. How many bikes are left? Reply with one integer.","expected":"13"}
+{"id":"new-story-03","category":"story","prompt":"A garage starts with 45 bikes. On the first day 11 bikes arrive. Then 6 bikes leave each day for 8 more days. How many bikes are left? Reply with one integer.","expected":"8"}
+{"id":"new-story-04","category":"story","prompt":"A bakery splits 45 rolls evenly among 5 trays. Each tray also gets 9 buns. How many baked items are on one tray? Reply with one integer.","expected":"18"}
+{"id":"new-story-05","category":"story","prompt":"A bakery splits 56 rolls evenly among 7 trays. Each tray also gets 6 buns. How many baked items are on one tray? Reply with one integer.","expected":"14"}
+{"id":"new-story-06","category":"story","prompt":"A bakery splits 108 rolls evenly among 9 trays. Each tray also gets 12 buns. How many baked items are on one tray? Reply with one integer.","expected":"24"}
+{"id":"new-story-07","category":"story","prompt":"A booth collects 37 coins before noon and 14 more in the afternoon. It spends 2 coins per ticket on 6 tickets. How many coins are left? Reply with one integer.","expected":"39"}
+{"id":"new-story-08","category":"story","prompt":"A booth collects 52 coins before noon and 16 more in the afternoon. It spends 3 coins per ticket on 6 tickets. How many coins are left? Reply with one integer.","expected":"50"}
+{"id":"new-story-09","category":"story","prompt":"A booth collects 98 coins before noon and 21 more in the afternoon. It spends 5 coins per ticket on 6 tickets. How many coins are left? Reply with one integer.","expected":"89"}
+{"id":"new-story-10","category":"story","prompt":"A printer makes 9 pages per minute for 7 minutes. Only 4 pages are discarded. How many usable pages remain? Reply with one integer.","expected":"59"}
+{"id":"new-story-11","category":"story","prompt":"A printer makes 11 pages per minute for 4 minutes. Only 9 pages are discarded. How many usable pages remain? Reply with one integer.","expected":"35"}
+{"id":"new-story-12","category":"story","prompt":"A printer makes 8 pages per minute for 6 minutes. Only 13 pages are discarded. How many usable pages remain? Reply with one integer.","expected":"35"}
+{"id":"new-choice-01","category":"choice","prompt":"The pine card is under the oak card. The birch card is under the ash card. The ash card is under the pine card. Which card is second from the top? Reply with one of ash, birch, oak, pine.","expected":"pine"}
+{"id":"new-choice-02","category":"choice","prompt":"The ash card is under the birch card. The oak card is under the pine card. The pine card is under the ash card. Which card is second from the top? Reply with one of ash, birch, oak, pine.","expected":"ash"}
+{"id":"new-choice-03","category":"choice","prompt":"The oak card is under the pine card. The ash card is under the birch card. The birch card is under the oak card. Which card is second from the top? Reply with one of ash, birch, oak, pine.","expected":"oak"}
+{"id":"new-choice-04","category":"choice","prompt":"The birch card is under the ash card. The pine card is under the oak card. The oak card is under the birch card. Which card is second from the top? Reply with one of ash, birch, oak, pine.","expected":"birch"}
+{"id":"new-choice-05","category":"choice","prompt":"The ash jar has 29 stones, the pine jar has 11, the birch jar has 14 and the oak jar has 19. Which jar has the second fewest stones? Reply with one of ash, birch, oak, pine.","expected":"birch"}
+{"id":"new-choice-06","category":"choice","prompt":"The pine jar has 29 stones, the ash jar has 11, the oak jar has 14 and the birch jar has 19. Which jar has the second fewest stones? Reply with one of ash, birch, oak, pine.","expected":"oak"}
+{"id":"new-choice-07","category":"choice","prompt":"The birch jar has 29 stones, the oak jar has 11, the ash jar has 14 and the pine jar has 19. Which jar has the second fewest stones? Reply with one of ash, birch, oak, pine.","expected":"ash"}
+{"id":"new-choice-08","category":"choice","prompt":"The oak jar has 29 stones, the birch jar has 11, the pine jar has 14 and the ash jar has 19. Which jar has the second fewest stones? Reply with one of ash, birch, oak, pine.","expected":"pine"}
+{"id":"new-choice-09","category":"choice","prompt":"A pass travels from pine to oak, then to ash, then to birch. Who held the pass immediately before ash? Reply with one of ash, birch, oak, pine.","expected":"oak"}
+{"id":"new-choice-10","category":"choice","prompt":"A pass travels from ash to birch, then to oak, then to pine. Who held the pass immediately before oak? Reply with one of ash, birch, oak, pine.","expected":"birch"}
+{"id":"new-choice-11","category":"choice","prompt":"A pass travels from birch to pine, then to ash, then to oak. Who held the pass immediately before ash? Reply with one of ash, birch, oak, pine.","expected":"pine"}
+{"id":"new-choice-12","category":"choice","prompt":"A pass travels from oak to ash, then to pine, then to birch. Who held the pass immediately before pine? Reply with one of ash, birch, oak, pine.","expected":"ash"}

@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from mlx_agent.bounded_answers import AnswerConstraint, Question, prepare, read_questions
+from mlx_agent.bounded_answers import AnswerConstraint, Question, prepare, read_questions, review_decision
 
 
 class Characters:
@@ -28,6 +28,55 @@ class Characters:
 
 
 class AnswerTests(unittest.TestCase):
+    def test_selective_plan_counts_repeated_context_and_reserves_each_verdict(self):
+        q = Question("one", "Pick one", choices=("blue", "red"))
+        plan = prepare(q, Characters(), "selective", 256)
+        self.assertEqual((plan.draft_limit, plan.final_limit, plan.limit), (80, 5, 90))
+        self.assertEqual(plan.summary()["requests_max"], 3)
+        inputs = 3 * len(plan.prompt) + 160 + len(plan.suffix) + len(plan.review_suffix)
+        self.assertEqual(plan.summary()["input_tokens_max"], inputs)
+        longest = len(plan.prompt) + 80 + max(len(plan.suffix), len(plan.review_suffix)) + 5
+        plan.check_context(longest)
+        with self.assertRaisesRegex(ValueError, "context"):
+            plan.check_context(longest - 1)
+        for ceiling in range(6, 129):
+            plan = prepare(q, Characters(), "selective", ceiling)
+            calls = plan.summary()["requests_max"]
+            self.assertEqual(calls, 2 if ceiling < 26 else 3)
+            self.assertEqual(plan.limit, plan.draft_limit + (calls - 1) * plan.final_limit)
+            self.assertLessEqual(plan.limit, ceiling)
+            self.assertGreater(plan.draft_limit, 0)
+
+    def test_review_only_revises_a_weak_prediction_with_strong_support(self):
+        self.assertEqual(review_decision("red", .6, "blue", .8), ("blue", "revised"))
+        self.assertEqual(review_decision("red", .6, "blue", .7), ("red", "unresolved"))
+        self.assertEqual(review_decision("red", .8, "blue", .9), ("red", "unresolved"))
+        self.assertEqual(review_decision("red", .4, "red", .4), ("red", "agreed"))
+
+    def test_only_selective_verified_arithmetic_can_skip_weights(self):
+        script = Path(__file__).resolve().parents[2] / "scripts/generate_answers.py"
+        with tempfile.TemporaryDirectory() as empty:
+            def run(*options, extra=()):
+                rows = [dict(id="zero", prompt="14 - 14", max_digits=1), *extra]
+                return subprocess.run(
+                    [sys.executable, "-I", str(script), "--model-path", empty, *options],
+                    input="".join(json.dumps(row) + "\n" for row in rows),
+                    text=True, capture_output=True, timeout=10,
+                )
+            flags = ("--mode", "selective", "--verify-arithmetic")
+            plan = run(*flags, "--plan")
+            self.assertEqual(json.loads(plan.stdout),
+                             {"id": "zero", "limit": 0, "input_tokens_max": 0, "requests_max": 0})
+            result = run(*flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            row = json.loads(result.stdout)
+            self.assertEqual((row["answer"], row["model_answer"], row["verification"]), ("0", "", "calculated"))
+            self.assertEqual((row["input_tokens"], row["output_tokens"], row["requests"]), (0, 0, 0))
+            for invalid in (run("--mode", "selective"), run("--mode", "reasoned", "--verify-arithmetic"),
+                            run(*flags, extra=[dict(id="fraction", prompt="5 / 3", max_digits=1)])):
+                self.assertEqual((invalid.returncode, invalid.stdout), (2, ""))
+                self.assertIn("local MLX snapshot", invalid.stderr)
+
     def test_reasoned_plan_budgets_both_calls_and_reserves_the_longest_answer(self):
         for q, limit, final in [
             (Question("a", "Pick", choices=("yes", "maybe")), 128, 6),
@@ -55,7 +104,7 @@ class AnswerTests(unittest.TestCase):
             self.assertEqual(q.budget("adaptive", 17), 17)
             with self.assertRaisesRegex(ValueError, "stop token"):
                 prepare(q, Characters(), "constrained", 3)
-        for mode in ("adaptive", "constrained", "reasoned"):
+        for mode in ("adaptive", "constrained", "reasoned", "selective"):
             with self.assertRaisesRegex(ValueError, "choices"):
                 Question("three", "Explain").budget(mode, 128)
 

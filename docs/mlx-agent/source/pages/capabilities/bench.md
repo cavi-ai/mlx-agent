@@ -96,9 +96,10 @@ alternatives from the question. Keep scoring keys out of the input.
 | `adaptive` | Up to 128 tokens for choices or 256 for integers, capped by `--max-tokens` |
 | `constrained` | Longest allowed answer plus one stop token. Rejects an insufficient ceiling before generation |
 | `reasoned` | Adaptive budget shared by a draft and a constrained final answer |
+| `selective` | Adaptive budget shared by a shorter draft, a constrained answer and an optional review |
 
 Use `--mode adaptive --max-tokens 256` to allow the full integer budget.
-The `constrained` and `reasoned` modes restrict the final answer. Supply 2–64 distinct
+The `constrained`, `reasoned` and `selective` modes restrict the final answer. Supply 2–64 distinct
 choices or a digit limit from 1 to 12 for an unsigned integer without leading
 zeros. A valid format can still contain the wrong answer.
 
@@ -133,7 +134,7 @@ Actual `input_tokens` and `output_tokens` include both requests.
 `draft_tokens` and `draft_truncated` describe the first stage without exposing
 draft text. Only the final generation sets `truncated`.
 
-`--verify-arithmetic` works with `constrained` and `reasoned`. It preserves
+For `constrained` and `reasoned`, `--verify-arithmetic` preserves
 `model_answer` and checks the entire question independently of the generated
 text. For example, `Calculate (12 + 3) * 4.` has the checked answer `60`.
 The checker accepts unsigned decimal operands, parentheses, `+`, `-`, `*`
@@ -145,6 +146,51 @@ the calculation replaces the prediction. For choices, prose, unsupported
 expressions or results outside the requested format, `unchecked` preserves
 the prediction. Compare category scores to see which gains came from the
 checker. `--model-only` requires a `model_answer` on every row.
+
+### Spend fewer tokens with selective reasoning
+
+The `selection` suite has 12 questions each on calculations, repeated
+changes, other word problems and choices. Compare both modes on the same IDs.
+
+```bash
+python3 scripts/answer_quality.py --suite selection --prompts --with-formats > questions.jsonl
+for mode in reasoned selective
+do
+  python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode "$mode" --max-tokens 256 --sampling qwen3 --verify-arithmetic < questions.jsonl > "$mode.jsonl"
+  python3 scripts/answer_quality.py --suite selection --score < "$mode.jsonl"
+done
+```
+
+In `selective` mode, `--verify-arithmetic` solves supported explicit calculations
+before generation. These rows have `verification` set to `calculated`, zero model
+requests and an empty `model_answer`. They earn no credit under `--model-only`.
+An all-calculation batch can skip loading the tokenizer and weights. Leave off
+`--verify-arithmetic` to get a model answer for every question.
+
+For model requests the draft is capped at 80 tokens for choices or 128 for
+integers. A review slot is reserved only when two complete answers and at
+least 16 draft tokens fit. Use `--plan` to see `requests_max`,
+`input_tokens_max` and the combined output `limit`. Actual counts include
+every pass.
+
+For a single stock with two changes per cycle, the draft may receive
+running balances as a hint. For example, a bin holds 12 tokens. Each round
+3 tokens are removed and 1 is added. After two rounds the count is 8.
+Use matching plural units and a question such as
+`How many tokens remain after 2 rounds?` The tracker supports up to 32
+cycles and discards the hint if an intermediate count goes negative.
+`state_steps` reports how many cycles contributed context. Prose answers
+stay `unchecked`.
+
+`first_confidence` is the lowest probability assigned to a selected token
+where the output format allowed more than one token. This score depends
+on the allowed alternatives and cannot establish correctness. Below 0.8,
+or after a truncated draft, the model can read the same draft again with a
+different cue and greedy decoding. The reviewer does not see the first answer.
+The review replaces a weak answer only if the second score reaches 0.8.
+Compare `first_answer`, `review_answer` and `review_confidence` when a review
+runs. The `review` field records `agreed`, `revised`, `unresolved`,
+`not_needed` or `no_budget`.
 
 ## Workloads
 

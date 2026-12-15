@@ -126,6 +126,8 @@ class CommandArgumentGrammarTests(unittest.TestCase):
             self.assertRefused("wire", raw, message)
 
     def test_bench_run_and_aggregate(self):
+        self.assertAccepted("bench", "run --runtime mlx_lm --json",
+                            ["bench", "run", "--runtime", "mlx_lm", "--json"])
         self.assertAccepted(
             "bench", "run --repo org/model --runtime mlx_lm --role coding --runs 3 --gen-tokens 128 --timeout 30.5 --export out.json --json",
             ["bench", "run", "--repo", "org/model", "--runtime", "mlx_lm", "--role", "coding", "--runs", "3",
@@ -147,7 +149,8 @@ class CommandArgumentGrammarTests(unittest.TestCase):
         cases = (
             ("", "Bench requires the run, aggregate or coding action"),
             ("run --repo org/model", "Bench run requires --runtime"),
-            ("run --runtime mlx_lm", "Bench run requires --repo"),
+            ("run --runtime ollama", "Bench run requires --repo"),
+            ("run --runtime mlx-vlm --export mlx_lm", "Bench run requires --repo"),
             ("run --repo org/model --runtime vllm", "invalid runtime value"),
             ("run --repo org/model --runtime mlx_lm --runs 11", "runs must be between 1 and 10"),
             ("run --repo org/model --repo org/other --runtime mlx_lm", "duplicate flag: --repo"),

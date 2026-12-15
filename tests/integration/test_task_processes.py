@@ -177,7 +177,7 @@ class TaskProcessTests(unittest.TestCase):
         model_type = {"classification": "laya", "music_generation": "minimax_music3",
                       "transcribe": "whisper", "source_separation": "mel_band_roformer", "speak": "kokoro",
                       "image_generation": "qwen_image_21",
-                      "image_understanding": "qwen2_5_vl", "video_understanding": "qwen2_5_vl",
+                      "image_understanding": "qwen3_vl", "video_understanding": "qwen3_vl",
                       "video_generation": "t2v"}[kind]
         (self.model / "config.json").write_text(json.dumps({"model_type": model_type, "fixture_behavior": behavior}))
         (self.model / "tokenizer.json").write_text("{}")

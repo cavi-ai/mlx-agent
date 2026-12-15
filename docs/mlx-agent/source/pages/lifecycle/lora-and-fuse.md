@@ -68,15 +68,12 @@ the completion tokens and also works with chat rows ending in a nonempty
 assistant answer.
 
 ```bash
-mlx-agent lora inspect --repo mlx-community/Qwen2.5-0.5B-Instruct-4bit --data ./labels --batch-size 1 --mask-prompt
-mlx-agent lora start --repo mlx-community/Qwen2.5-0.5B-Instruct-4bit --data ./labels --batch-size 1 --mask-prompt
-mlx-agent lora start --repo mlx-community/Qwen2.5-0.5B-Instruct-4bit --data ./labels --batch-size 1 --mask-prompt --confirm --preview-hash <hash>
+mlx-agent lora inspect --repo mlx-community/Qwen3-0.6B-4bit --data ./labels --batch-size 1 --mask-prompt
+mlx-agent lora start --repo mlx-community/Qwen3-0.6B-4bit --data ./labels --batch-size 1 --mask-prompt
+mlx-agent lora start --repo mlx-community/Qwen3-0.6B-4bit --data ./labels --batch-size 1 --mask-prompt --confirm --preview-hash <hash>
 ```
 
-For a first comparison, try Qwen2.5 Instruct at
-[0.5B](https://huggingface.co/mlx-community/Qwen2.5-0.5B-Instruct-4bit),
-[1.5B](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct), or
-[7B](https://huggingface.co/mlx-community/Qwen2.5-7B-Instruct-4bit).
+Start with [Qwen3-0.6B in 4-bit precision](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit).
 Use the same held-out split and instructions for each candidate and its base
 model. Include a majority-label baseline and report per-label recall, macro F1,
 and missing or out-of-label answers along with accuracy. Keep that held-out

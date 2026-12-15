@@ -38,8 +38,10 @@ missing, duplicate or unknown IDs.
 
 The top-level totals, categories and missed IDs use exact matches after
 trimming outer whitespace. The `content` section scores the answer value
-separately. It accepts a standalone value or a final line labeled `Answer:`
-or `Final answer:`. It ignores letter case, a trailing period and one pair
+separately. It accepts a standalone value or a final value introduced by
+`Answer:`, `Final answer:` or `The answer is`. A bold label and a line break
+after the label are allowed. A simple LaTeX box around a value is allowed.
+The scorer ignores letter case, a trailing period and one pair
 of double quotes, backticks or Markdown bold markers. The scorer never
 searches the explanation for a matching word or number.
 

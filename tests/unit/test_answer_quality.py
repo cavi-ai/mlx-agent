@@ -21,9 +21,16 @@ def invoke(*options, answers=()):
 
 class AnswerQualityTests(unittest.TestCase):
     def test_choice_rotation_preserves_questions_and_changes_every_option_position(self):
-        path = ROOT / "benchmarks/choice-holdout.jsonl"
+        self.check_rotation("choices", "choice-holdout.jsonl", {"position", "quantity", "handoff", "other"})
+
+    def test_semantic_export_keeps_the_same_keys_and_balances_every_position(self):
+        self.check_rotation("semantic", "semantic-holdout.jsonl",
+                            {"quantity", "event", "transfer", "exclusion", "other"})
+
+    def check_rotation(self, suite, filename, categories):
+        path = ROOT / "benchmarks" / filename
         cases = list(map(json.loads, path.read_text().splitlines()))
-        args = ("--suite", "choices", "--prompts", "--with-formats")
+        args = ("--suite", suite, "--prompts", "--with-formats")
         original = invoke(*args)
         rotated = invoke(*args, "--rotate-choices")
         self.assertEqual(original.returncode, 0, original.stderr)
@@ -45,11 +52,11 @@ class AnswerQualityTests(unittest.TestCase):
             self.assertEqual(after, dict(id=case["id"], prompt=text + " Reply with one of " + ", ".join(moved) + ".",
                                          choices=moved))
             slots.setdefault(case["category"], []).append(labels.index(case["expected"]))
-        self.assertEqual(len(slots), 4)
-        for group in slots.values():
-            self.assertEqual(sorted(group), sorted(list(range(4)) * 4))
-        self.assertEqual(invoke("--prompts", "--rotate-choices").returncode, 2)
-        self.assertEqual(invoke("--suite", "choices", "--score", "--rotate-choices").returncode, 2)
+        self.assertEqual(set(slots), categories)
+        for category, group in slots.items():
+            repetitions = 4 if suite == "choices" or category == "other" else 3
+            self.assertEqual(sorted(group), sorted(list(range(4)) * repetitions))
+        self.assertEqual(invoke("--suite", suite, "--score", "--rotate-choices").returncode, 2)
 
     def test_selection_export_is_fresh_and_has_no_keys_or_calculated_answers(self):
         def cases(name):
@@ -140,6 +147,7 @@ class AnswerQualityTests(unittest.TestCase):
                 self.assertTrue(all(item in case["prompt"] for item in choices))
                 self.assertIn(case["expected"], choices)
         self.assertEqual(invoke("--prompts", "--with-formats").returncode, 2)
+        self.assertEqual(invoke("--prompts", "--rotate-choices").returncode, 2)
         self.assertEqual(invoke("--suite", "reasoning", "--score", "--with-formats").returncode, 2)
 
     def test_reasoning_suite_is_distinct_and_graded_by_id(self):

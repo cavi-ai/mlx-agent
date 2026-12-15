@@ -31,7 +31,12 @@ class AnswerQualityTests(unittest.TestCase):
         self.check_rotation("constraints", "constraint-holdout.jsonl",
                             {"measurement", "comparison", "transfer", "eligibility", "other"})
 
+    def test_totals_export_has_balanced_positions_and_no_answer_keys(self):
+        self.check_rotation("totals", "totals-holdout.jsonl",
+                            {"quantity", "relative", "duration", "cost", "other"})
+
     def check_rotation(self, suite, filename, categories):
+        variable = suite in ("constraints", "totals")
         path = ROOT / "benchmarks" / filename
         cases = list(map(json.loads, path.read_text().splitlines()))
         args = ("--suite", suite, "--prompts", "--with-formats")
@@ -43,7 +48,7 @@ class AnswerQualityTests(unittest.TestCase):
                for row in map(json.loads, other.read_text().splitlines())]
         for key in ("prompt", "id"):
             values = {row[key] for row in cases}
-            self.assertEqual(len(values), 80 if suite == "constraints" else 64)
+            self.assertEqual(len(values), 80 if variable else 64)
             self.assertTrue(values.isdisjoint(row[key] for row in old))
         slots = {}
         for case, before, after in zip(cases, map(json.loads, original.stdout.splitlines()),
@@ -59,7 +64,7 @@ class AnswerQualityTests(unittest.TestCase):
         self.assertEqual(set(slots), categories)
         for category, group in slots.items():
             repetitions = 4 if suite == "choices" or category == "other" else 3
-            counts = {3: 1, 4: 2, 5: 1} if suite == "constraints" else {4: repetitions}
+            counts = {3: 1, 4: 2, 5: 1} if variable else {4: repetitions}
             self.assertEqual(set(group), set(counts))
             for size, count in counts.items():
                 self.assertEqual(sorted(group[size]), sorted(list(range(size)) * count))

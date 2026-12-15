@@ -184,6 +184,15 @@ class FetchStorageTests(unittest.TestCase):
         self.start(retry)
         self.assertEqual(len(self.launched), 2)
 
+    def test_completed_source_is_reusable_under_a_group_writable_umask(self):
+        self.addCleanup(os.umask, os.umask(0o002))
+        canonical = self.complete(self.start(self.plan()))
+        marker = next((self.root / "receipts").rglob("*.done.json"))
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        next_plan = self.plan("another-copy")
+        self.assertEqual(next_plan["local_dir"], str(canonical))
+        self.assertEqual(next_plan["storage"]["mode"], "reuse")
+
     def test_completed_source_is_reused_across_destinations_and_receipt_roots(self):
         first = self.start(self.plan())
         canonical = self.complete(first)

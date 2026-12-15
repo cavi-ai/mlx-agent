@@ -305,16 +305,17 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
                splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
                reuse_existing=False, *, prefix_cache_gib=None, serial_prefix_scheduling=False,
-               adaptive_prefix_scheduling=False, manifests=None, registries=None):
+               adaptive_prefix_scheduling=False, auto_prefix_scheduling=False, manifests=None, registries=None):
     """Render the start plan and local file identities without side effects."""
-    if (type(serial_prefix_scheduling) is not bool
-            or (serial_prefix_scheduling and shared_prefix_cache_mib is None)):
-        raise ServeError("invalid_arguments", "Serial prefix scheduling requires a shared prefix cache.",
-                         "Use --serial-prefix-scheduling with --shared-prefix-cache-mib or omit it.")
-    if (type(adaptive_prefix_scheduling) is not bool
-            or (adaptive_prefix_scheduling and (serial_prefix_scheduling or shared_prefix_cache_mib is None))):
-        raise ServeError("invalid_arguments", "Adaptive prefix scheduling requires a shared cache and cannot run in serial mode.",
-                         "Use --adaptive-prefix-scheduling with --shared-prefix-cache-mib and omit --serial-prefix-scheduling.")
+    prefix_mode = None
+    for mode, enabled in (("serial", serial_prefix_scheduling), ("adaptive", adaptive_prefix_scheduling),
+                          ("auto", auto_prefix_scheduling)):
+        if type(enabled) is not bool or (enabled and (prefix_mode or shared_prefix_cache_mib is None)):
+            raise ServeError("invalid_arguments",
+                             f"{mode.capitalize()} prefix scheduling requires a shared cache and a single scheduling mode.",
+                             f"Use --{mode}-prefix-scheduling with --shared-prefix-cache-mib and omit other scheduling flags.")
+        if enabled:
+            prefix_mode = mode
     splash_tuning = _validate_runtime_options(
         runtime, thinking=thinking, jit=jit, splash_tuning=splash_tuning, splash_draft_model=splash_draft_model,
         splash_max_memory_gb=splash_max_memory_gb, splash_max_context_tokens=splash_max_context_tokens,
@@ -560,10 +561,8 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
         try:
             plan['shared_prefix_cache'] = {'mib': shared_prefix_cache_mib,
                                            'runtime': prefix_identity(runtime_python(values['executable']))}
-            if serial_prefix_scheduling:
-                plan['shared_prefix_cache']['scheduling'] = 'serial'
-            elif adaptive_prefix_scheduling:
-                plan['shared_prefix_cache']['scheduling'] = 'adaptive'
+            if prefix_mode:
+                plan['shared_prefix_cache']['scheduling'] = prefix_mode
         except (OSError, ValueError, subprocess.SubprocessError, KeyError) as error:
             raise ServeError('unsupported_runtime', 'Shared prefixes require the supported MLX-LM build.',
                              'Use the reviewed runtime or omit the shared prefix option.') from error

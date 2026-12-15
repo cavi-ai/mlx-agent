@@ -135,15 +135,20 @@ class FairAdmissionQueue:
     """
 
     def __init__(self, *, max_active=4, max_queued=64, quantum=1.0, estimator=None,
-                 clock=time.monotonic, track_admitted=False, adaptive_prefix=False):
+                 clock=time.monotonic, track_admitted=False, adaptive_prefix=False, auto_prefix=False):
         if type(max_active) is not int or max_active < 1:
             raise ValueError("max_active must be a positive integer.")
         if type(max_queued) is not int or max_queued < 0:
             raise ValueError("max_queued must be a non-negative integer.")
         if not math.isfinite(quantum) or quantum <= 0:
             raise ValueError("quantum must be a positive finite number.")
+        if auto_prefix and adaptive_prefix:
+            raise ValueError("Choose one prefix scheduling mode.")
         self.max_active = min(max_active, 2) if adaptive_prefix else max_active
         self._adaptive_prefix = adaptive_prefix and self.max_active == 2
+        self._auto_prefix = auto_prefix
+        self._auto_waited = False
+        self._prefix_leaders = set()
         self.max_queued = max_queued
         self._quantum = float(quantum)
         self._estimator = estimator
@@ -337,6 +342,13 @@ class FairAdmissionQueue:
     def _promote_locked(self, completed=None):
         promoted = []
         limit = self.max_active
+        if self._auto_prefix and self._prefix_deadline is not None:
+            if completed is not None and self._clock() < self._prefix_deadline:
+                self._prefix_leaders.discard(completed.id)
+                if self._prefix_leaders:
+                    return promoted
+            self._prefix_leaders.clear()
+            self._prefix_deadline = None
         if self._adaptive_prefix:
             if completed is not None and (self._prefix_deadline is None or self._clock() < self._prefix_deadline):
                 limit = self._prefix_width_locked(completed)
@@ -346,7 +358,7 @@ class FairAdmissionQueue:
                 self._prefix_deadline = self._clock() + PREFIX_HOLD_SECONDS
                 if self._active:
                     self._partner_prefix = completed._prefix_key
-        if self.max_active != 1:
+        if self.max_active != 1 or self._auto_prefix:
             completed = None
         while not self._closed and len(self._active) < limit and self._queued_count > 0:
             nxt = self._pop_drr_locked(completed)
@@ -368,12 +380,41 @@ class FairAdmissionQueue:
             self._promote_locked()
             self._cond.notify_all()
 
+    def _wait_for_prefix_locked(self, ticket, now):
+        """Give one or two active requests a head start, at most once per burst."""
+        if not self._active:
+            self._auto_waited = False
+            return False
+        if self._auto_waited and self._prefix_deadline is None:
+            return False
+        if (len(self._active) <= 2 and len(self._active) < self.max_active
+                and self._queued_count < self.max_queued and ticket.cost == 1
+                and ticket._prefix_key is not None
+                and all(t.caller == ticket.caller and t.cost == 1 and t._prefix_key is not None
+                        for t in self._active.values())):
+            for leader in self._active.values():
+                if leader._prefix_key == ticket._prefix_key:
+                    self._prefix_leaders.add(leader.id)
+                    if self._prefix_deadline is None:
+                        self._auto_waited = True
+                        self._prefix_holds += 1
+                        self._prefix_deadline = now + PREFIX_HOLD_SECONDS
+                    return True
+        # Release the queue before checking capacity for independent arrivals.
+        if self._prefix_deadline is not None:
+            self._promote_locked()
+            self._cond.notify_all()
+        return False
+
     def check_capacity(self):
         """Fail fast before expensive staging if the queue is closed or full."""
         with self._lock:
             if self._closed:
                 raise QueueClosedError("Admission queue is closed.")
-            if self._prefix_deadline is not None:
+            if self._auto_prefix and self._prefix_deadline is not None and self._queued_count >= self.max_queued:
+                self._promote_locked()
+                self._cond.notify_all()
+            elif self._prefix_deadline is not None:
                 self._resume_if_due_locked(self._clock())
             if (self._queued_count or len(self._active) >= self.max_active) and self._queued_count >= self.max_queued:
                 eta_ms = self._estimate_ms_locked(self._queued_count + 1)
@@ -399,7 +440,8 @@ class FairAdmissionQueue:
             now = self._clock()
             self._resume_if_due_locked(now, cleaned_caller)
             ticket = QueueTicket(self, tid, cleaned_caller, unit_cost, payload, now, prefix_key)
-            if len(self._active) < self.max_active and self._queued_count == 0:
+            waiting = self._auto_prefix and self._wait_for_prefix_locked(ticket, now)
+            if not waiting and len(self._active) < self.max_active and self._queued_count == 0:
                 ticket.state = "active"
                 ticket.admitted_at = now
                 ticket.initial_position = 0
@@ -566,6 +608,7 @@ class FairAdmissionQueue:
                     cancelled.append(ticket)
             self._queues.clear()
             self._deficits.clear()
+            self._prefix_leaders.clear()
             self._prefix_deadline = self._partner_prefix = None
             self._positions = None
             self._queued_count = 0

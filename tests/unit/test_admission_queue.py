@@ -26,6 +26,100 @@ DIGEST = hashlib.sha256(AUTH_PROBE.encode()).hexdigest()
 
 
 class FairAdmissionQueueUnitTests(unittest.TestCase):
+    def test_auto_selects_width_from_active_prefixes(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for keys, width in ((b"AAAAAAAA", 1), (b"ABABABAB", 2), (b"ABCDEFGH", 4)):
+            with self.subTest(keys=keys):
+                queue = FairAdmissionQueue(max_active=4, auto_prefix=True)
+                jobs = [queue.enqueue(prefix_key=key) for key in keys]
+                self.assertEqual(queue.active_count, width)
+                self.assertEqual(queue.snapshot()["prefix_holds"], int(width < 4))
+                self.assertEqual([t.position for t in jobs[width:]], list(range(1, 9 - width)))
+                for ticket in jobs[:width]:
+                    ticket.release(successful=True)
+                self.assertTrue(all(t.state == "active" for t in jobs[width:width + 4]))
+                for ticket in jobs[width:]:
+                    self.assertEqual(ticket.state, "active")
+                    ticket.release(successful=True)
+                self.assertEqual((queue.depth, queue.active_count, queue.snapshot()["prefix_promotions"]), (0, 0, 0))
+
+    def test_auto_ends_wait_for_unrelated_work_or_pressure(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for case in ("caller", "different", "ineligible", "pressure", "cancel", "failure"):
+            with self.subTest(case=case):
+                queue = FairAdmissionQueue(max_active=4, max_queued=1 if case == "pressure" else 4,
+                                           auto_prefix=True)
+                first = queue.enqueue(prefix_key=b"A")
+                waiting = queue.enqueue(prefix_key=b"A")
+                self.assertEqual(waiting.state, "queued")
+                if case == "failure":
+                    first.release(successful=False)
+                elif case == "cancel":
+                    other = queue.enqueue(prefix_key=b"A")
+                    self.assertTrue(other.cancel())
+                else:
+                    key = {"different": b"B", "ineligible": None}.get(case, b"A")
+                    incoming = queue.enqueue("other" if case == "caller" else "default", prefix_key=key)
+                    self.assertEqual(incoming.state, "active")
+                self.assertEqual(waiting.state, "active")
+                self.assertEqual(queue.depth, 0)
+
+    def test_auto_repeat_wait_is_bounded_and_resets_when_idle(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        offset = 0.0
+        queue = FairAdmissionQueue(max_active=4, auto_prefix=True, clock=lambda: time.monotonic() + offset)
+        a = queue.enqueue(prefix_key=b"A")
+        b = queue.enqueue(prefix_key=b"A")
+        offset += 0.20
+        c = queue.enqueue(prefix_key=b"A")
+        self.assertEqual(queue.active_count, 1)
+        offset += 0.06
+        self.assertIs(b.wait(timeout=1), b)
+        d = queue.enqueue(prefix_key=b"A")
+        self.assertEqual(queue.active_count, 4)
+        for ticket in (a, b, c, d):
+            ticket.release(successful=True)
+        queue.enqueue(prefix_key=b"A")
+        self.assertEqual(queue.enqueue(prefix_key=b"A").state, "queued")
+        self.assertEqual(queue.snapshot()["prefix_holds"], 2)
+
+    def test_auto_excludes_unsupported_requests_and_preserves_explicit_limits(self):
+        from mlx_agent.jit_serve import ModelWorker
+
+        config = dict(local_path="/unused", runtime="mlx_lm", shared_prefix_cache={"mib": 25, "scheduling": "auto"})
+        single = ModelWorker(dict(config, max_active_requests=1))
+        self.assertEqual(single.status()["queue"]["prefix_scheduling"], "auto")
+        self.assertEqual(single.admission_queue.max_active, 1)
+        body = {"messages": [{"role": "system", "content": "instruction"}, {"role": "user", "content": "a"}]}
+        first = single.enqueue_inference({}, body, chat=True, request_bytes=100)
+        second = single.enqueue_inference({}, {**body, "tools": []}, chat=True, request_bytes=100)
+        single.enqueue_inference({}, body, chat=True, request_bytes=100)
+        first.release(successful=True)
+        self.assertEqual(second.state, "active")
+        for case in ("eligible", "large", "completion", "weighted", "no_queue"):
+            worker = ModelWorker(dict(config, max_active_requests=3, max_queued_requests=0 if case == "no_queue" else 4))
+            self.assertEqual(worker.admission_queue.max_active, 3)
+            first = worker.enqueue_inference({}, body, chat=True, request_bytes=100)
+            if case == "weighted":
+                first.cost = 2
+            next_job = worker.enqueue_inference({}, body, chat=case != "completion",
+                                                request_bytes=300000 if case == "large" else 100)
+            self.assertEqual(next_job.state, "queued" if case == "eligible" else "active")
+            self.assertNotIn("instruction", json.dumps(worker.admission_queue.snapshot()))
+
+    def test_auto_capacity_probe_releases_a_full_waiting_queue(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        queue = FairAdmissionQueue(max_active=4, max_queued=1, auto_prefix=True)
+        queue.enqueue(prefix_key=b"A")
+        waiting = queue.enqueue(prefix_key=b"A")
+        self.assertEqual(waiting.state, "queued")
+        queue.check_capacity()
+        self.assertEqual(waiting.state, "active")
+
     def test_adaptive_prefix_pairs_avoid_mixing_and_bound_bypass(self):
         from mlx_agent.admission_queue import FairAdmissionQueue
 

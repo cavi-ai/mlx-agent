@@ -1,0 +1,32 @@
+{"id":"arithmetic-01","category":"arithmetic","prompt":"Six boxes have 14 apples each. Eight apples are eaten. How many remain? Return only the number.","expected":"76"}
+{"id":"arithmetic-02","category":"arithmetic","prompt":"A train travels at 45 km per hour for 2 hours, then 30 km per hour for 1 hour. Return only the total distance in kilometers as an integer.","expected":"120"}
+{"id":"arithmetic-03","category":"arithmetic","prompt":"What is 15 percent of 80? Answer with one integer.","expected":"12"}
+{"id":"arithmetic-04","category":"arithmetic","prompt":"A book costs 36 coins after a 25 percent discount. Give only the original price in coins as a number.","expected":"48"}
+{"id":"arithmetic-05","category":"arithmetic","prompt":"An event starts at 14:35 and lasts 55 minutes. Reply with its end time in 24-hour HH:MM format only.","expected":"15:30"}
+{"id":"arithmetic-06","category":"arithmetic","prompt":"Two pens and one notebook cost 17 credits. Each pen costs 4 credits. Return just the price of the notebook as a number.","expected":"9"}
+{"id":"arithmetic-07","category":"arithmetic","prompt":"Find the median of 9, 2, 15, 6 and 3. Reply with one number.","expected":"6"}
+{"id":"arithmetic-08","category":"arithmetic","prompt":"You need 29 seats. Each van holds 6 people. What is the smallest number of vans that will work? Return one integer.","expected":"5"}
+{"id":"reading-01","category":"reading","prompt":"The red crate arrived on Tuesday. The green crate arrived on Friday. Which day did the green crate arrive? Return the weekday only.","expected":"Friday"}
+{"id":"reading-02","category":"reading","prompt":"The first note says the meeting is in room 17. A correction moves it to room 42. Which room is current? Reply with digits only.","expected":"42"}
+{"id":"reading-03","category":"reading","prompt":"From this record, return only the destination code. Origin L6, destination P3, carrier V8.","expected":"P3"}
+{"id":"reading-04","category":"reading","prompt":"Nia checked out a map. Eli borrowed a compass. Sam returned a compass. Who borrowed a compass? Reply with just the name.","expected":"Eli"}
+{"id":"reading-05","category":"reading","prompt":"Three timestamps were recorded in order: 09:20, 11:40, 14:15. Return only the timestamp immediately before 14:15.","expected":"11:40"}
+{"id":"reading-06","category":"reading","prompt":"The blue line stops at Pine and Lake. The gold line stops at Hill and Lake. Give just the name of the shared stop.","expected":"Lake"}
+{"id":"reading-07","category":"reading","prompt":"Use only this record: city Oslo, seats 4, color gray. Return the year as digits, or UNKNOWN if the record has no year.","expected":"UNKNOWN"}
+{"id":"reading-08","category":"reading","prompt":"Log: item Q7 pending, item J2 closed, item Q7 resolved. Reply with only the last status of Q7 in lowercase.","expected":"resolved"}
+{"id":"logic-01","category":"logic","prompt":"Lena is taller than Dan. Dan is taller than Mei. Who is shortest? Return only the name.","expected":"Mei"}
+{"id":"logic-02","category":"logic","prompt":"Every amber tile is round. No round tile is striped. Can an amber tile be striped? Reply only YES or NO.","expected":"NO"}
+{"id":"logic-03","category":"logic","prompt":"If a badge is valid, the gate opens. The gate did not open. Assuming the rule always holds, is the badge valid? Answer only YES or NO.","expected":"NO"}
+{"id":"logic-04","category":"logic","prompt":"Only one of boxes A, B and C is empty. A and C both contain books. Return just the letter of the empty box.","expected":"B"}
+{"id":"logic-05","category":"logic","prompt":"Today is Wednesday. What weekday is it 10 days from today? Give only the weekday name.","expected":"Saturday"}
+{"id":"logic-06","category":"logic","prompt":"A pattern repeats red, green, blue in that order. Position 1 is red. What color is position 8? Return one lowercase word.","expected":"green"}
+{"id":"logic-07","category":"logic","prompt":"A marble is in exactly one cup. If it is in cup A then the lamp is lit. The lamp is lit. Does the rule alone prove the marble is in A? Return only YES or NO.","expected":"NO"}
+{"id":"logic-08","category":"logic","prompt":"The two possible routes are north then east, or south then west. A traveler ends by going west. Did the traveler start by going south? Return only YES or NO.","expected":"YES"}
+{"id":"formatting-01","category":"formatting","prompt":"Return the lowercase letters of the word CAB in alphabetical order. No other text.","expected":"abc"}
+{"id":"formatting-02","category":"formatting","prompt":"Write the digits 5072 in reverse order. Return just the four digits.","expected":"2705"}
+{"id":"formatting-03","category":"formatting","prompt":"Return the first letters of Moon, Ash, Pine as one uppercase string with no spaces.","expected":"MAP"}
+{"id":"formatting-04","category":"formatting","prompt":"Change every slash in oak/elm/ash to a hyphen. Return only the result.","expected":"oak-elm-ash"}
+{"id":"formatting-05","category":"formatting","prompt":"Write the numbers 11, 2 and 5 in ascending numeric order, separated by commas without spaces. No other text.","expected":"2,5,11"}
+{"id":"formatting-06","category":"formatting","prompt":"Remove all vowels (a, e, i, o, u) from the lowercase word planet. Return only the remaining letters in their original order.","expected":"plnt"}
+{"id":"formatting-07","category":"formatting","prompt":"Return the second and fourth words of 'river star cloud hill' joined by an underscore. No other text.","expected":"star_hill"}
+{"id":"formatting-08","category":"formatting","prompt":"Convert January 9, 2025 to YYYY-MM-DD. Return only the date.","expected":"2025-01-09"}

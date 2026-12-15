@@ -3,10 +3,16 @@
 Bench measures a model already served by a running local runtime. One warm-up plus N timed streaming runs report first-content latency and available token rates. The timeout covers the warm-up and all timed runs; warm-up results are excluded from statistics.
 
 ```bash
-python3 scripts/mlx-agent bench run --repo <repo> --runtime mlx_lm
+python3 scripts/mlx-agent bench run --runtime mlx_lm
+python3 scripts/mlx-agent bench run --runtime mlx_lm --repo <repo>
 python3 scripts/mlx-agent bench run --repo <repo> --runtime ollama --runs 5 --json
 python3 scripts/mlx-agent bench aggregate --exports ./bench-exports --out ./aggregate.json
 ```
+
+For MLX-LM, the default benchmark model is
+[`mlx-community/Qwen3-0.6B-4bit`](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit).
+Bench checks the runtime inventory first. If the model is missing, pass
+`--repo` with the ID of a served model. Other runtimes require `--repo`.
 
 ## Check answer quality separately
 
@@ -29,6 +35,16 @@ as empty strings so they count as misses. Each line has this shape.
 
 ```bash
 python3 scripts/answer_quality.py --score < answers.jsonl
+```
+
+Use the separate 80-question reasoning suite to check a change after tuning
+on the short suite. Keep the same suite for export and scoring. For a
+reproducible Qwen3 baseline, turn thinking off in the chat template, use
+greedy decoding and cap each reply at 128 tokens.
+
+```bash
+python3 scripts/answer_quality.py --suite reasoning --prompts > reasoning-prompts.jsonl
+python3 scripts/answer_quality.py --suite reasoning --score < reasoning-answers.jsonl
 ```
 
 Set the optional `truncated` flag to `true` when generation stopped at the
@@ -169,10 +185,14 @@ Serve one prepared Strata profile with both runtimes, then bench each server wit
 ```bash
 python3 scripts/mlx-agent serve start --path /absolute/strata/profile --runtime strata --port 8084 --json
 python3 scripts/mlx-agent serve start --path /absolute/strata/profile --runtime splash --port 8086 --json
-python3 scripts/mlx-agent bench run --repo <strata model id> --runtime strata --workload prefill --export ./bench-exports/flash.jsonl --json
-python3 scripts/mlx-agent bench run --repo <splash model id> --runtime splash --workload prefill --export ./bench-exports/flash.jsonl --json
+python3 scripts/mlx-agent bench run --repo <strata model id> --runtime strata --workload chat --export ./bench-exports/flash.jsonl --json
+python3 scripts/mlx-agent bench run --repo <splash model id> --runtime splash --workload chat --export ./bench-exports/flash.jsonl --json
 python3 scripts/mlx-agent bench aggregate --exports ./bench-exports --out ./aggregate.json
 ```
+
+Only the chat workload supports `--export`. To compare prefill, replace
+`--workload chat` with `--workload prefill`, omit `--export` and its path,
+and compare the two JSON measurements directly.
 
 Both start commands need their reviewed `--confirm --preview-hash` step. `--runtime strata` and `--runtime splash` default to ports 8084 and 8086. Run one server at a time when memory cannot hold both models.
 
@@ -181,8 +201,8 @@ The same pattern compares MLX-LM and Splash on one quantized MLX model. Splash r
 ```bash
 python3 scripts/mlx-agent serve start --repo <mlx repo> --runtime mlx_lm --port 8080 --json
 python3 scripts/mlx-agent serve start --repo <mlx repo> --runtime splash --port 8086 --json
-python3 scripts/mlx-agent bench run --repo <mlx repo> --runtime mlx_lm --workload prefill --export ./bench-exports/mlx.jsonl --json
-python3 scripts/mlx-agent bench run --repo <mlx repo> --runtime splash --workload prefill --export ./bench-exports/mlx.jsonl --json
+python3 scripts/mlx-agent bench run --repo <mlx repo> --runtime mlx_lm --workload chat --export ./bench-exports/mlx.jsonl --json
+python3 scripts/mlx-agent bench run --repo <mlx repo> --runtime splash --workload chat --export ./bench-exports/mlx.jsonl --json
 ```
 
 Anonymous exports do not bind weight hashes, runtime revisions, sampler settings, or cache state. For a controlled comparison, record those identities separately and use the same workload and hardware conditions. Repeat prompts may reuse runtime caches; these measurements do not establish cold-start performance.

@@ -112,7 +112,7 @@
 ## 0.12.0 - 2026-11-07
 
 - Add Strata total-memory budgets, live budget changes and saved usage profiles. Choose plain, verified prompt-lookup or MTP decoding; unused draft heads stay unloaded.
-- Add image inputs to the Messages and Responses APIs and opt-in image-feature reuse for Qwen2.5-VL and Qwen3-VL dense/MoE models.
+- Add image inputs to the Messages and Responses APIs and opt-in image-feature reuse for supported dense and MoE vision models.
 - Improve M5 code-edit decoding and prompt processing, reduce idle worker CPU use, and protect active requests during memory-pressure handling and worker reloads.
 - Add a coding-edit benchmark and loopback endpoint measurements for repeated prefixes, prefill, concurrency and cold loads. Benchmark exports distinguish end-to-end throughput from native stage rates.
 - Add native MLX TripoSG, TRELLIS.2 and Pixal3D mesh generation, including octree surface extraction and camera-aligned glTF output.

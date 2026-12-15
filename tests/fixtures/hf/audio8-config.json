@@ -89,7 +89,6 @@
   560
  ],
  "text_config": {
-  "_name_or_path": "Qwen/Qwen2.5-3B-Instruct",
   "architectures": [
    "Qwen2ForCausalLM"
   ],

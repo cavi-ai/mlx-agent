@@ -13,6 +13,7 @@ class Characters:
     eos_token_id = 0
     eos_token_ids = {0}
     all_special_ids = [0, 1]
+    has_thinking = False
 
     def encode(self, text, *, add_special_tokens):
         return list(map(ord, text))
@@ -20,8 +21,31 @@ class Characters:
     def decode(self, tokens):
         return "".join(map(chr, tokens))
 
+    def apply_chat_template(self, messages, *, tokenize, add_generation_prompt, enable_thinking):
+        if not tokenize or not add_generation_prompt or enable_thinking:
+            raise ValueError("Expected a non-thinking generation prompt.")
+        return self.encode("\n".join(m["content"] for m in messages), add_special_tokens=False)
+
 
 class AnswerTests(unittest.TestCase):
+    def test_reasoned_plan_budgets_both_calls_and_reserves_the_longest_answer(self):
+        for q, limit, final in [
+            (Question("a", "Pick", choices=("yes", "maybe")), 128, 6),
+            (Question("b", "Count", max_digits=3), 256, 4),
+        ]:
+            with self.assertRaisesRegex(ValueError, "draft"):
+                prepare(q, Characters(), "reasoned", final)
+            for cap in (final + 1, 64, 512):
+                plan = prepare(q, Characters(), "reasoned", cap)
+                self.assertEqual(plan.limit, min(limit, cap))
+                self.assertEqual(plan.draft_limit, plan.limit - final)
+                longest = len(plan.prompt) + plan.draft_limit + len(plan.suffix)
+                self.assertEqual(plan.summary()["input_tokens_max"], len(plan.prompt) + longest)
+                self.assertEqual(plan.summary()["requests"], 2)
+                plan.check_context(longest + final)
+                with self.assertRaisesRegex(ValueError, "context"):
+                    plan.check_context(longest + final - 1)
+
     def test_modes_respect_caller_ceiling_and_require_formats(self):
         choice = Question("one", "Pick", choices=("left", "right"))
         numeric = Question("two", "Count", max_digits=3)
@@ -31,7 +55,7 @@ class AnswerTests(unittest.TestCase):
             self.assertEqual(q.budget("adaptive", 17), 17)
             with self.assertRaisesRegex(ValueError, "stop token"):
                 prepare(q, Characters(), "constrained", 3)
-        for mode in ("adaptive", "constrained"):
+        for mode in ("adaptive", "constrained", "reasoned"):
             with self.assertRaisesRegex(ValueError, "choices"):
                 Question("three", "Explain").budget(mode, 128)
 
@@ -85,6 +109,7 @@ class AnswerTests(unittest.TestCase):
                 ([dict(row, id="two", expected="a")], [], "Unexpected fields"),
                 ([dict(id="two", prompt="Explain")], ["--mode", "adaptive"], "choices"),
                 ([], ["--max-tokens", "0"], "ceiling"),
+                ([], ["--verify-arithmetic", "--mode", "adaptive"], "requires --mode"),
                 ([], ["--plan"], "local MLX snapshot"),
             ]:
                 result = subprocess.run(

@@ -7,7 +7,8 @@ import sys
 
 
 BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks"
-SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl"}
+SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl",
+          "verification": "verification-holdout.jsonl"}
 ANSWER_LINE = re.compile(
     r"(?:(?:so|therefore),\s+)?(?:the )?(?:final )?answer(?::| is\b:?)\s*(.*)",
     re.IGNORECASE,
@@ -52,20 +53,21 @@ def summary(cases, correct):
             "missed_ids": sorted(case["id"] for case in cases if case["id"] not in correct)}
 
 
-def score(cases, lines):
+def score(cases, lines, *, model_only=False):
     pending = {case["id"]: case for case in cases}
+    field = "model_answer" if model_only else "answer"
     exact, content, truncated = set(), set(), set()
     for number, line in enumerate(lines, 1):
         row = json.loads(line)
         if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
-                or not isinstance(row.get("answer"), str)):
-            raise ValueError(f"Line {number} requires string id and answer fields.")
+                or not isinstance(row.get(field), str)):
+            raise ValueError(f"Line {number} requires string id and {field} fields.")
         case = pending.pop(row["id"], None)
         if case is None:
             raise ValueError(f"Unknown or duplicate question ID on line {number}.")
         if not isinstance(row.get("truncated", False), bool):
             raise ValueError(f"Line {number} requires a boolean truncated flag when supplied.")
-        answer = row["answer"].strip()
+        answer = row[field].strip()
         if row.get("truncated"):
             truncated.add(case["id"])
             continue
@@ -81,9 +83,12 @@ def score(cases, lines):
 
 def answer_format(category, prompt):
     """Build the answer space from the question alone, without an answer key."""
-    if category in ("packing", "elapsed", "transfer", "units"):
+    if category in ("packing", "elapsed", "transfer", "units", "expression", "story"):
         return {"max_digits": 6}
-    if category == "ordering":
+    if category == "choice":
+        match = re.search(r"Reply with one of (\w+(?:, \w+){3})\.$", prompt)
+        options = set(match[1].split(", ")) if match else set()
+    elif category == "ordering":
         pairs = re.findall(r"(\w+) finished before (\w+)", prompt)
         options = {name for pair in pairs for name in pair}
     elif category == "lookup":
@@ -102,15 +107,19 @@ def answer_format(category, prompt):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, default="short",
-                        help="short (32 questions, default) or reasoning (80 questions)")
+                        help="short (32 questions, default), reasoning (80) or verification (96)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
+    parser.add_argument("--model-only", action="store_true",
+                        help="score model_answer before arithmetic verification")
     parser.add_argument("--with-formats", action="store_true",
-                        help="include choice sets or integer limits with reasoning prompts")
+                        help="include choice sets or integer limits with reasoning or verification prompts")
     args = parser.parse_args()
-    if args.with_formats and (not args.prompts or args.suite != "reasoning"):
-        parser.error("--with-formats requires --suite reasoning --prompts")
+    if args.model_only and not args.score:
+        parser.error("--model-only requires --score")
+    if args.with_formats and (not args.prompts or args.suite == "short"):
+        parser.error("--with-formats requires --prompts and the reasoning or verification suite")
     try:
         questions = BENCHMARKS / SUITES[args.suite]
         cases = [json.loads(line) for line in questions.read_text(encoding="utf-8").splitlines()]
@@ -123,7 +132,7 @@ def main():
                     item.update(answer_format(case["category"], case["prompt"]))
                 print(json.dumps(item))
         else:
-            print(json.dumps(score(cases, sys.stdin), sort_keys=True))
+            print(json.dumps(score(cases, sys.stdin, model_only=args.model_only), sort_keys=True))
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

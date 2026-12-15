@@ -9,6 +9,7 @@ import time
 from uuid import uuid4
 
 DEFAULT_WAIT_PER_SLOT_MS = 5000.0
+PREFIX_HOLD_SECONDS = 0.25
 
 
 class QueueFullError(RuntimeError):
@@ -134,14 +135,15 @@ class FairAdmissionQueue:
     """
 
     def __init__(self, *, max_active=4, max_queued=64, quantum=1.0, estimator=None,
-                 clock=time.monotonic, track_admitted=False):
+                 clock=time.monotonic, track_admitted=False, adaptive_prefix=False):
         if type(max_active) is not int or max_active < 1:
             raise ValueError("max_active must be a positive integer.")
         if type(max_queued) is not int or max_queued < 0:
             raise ValueError("max_queued must be a non-negative integer.")
         if not math.isfinite(quantum) or quantum <= 0:
             raise ValueError("quantum must be a positive finite number.")
-        self.max_active = max_active
+        self.max_active = min(max_active, 2) if adaptive_prefix else max_active
+        self._adaptive_prefix = adaptive_prefix and self.max_active == 2
         self.max_queued = max_queued
         self._quantum = float(quantum)
         self._estimator = estimator
@@ -162,6 +164,9 @@ class FairAdmissionQueue:
         self._total_cancelled = 0
         self._total_rejected = 0
         self._prefix_promotions = 0
+        self._prefix_holds = 0
+        self._prefix_deadline = None
+        self._partner_prefix = None
 
     @property
     def quantum(self):
@@ -236,11 +241,17 @@ class FairAdmissionQueue:
                 pending.append((tickets, ticket, deficit))
         return order
 
-    def _prefer_prefix_locked(self, items, key):
-        """Within one caller's turn, let each ticket be passed at most once."""
+    @staticmethod
+    def _prefix_window(items):
+        """Never cross a previous bypass, a weighted job or an ineligible request."""
         for index, ticket in enumerate(items):
             if index == 4 or ticket._bypassed or ticket.cost != 1 or ticket._prefix_key is None:
                 break
+            yield index, ticket
+
+    def _prefer_prefix_locked(self, items, key):
+        """Within one caller's turn, let each ticket be passed at most once."""
+        for index, ticket in self._prefix_window(items):
             if ticket._prefix_key == key:
                 if index:
                     for skipped in range(index):
@@ -288,9 +299,56 @@ class FairAdmissionQueue:
             self._positions = self._drr_order_locked()
         return self._positions.get(ticket, 0)
 
+    def _prefix_width_locked(self, completed):
+        """Group likely hits without sending a long prefill alongside a lone match."""
+        if completed.cost != 1 or len(self._queues) != 1:
+            return self.max_active
+        items = self._queues.get(completed.caller)
+        if not items:
+            return self.max_active
+
+        peer = next(iter(self._active.values()), None)
+        if peer and (peer.caller != completed.caller or peer.cost != 1 or peer._prefix_key is None):
+            return self.max_active
+        keys = (completed._prefix_key, peer._prefix_key if peer else self._partner_prefix)
+        matches = []
+        for index, ticket in self._prefix_window(items):
+            if ticket._prefix_key in keys:
+                matches.append(index)
+                if len(matches) == 2:
+                    break
+        if not matches:
+            return self.max_active
+        if peer:
+            # Wait only for an existing peer. Its failure discards both hints.
+            return 1
+
+        # Stable partition of at most four unit-cost jobs from one caller.
+        # A skipped job becomes a barrier to every subsequent group.
+        window = [items.popleft() for _ in range(matches[-1] + 1)]
+        skipped = [ticket for i, ticket in enumerate(window) if i not in matches]
+        for ticket in skipped:
+            ticket._bypassed = True
+        items.extendleft(reversed(skipped))
+        items.extendleft(window[i] for i in reversed(matches))
+        self._prefix_promotions += sum(old != new for new, old in enumerate(matches))
+        return len(matches)
+
     def _promote_locked(self, completed=None):
         promoted = []
-        while not self._closed and len(self._active) < self.max_active and self._queued_count > 0:
+        limit = self.max_active
+        if self._adaptive_prefix:
+            if completed is not None and (self._prefix_deadline is None or self._clock() < self._prefix_deadline):
+                limit = self._prefix_width_locked(completed)
+            self._prefix_deadline = self._partner_prefix = None
+            if limit == 1 and self._queued_count + len(self._active) > 1:
+                self._prefix_holds += 1
+                self._prefix_deadline = self._clock() + PREFIX_HOLD_SECONDS
+                if self._active:
+                    self._partner_prefix = completed._prefix_key
+        if self.max_active != 1:
+            completed = None
+        while not self._closed and len(self._active) < limit and self._queued_count > 0:
             nxt = self._pop_drr_locked(completed)
             completed = None
             if nxt is None:
@@ -304,12 +362,20 @@ class FairAdmissionQueue:
             promoted.append(nxt)
         return promoted
 
+    def _resume_if_due_locked(self, now, caller=None):
+        if self._prefix_deadline is not None and (now >= self._prefix_deadline
+                                                  or (caller is not None and caller not in self._queues)):
+            self._promote_locked()
+            self._cond.notify_all()
+
     def check_capacity(self):
         """Fail fast before expensive staging if the queue is closed or full."""
         with self._lock:
             if self._closed:
                 raise QueueClosedError("Admission queue is closed.")
-            if len(self._active) >= self.max_active and self._queued_count >= self.max_queued:
+            if self._prefix_deadline is not None:
+                self._resume_if_due_locked(self._clock())
+            if (self._queued_count or len(self._active) >= self.max_active) and self._queued_count >= self.max_queued:
                 eta_ms = self._estimate_ms_locked(self._queued_count + 1)
                 retry_after = max(1, int(math.ceil(eta_ms / 1000.0)))
                 raise QueueFullError(
@@ -331,6 +397,7 @@ class FairAdmissionQueue:
             if self._closed:
                 raise QueueClosedError("Admission queue is closed.")
             now = self._clock()
+            self._resume_if_due_locked(now, cleaned_caller)
             ticket = QueueTicket(self, tid, cleaned_caller, unit_cost, payload, now, prefix_key)
             if len(self._active) < self.max_active and self._queued_count == 0:
                 ticket.state = "active"
@@ -396,6 +463,10 @@ class FairAdmissionQueue:
                 if deadline is not None and now >= deadline:
                     self.cancel(ticket)
                     raise TimeoutError("Timed out waiting in the admission queue.")
+                if self._prefix_deadline is not None:
+                    self._resume_if_due_locked(now)
+                    if ticket.state == "active":
+                        return ticket
                 if on_wait is not None and now >= next_keepalive:
                     pos = self._position_locked(ticket)
                     emit_state = (pos, self._queued_count, self._estimate_ms_locked(pos), len(self._active))
@@ -416,6 +487,8 @@ class FairAdmissionQueue:
                     continue
                 wait_for = poll
                 now = self._clock()
+                if self._prefix_deadline is not None:
+                    wait_for = min(wait_for, self._prefix_deadline - now)
                 if deadline is not None:
                     wait_for = min(wait_for, max(0.0, deadline - now))
                 if on_wait is not None:
@@ -426,6 +499,8 @@ class FairAdmissionQueue:
     def next_admitted(self):
         """Pop the next admitted ticket for pull-based worker loops."""
         with self._lock:
+            if self._prefix_deadline is not None:
+                self._resume_if_due_locked(self._clock())
             while self._admitted_queue:
                 ticket = self._admitted_queue.popleft()
                 if ticket.state == "active":
@@ -442,7 +517,7 @@ class FairAdmissionQueue:
             self._tickets.pop(ticket.id, None)
             ticket.state = "done"
             ticket.finished_at = self._clock()
-            completed = ticket if successful and self.max_active == 1 and ticket._prefix_key is not None else None
+            completed = ticket if successful and ticket._prefix_key is not None else None
             promoted = self._promote_locked(completed)
             self._cond.notify_all()
             return promoted[0] if promoted else None
@@ -471,6 +546,8 @@ class FairAdmissionQueue:
             ticket.finished_at = self._clock()
             self._tickets.pop(ticket.id, None)
             self._total_cancelled += 1
+            if self._prefix_deadline is not None:
+                self._promote_locked()
             self._cond.notify_all()
             return True
 
@@ -489,6 +566,7 @@ class FairAdmissionQueue:
                     cancelled.append(ticket)
             self._queues.clear()
             self._deficits.clear()
+            self._prefix_deadline = self._partner_prefix = None
             self._positions = None
             self._queued_count = 0
             self._cond.notify_all()
@@ -523,7 +601,7 @@ class FairAdmissionQueue:
 
     def snapshot(self):
         with self._lock:
-            next_pos = self._queued_count + 1 if len(self._active) >= self.max_active else 0
+            next_pos = self._queued_count + 1 if self._queued_count or len(self._active) >= self.max_active else 0
             return {
                 "active": len(self._active),
                 "queued": self._queued_count,
@@ -536,5 +614,6 @@ class FairAdmissionQueue:
                 "cancelled_total": self._total_cancelled,
                 "rejected_total": self._total_rejected,
                 "prefix_promotions": self._prefix_promotions,
+                "prefix_holds": self._prefix_holds,
                 "closed": self._closed,
             }

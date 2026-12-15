@@ -201,7 +201,8 @@ the clues below force blue into the last position.
 ```
 
 The verifier accepts 2–8 distinct single-word labels using English letters
-and up to 4,096 characters per prompt. It recognizes three forms.
+and up to 4,096 characters per prompt. It recognizes the following forms
+and the named relations in the next section.
 
 | Question | Check |
 |---|---|
@@ -230,6 +231,53 @@ and repeat both runs. This moves the first option to the end, preserving
 the question ID, sampling seed and correct label. Compare answers by ID
 and score each order separately. Use the baseline for model accuracy.
 `--model-only` counts skipped predictions as misses on the verified run.
+
+### Measure the effect of semantic prompts
+
+With `--verify-choices` alone, the CLI returns a proven answer directly.
+Add `--semantic-choices` to measure how the model handles the same facts.
+In selective mode this presents named facts without
+the trailing list of answer options. The model still chooses from the full
+set of labels. For example, the question below becomes a table of unsorted
+counts and a request to rank them from largest to smallest.
+
+```json
+{"id":"points","prompt":"Bea scored 18 points. Leo scored 25 points. Max scored 12 points. Who scored the second most points? Reply with one of Max, Leo, Bea.","choices":["Max","Leo","Bea"]}
+```
+
+Both `--plan` and the answer record include `choice_relation` for
+recognized named facts. The plan accounts for the actual prompt sent to the model.
+
+| Relation | Required evidence |
+|---|---|
+| `quantity` | One distinct count per person with a shared verb and unit |
+| `event` | Before or after comparisons that force the requested position |
+| `transfer` | A single handoff chain with each person appearing once and a named sender or receiver in the question |
+| `exclusion` | Exactly one holder and explicit exclusions for all other people |
+
+Use 2–8 single-word names and the same labels in the question and the
+response format. Incomplete, inconsistent or unsupported facts keep the
+original prompt. Adding `--verify-choices` checks each semantic prediction
+against the facts. The result retains `model_answer` and sets `verification`
+to `matched` or `corrected`. The separate zero-request deductions described
+above still run first. Without a check, the prediction stays `unchecked`.
+
+The `semantic` suite includes 12 questions per relation and 16 other
+questions. Score the model and the checked answer separately.
+
+```bash
+python3 scripts/answer_quality.py --suite semantic --prompts --with-formats > questions.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --sampling qwen3 < questions.jsonl > baseline.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --sampling qwen3 --verify-choices < questions.jsonl > direct.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --sampling qwen3 --verify-choices --semantic-choices < questions.jsonl > semantic.jsonl
+python3 scripts/answer_quality.py --suite semantic --score < baseline.jsonl
+python3 scripts/answer_quality.py --suite semantic --score < direct.jsonl
+python3 scripts/answer_quality.py --suite semantic --score --model-only < semantic.jsonl
+python3 scripts/answer_quality.py --suite semantic --score < semantic.jsonl
+```
+
+Repeat with `--rotate-choices` on the export command to compare answers
+by ID after moving the first option to the end.
 
 ## Workloads
 

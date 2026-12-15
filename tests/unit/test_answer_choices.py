@@ -7,13 +7,73 @@ import sys
 import tempfile
 import unittest
 
-from mlx_agent.answer_choices import verified_choice
+from mlx_agent.answer_choices import semantic_choice, verified_choice
 from mlx_agent.bounded_answers import Question
 
 
 def solve(text, labels=("red", "white", "blue")):
     prompt = f"{text}? Reply with one of {', '.join(labels)}."
     return verified_choice(Question("q", prompt, choices=tuple(reversed(labels))))
+
+
+def relation(text, labels=("Mae", "Ben", "Ari")):
+    prompt = f"{text}? Reply with one of {', '.join(labels)}."
+    return semantic_choice(Question("q", prompt, choices=labels))
+
+
+class SemanticChoiceTests(unittest.TestCase):
+    def test_source_facts_keep_their_order_when_options_and_rank_change(self):
+        facts = "Mae earned 10 stars. Ben earned 2 stars. Ari earned 0 stars. "
+        for labels in itertools.permutations(("Mae", "Ben", "Ari")):
+            item = relation(facts + "Who earned the most stars", labels)
+            self.assertEqual(item.prompt, "Stars per person\nMae = 10\nBen = 2\nAri = 0\n"
+                             "Sort the people by count from largest to smallest. Who is first in the sorted list?")
+            self.assertEqual(item.check("Ben"), ("Mae", "corrected"))
+            self.assertEqual(item.check("Mae"), ("Mae", "matched"))
+            second = relation(facts + "Who earned the second fewest stars", labels)
+            self.assertEqual(second.proof, "Ben")
+            self.assertEqual(item.prompt.splitlines()[:-1], second.prompt.splitlines()[:-1])
+        for body in (facts.replace("10", "2"), facts.replace("10", "-1"),
+                     facts.replace("2 stars", "2 coins"), facts.replace("Ben", "Mae"),
+                     facts.replace("Ari earned", "Ari scored"), facts + "Now swap the scores. "):
+            self.assertIsNone(relation(body + "Who earned the most stars"), body)
+
+    def test_event_direction_requires_a_forced_rank_and_consistent_verb(self):
+        events = "Mae finished later than Ari. Ben finished after Ari. "
+        self.assertEqual(relation(events + "Who finished first").proof, "Ari")
+        self.assertIsNone(relation(events + "Who finished second"))
+        order = events + "Mae finished before Ben. "
+        self.assertEqual(relation(order + "Who finished last").proof, "Ben")
+        self.assertEqual(relation(order + "Who finished second").proof, "Mae")
+        self.assertIsNone(relation(order + "Ben finished before Ari. Who finished last"))
+        self.assertIsNone(relation(order + "Who arrived first"))
+
+    def test_transfer_tracks_the_same_object_and_contiguous_senders(self):
+        text = "Ari gave a book to Ben. Ben passed it to Mae. "
+        self.assertEqual(relation(text + "Who passed the book to Mae").proof, "Ben")
+        self.assertEqual(relation(text + "Who received the book from Ari").proof, "Ben")
+        for prompt in (text + "Who received the key from Ben", text + "Who received the book from Mae",
+                       text + "Who passed the book to Ben", text + "Who gave the book to Ari",
+                       text.replace("Ben passed", "Ari passed") + "Who passed the book to Mae",
+                       text.replace("to Mae", "to Ari") + "Who received the book from Ben"):
+            self.assertIsNone(relation(prompt), prompt)
+
+    def test_exclusions_require_the_entire_domain_and_exactly_one_candidate(self):
+        intro = "Exactly one of Mae, Ben, Ari has the badge. "
+        query = "Who has the badge"
+        self.assertEqual(relation(intro + "Neither Ben nor Ari has it. " + query).proof, "Mae")
+        self.assertEqual(relation(intro + "Ari has no badge. Mae does not have it. " + query).proof, "Ben")
+        for line in ("Ben has no badge.", "Neither Ari nor Mae has the key.", "Neither Mia nor Mae has it.",
+                     "Ari has no badge. Ari has no badge.", "Neither Ben nor Ari has it. Mae has no badge."):
+            self.assertIsNone(relation(intro + line + " " + query), line)
+
+    def test_no_rewrite_for_mismatched_labels_or_references_to_option_positions(self):
+        body = "Mae arrived before Ari. Ben arrived after Ari. Who arrived first"
+        self.assertIsNone(relation(body, ("Mae", "Ben", "Zoe")))
+        self.assertIsNone(relation(body + " or is it the last option"))
+        self.assertIsNone(semantic_choice(Question("q", body + "? Reply with one of Mae, Ben, Zoe.",
+                                                  choices=("Mae", "Ben", "Ari"))))
+        self.assertIsNone(semantic_choice(Question("q", body + "?", choices=("Mae", "Ben", "Ari"))))
 
 
 class ChoiceTests(unittest.TestCase):
@@ -96,3 +156,18 @@ class ChoiceTests(unittest.TestCase):
                 self.assertEqual((rejected.returncode, rejected.stdout), (2, ""))
                 self.assertIn("local MLX snapshot", rejected.stderr)
             self.assertIn("--verify-choices requires", run("--mode", "reasoned", "--verify-choices").stderr)
+            self.assertIn("--semantic-choices requires", run("--mode", "fixed", "--semantic-choices").stderr)
+            # Existing deductions retain their zero-request path with both switches.
+            self.assertEqual(json.loads(run(*flags, "--semantic-choices").stdout), json.loads(result.stdout))
+            counts = dict(id="scores", choices=["Mae", "Rex"], prompt="Mae scored 8 points. Rex scored 15 points. "
+                          "Who scored the most points? Reply with one of Rex, Mae.")
+            direct = run(*flags, extra=[counts])
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            first, proof = map(json.loads, direct.stdout.splitlines())
+            self.assertEqual(first, json.loads(result.stdout))
+            self.assertEqual(proof, dict(id="scores", answer="Rex", model_answer="", verification="deduced",
+                                         choice_relation="quantity", requests=0, input_tokens=0,
+                                         output_tokens=0, limit=0, truncated=False))
+            audit = run(*flags, "--semantic-choices", extra=[counts])
+            self.assertEqual((audit.returncode, audit.stdout), (2, ""))
+            self.assertIn("local MLX snapshot", audit.stderr)

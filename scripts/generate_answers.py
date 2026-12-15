@@ -1,5 +1,6 @@
 """Generate short JSONL answers with a local Qwen3 snapshot and thinking disabled."""
 import argparse
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from mlx_agent.answer_arithmetic import explicit_result, verify_arithmetic
-from mlx_agent.answer_choices import verified_choice
+from mlx_agent.answer_choices import semantic_choice, verified_choice
 from mlx_agent.answer_state import running_balances
 from mlx_agent.bounded_answers import generate, prepare, read_questions
 from mlx_agent.shared_prefix_cache import identity_here, supported
@@ -55,7 +56,19 @@ def run(args, questions):
                 calculated[q.id] = (value, "calculated", 0)
             elif args.verify_counts and (balances := running_balances(q)):
                 calculated[q.id] = (str(balances[-1]), "counted", len(balances) - 1)
-    remaining = [q for q in questions if q.id not in calculated]
+    remaining = []
+    relations = {}
+    for question in questions:
+        if question.id in calculated:
+            continue
+        if (args.semantic_choices or args.verify_choices) and (relation := semantic_choice(question)):
+            relations[question.id] = relation
+            if not args.semantic_choices:
+                calculated[question.id] = (relation.proof, "deduced", 0)
+                continue
+            # Keep the original ID, sampling seed and complete answer constraint.
+            question = replace(question, prompt=relation.prompt)
+        remaining.append(question)
     if remaining:
         model, tokenizer, batch = prepare_model(args, remaining)
     for question in questions:
@@ -74,11 +87,15 @@ def run(args, questions):
             result = {"id": key, **batch[key].summary()}
         else:
             result = generate(model, tokenizer, question, batch[key], args.sampling, args.seed)
-            if verifying:
+            if verifying or args.semantic_choices:
                 result["model_answer"] = result["answer"]
                 result["verification"] = "unchecked"
-                if args.verify_arithmetic:
+                if args.verify_choices and key in relations:
+                    result["answer"], result["verification"] = relations[key].check(result["answer"])
+                elif args.verify_arithmetic:
                     result["answer"], result["verification"] = verify_arithmetic(question, result["answer"])
+        if key in relations:
+            result["choice_relation"] = relations[key].kind
         print(json.dumps(result), flush=True)
 
 
@@ -92,13 +109,17 @@ def main():
     parser.add_argument("--verify-counts", action="store_true",
                         help="calculate supported repeated counts directly in selective mode")
     parser.add_argument("--verify-choices", action="store_true",
-                        help="deduce forced positions, quantity ranks and handoffs in selective mode")
+                        help="deduce explicit choices directly or check predictions with --semantic-choices")
+    parser.add_argument("--semantic-choices", action="store_true",
+                        help="present named facts without an ordered answer list in selective mode")
     parser.add_argument("--sampling", choices=("greedy", "qwen3"), default="greedy",
                         help="greedy or Qwen3 non-thinking sampling")
     parser.add_argument("--seed", type=int, default=42, help="base seed for sampling by question ID")
     parser.add_argument("--max-tokens", type=int, default=128, help="per-answer ceiling, 1–512")
     parser.add_argument("--plan", action="store_true", help="count tokens without loading weights")
     args = parser.parse_args()
+    if args.semantic_choices and args.mode != "selective":
+        parser.error("--semantic-choices requires --mode selective")
     if args.verify_choices and args.mode != "selective":
         parser.error("--verify-choices requires --mode selective")
     if args.verify_counts and args.mode != "selective":

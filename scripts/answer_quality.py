@@ -2,16 +2,58 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 
 
 QUESTIONS = Path(__file__).resolve().parents[1] / "benchmarks" / "answer-quality.jsonl"
+ANSWER_LINE = re.compile(
+    r"(?:(?:so|therefore),\s+)?(?:the )?(?:final )?answer(?::| is\b:?)\s*(.*)",
+    re.IGNORECASE,
+)
+
+
+def labeled_value(line):
+    line = re.sub(r"^\*\*((?:final )?answer:?)\*\*", r"\1", line, flags=re.IGNORECASE)
+    match = ANSWER_LINE.fullmatch(line)
+    return match[1] if match else None
+
+
+def content_value(answer):
+    """Accept a standalone value or a labeled final line, never a substring."""
+    lines = [line.strip() for line in answer.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    value = labeled_value(lines[-1])
+    if value is None:
+        value = lines[-1] if len(lines) > 1 and labeled_value(lines[-2]) == "" else answer
+    outer_period = value.endswith(".")
+    value = value.removesuffix(".").strip()
+    boxed = re.fullmatch(r"(\$?)\\boxed\{([^{}]+)\}\1", value)
+    if boxed:
+        value = boxed[2].strip()
+    for delimiter in ("**", "`", '"'):
+        if len(value) > 2 * len(delimiter) and value.startswith(delimiter) and value.endswith(delimiter):
+            value = value[len(delimiter):-len(delimiter)].strip()
+            break
+    if not outer_period:
+        value = value.removesuffix(".").strip()
+    return value.casefold()
+
+
+def summary(cases, correct):
+    categories = {}
+    for case in cases:
+        group = categories.setdefault(case["category"], {"correct": 0, "total": 0})
+        group["total"] += 1
+        group["correct"] += case["id"] in correct
+    return {"correct": len(correct), "total": len(cases), "categories": categories,
+            "missed_ids": sorted(case["id"] for case in cases if case["id"] not in correct)}
 
 
 def score(cases, lines):
     pending = {case["id"]: case for case in cases}
-    categories = {}
-    missed = []
+    exact, content, truncated = set(), set(), set()
     for number, line in enumerate(lines, 1):
         row = json.loads(line)
         if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
@@ -20,16 +62,20 @@ def score(cases, lines):
         case = pending.pop(row["id"], None)
         if case is None:
             raise ValueError(f"Unknown or duplicate question ID on line {number}.")
-        group = categories.setdefault(case["category"], {"correct": 0, "total": 0})
-        group["total"] += 1
-        if row["answer"].strip() == case["expected"]:
-            group["correct"] += 1
-        else:
-            missed.append(case["id"])
+        if not isinstance(row.get("truncated", False), bool):
+            raise ValueError(f"Line {number} requires a boolean truncated flag when supplied.")
+        answer = row["answer"].strip()
+        if row.get("truncated"):
+            truncated.add(case["id"])
+            continue
+        if answer == case["expected"]:
+            exact.add(case["id"])
+        if content_value(answer) == case["expected"].casefold():
+            content.add(case["id"])
     if pending:
         raise ValueError(f"Missing answers for {len(pending)} questions.")
-    return {"correct": len(cases) - len(missed), "total": len(cases),
-            "categories": categories, "missed_ids": sorted(missed)}
+    return {**summary(cases, exact), "content": summary(cases, content),
+            "content_only_ids": sorted(content - exact), "truncated_ids": sorted(truncated)}
 
 
 def main():

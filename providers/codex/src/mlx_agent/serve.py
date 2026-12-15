@@ -305,11 +305,12 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
                splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
                reuse_existing=False, *, prefix_cache_gib=None, serial_prefix_scheduling=False,
-               adaptive_prefix_scheduling=False, auto_prefix_scheduling=False, manifests=None, registries=None):
+               adaptive_prefix_scheduling=False, auto_prefix_scheduling=False, capacity_prefix_scheduling=False,
+               manifests=None, registries=None):
     """Render the start plan and local file identities without side effects."""
     prefix_mode = None
     for mode, enabled in (("serial", serial_prefix_scheduling), ("adaptive", adaptive_prefix_scheduling),
-                          ("auto", auto_prefix_scheduling)):
+                          ("auto", auto_prefix_scheduling), ("capacity", capacity_prefix_scheduling)):
         if type(enabled) is not bool or (enabled and (prefix_mode or shared_prefix_cache_mib is None)):
             raise ServeError("invalid_arguments",
                              f"{mode.capitalize()} prefix scheduling requires a shared cache and a single scheduling mode.",

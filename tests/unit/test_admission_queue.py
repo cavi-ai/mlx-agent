@@ -26,6 +26,130 @@ DIGEST = hashlib.sha256(AUTH_PROBE.encode()).hexdigest()
 
 
 class FairAdmissionQueueUnitTests(unittest.TestCase):
+    def test_capacity_pairs_only_when_repeats_compete_for_space(self):
+        from mlx_agent.jit_serve import ModelWorker
+
+        with tempfile.TemporaryDirectory() as root:
+            # 16 KiB per token. The small cache holds about two of these instructions.
+            config = Path(root, "config.json")
+            for mib, mode, known, width in ((32, "capacity", True, 2), (128, "capacity", True, 4),
+                                             (32, "capacity", False, 4), (32, "auto", True, 4)):
+                with self.subTest(mib=mib, mode=mode, known=known):
+                    config.write_text(json.dumps({"num_hidden_layers": 16, "num_key_value_heads": 2,
+                                                  "head_dim": 128} if known else {}))
+                    worker = ModelWorker(dict(local_path=root, runtime="mlx_lm",
+                                              shared_prefix_cache={"mib": mib, "scheduling": mode}))
+                    q = worker.admission_queue
+                    q._clock = lambda: 0.0
+                    tickets = []
+                    for key in "ABCDABCD":
+                        body = {"messages": [{"role": "system", "content": key * 3800},
+                                             {"role": "user", "content": "query"}]}
+                        tickets.append(worker.enqueue_inference({}, body, chat=True, request_bytes=4000))
+                    self.assertEqual(worker.status()["queue"]["prefix_scheduling"], mode)
+                    self.assertEqual(q.active_count, width)
+                    if width == 2:
+                        for index in (1, 0, 4, 5, 3, 2, 6, 7):
+                            self.assertEqual(tickets[index].state, "active")
+                            self.assertLessEqual(q.active_count, 2)
+                            tickets[index].release(successful=True)
+                        self.assertEqual((q.active_count, q.depth), (0, 0))
+                        self.assertEqual(q.snapshot()["prefix_promotions"], 2)
+                        self.assertEqual(q.snapshot()["capacity_groups"], 1)
+
+    def test_capacity_probe_releases_independent_work(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for case in ("arrival", "timeout", "complete", "competing", "pressure", "cancel", "weighted"):
+            with self.subTest(case=case):
+                now = 0.0
+                q = FairAdmissionQueue(auto_prefix=True, prefix_budget=10, clock=lambda: now,
+                                       max_queued=2 if case == "pressure" else 8)
+                a, b, c, d = [q.enqueue(prefix_key=k, prefix_size=4) for k in "ABCD"]
+                self.assertEqual((q.active_count, q.depth), (2, 2))
+                if case == "arrival":
+                    q.enqueue(prefix_key="E", prefix_size=4)
+                elif case == "timeout":
+                    now += 0.010
+                    q.check_capacity()
+                elif case == "complete":
+                    a.release(successful=True)
+                elif case == "pressure":
+                    q.check_capacity()
+                elif case == "cancel":
+                    d.cancel()
+                else:
+                    q.enqueue("other" if case == "competing" else "default",
+                              prefix_key="A", prefix_size=4, cost=2 if case == "weighted" else 1)
+                self.assertEqual(c.state, "active")
+                self.assertEqual(q.snapshot()["capacity_groups"], 0)
+
+    def test_capacity_probe_expires_for_waiters_and_pollers(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for polling in (False, True):
+            now = 0.0
+            q = FairAdmissionQueue(auto_prefix=True, prefix_budget=10, clock=lambda: now,
+                                   track_admitted=polling)
+            a, b, c = [q.enqueue(prefix_key=k, prefix_size=4) for k in "ABC"]
+            self.assertEqual(c.state, "queued")
+            if polling:
+                self.assertIs(q.next_admitted(), a)
+                self.assertIs(q.next_admitted(), b)
+                self.assertIsNone(q.next_admitted())
+            now += 0.004
+            d = q.enqueue(prefix_key="D", prefix_size=4)
+            self.assertEqual(d.state, "queued")
+            now += 0.002
+            if polling:
+                self.assertIs(q.next_admitted(), c)
+                self.assertIs(q.next_admitted(), d)
+            else:
+                self.assertIs(c.wait(timeout=1, cancelled=lambda: True), c)
+                self.assertEqual(d.state, "active")
+            a.release(successful=True)
+            b.release(successful=True)
+            self.assertEqual(q.enqueue(prefix_key="E", prefix_size=4).state, "active")
+            self.assertEqual(q.snapshot()["prefix_holds"], 1)
+
+    def test_capacity_respects_explicit_limits_and_unusable_estimates(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for slots, size, budget, expected in ((1, 4, 10, 1), (2, 4, 10, 2), (4, 4, 12, 4),
+                                              (4, 0, 10, 4), (4, 11, 10, 4)):
+            q = FairAdmissionQueue(auto_prefix=True, prefix_budget=budget, max_active=slots)
+            for key in "ABCDA":
+                q.enqueue(prefix_key=key, prefix_size=size)
+            self.assertEqual(q.active_count, expected)
+            self.assertEqual(q.snapshot()["capacity_groups"], 0)
+
+    def test_capacity_group_restores_slots_on_interruption(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for case in ("caller", "cancel", "failed", "expiry", "full", "unkeyed"):
+            with self.subTest(case=case):
+                now = 0.0
+                q = FairAdmissionQueue(auto_prefix=True, prefix_budget=10, clock=lambda: now,
+                                       max_queued=3 if case == "full" else 8)
+                a, b, c, d, repeat = [q.enqueue(prefix_key=k, prefix_size=4) for k in "ABCDA"]
+                self.assertEqual(q.snapshot()["capacity_groups"], 1)
+                if case == "caller":
+                    q.enqueue("other", prefix_key="B", prefix_size=4)
+                elif case == "cancel":
+                    repeat.cancel()
+                elif case == "failed":
+                    b.release()
+                elif case == "expiry":
+                    a.release(successful=True)
+                    now += 0.26
+                    q.check_capacity()
+                elif case == "unkeyed":
+                    q.enqueue()
+                else:
+                    q.check_capacity()
+                self.assertEqual((c.state, d.state), ("active", "active"))
+                self.assertEqual(q.snapshot()["prefix_promotions"], 0)
+
     def test_auto_selects_width_from_active_prefixes(self):
         from mlx_agent.admission_queue import FairAdmissionQueue
 

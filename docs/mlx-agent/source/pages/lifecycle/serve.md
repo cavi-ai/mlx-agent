@@ -36,6 +36,36 @@ Check `queue.prefix_scheduling` for the selected mode and `queue.prefix_holds`
 for the number of waits. Compare `inference_telemetry.cache_hits` and latency
 on the same workload. A hold alone does not establish cache reuse.
 
+### Keep a small cache useful across competing instructions
+
+Use `--capacity-prefix-scheduling` for bursts that alternate between more
+instructions than the shared cache can hold. Select it as the only scheduling
+flag on both `serve start` or `serve ensure` previews and confirmed launches.
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 128 --capacity-prefix-scheduling --json
+```
+
+The gateway starts with automatic scheduling. With two distinct instructions
+in flight from one caller, a third may exceed the estimated cache budget.
+The gateway can then wait up to 5 ms for one of the next two requests to
+repeat an active instruction. A match switches that burst to adaptive pairs.
+This can move a repeat ahead of waiting work under the same bounded rules
+as adaptive scheduling. Choose automatic scheduling to preserve queue order.
+
+Pairs end when the next four eligible jobs show no further reuse, the queue
+drains or a competing caller needs service. A cancellation, failure or full
+queue needing space also restores the configured limit. The 5 ms window
+applies once per busy period. Adaptive waits for an active peer still have
+their own 250 ms deadline.
+
+The estimate uses model dimensions, two bytes per KV element and about four
+serialized bytes per token. Templates, tools and language can affect the
+estimate. Unknown dimensions fall back to automatic scheduling. The worker
+still checks exact tokens and enforces the configured byte limit.
+When an estimate is available, `queue.capacity_groups` counts switches to
+pairs. Check actual cache hits, tail latency and memory on your own traffic.
+
 ### Schedule one request at a time
 
 For queued work that alternates between more system prompts than the cache

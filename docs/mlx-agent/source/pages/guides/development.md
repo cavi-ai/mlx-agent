@@ -53,7 +53,7 @@ a live check only after establishing that the selected route stays local.
 
 ## MCP regression gate
 
-With [MCP Eval](https://github.com/cavi-ai/mcp-eval) 0.8.0 installed, run the
+With [MCP Eval](https://git.cavi-ai.xyz/cavi-ai/mcp-eval) 0.8.0 installed, run the
 same manifest used by CI against the stdio server:
 
 ```bash

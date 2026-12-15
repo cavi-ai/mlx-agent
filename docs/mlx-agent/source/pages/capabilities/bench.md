@@ -8,6 +8,35 @@ python3 scripts/mlx-agent bench run --repo <repo> --runtime ollama --runs 5 --js
 python3 scripts/mlx-agent bench aggregate --exports ./bench-exports --out ./aggregate.json
 ```
 
+## Check answer quality separately
+
+From a source checkout, export the same 32 questions for each model. The
+export contains only IDs and prompts. It covers arithmetic, reading, logic
+and formatting with eight questions each.
+
+```bash
+python3 scripts/answer_quality.py --prompts > prompts.jsonl
+```
+
+Send each prompt as a separate user message in a fresh conversation. Keep
+the generation settings and output budget consistent. For each ID, record
+the complete reply as a string in a JSON Lines file. Keep empty responses
+as empty strings so they count as misses. Each line has this shape.
+
+```json
+{"id":"arithmetic-01","answer":"<model reply>"}
+```
+
+```bash
+python3 scripts/answer_quality.py --score < answers.jsonl
+```
+
+The scorer joins by ID, rejects missing, duplicate or unknown IDs, and checks
+exact answers after trimming outer whitespace. It prints totals, category
+counts and missed IDs. Extra explanation or a formatting change can cost a
+point. These questions measure short-answer accuracy and instruction following.
+Compare output consistency between schedules separately from accuracy.
+
 ## Workloads
 
 `--workload` selects what each run sends; `chat`, the default, is the measurement above.

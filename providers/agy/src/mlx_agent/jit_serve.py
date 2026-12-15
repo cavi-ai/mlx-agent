@@ -171,6 +171,7 @@ class ModelWorker:
             max_active=DEFAULT_MAX_ACTIVE if max_active is None else max_active,
             max_queued=DEFAULT_MAX_QUEUED if max_queued is None else max_queued,
             adaptive_prefix=self.prefix_scheduling == "adaptive",
+            auto_prefix=self.prefix_scheduling == "auto",
             estimator=self._estimate_queue_wait_ms,
         )
         defaults = config.get('request_defaults', {})
@@ -323,6 +324,8 @@ class ModelWorker:
                     "last_unload_reason": self.last_unload_reason,
                     "last_activity_at": self.last_activity_at,
                     "api_key_sha256": self.config.get("api_key_sha256", self.config.get("access_key_sha256"))}
+            if self.prefix_scheduling in ("serial", "adaptive", "auto"):
+                result["queue"]["prefix_scheduling"] = self.prefix_scheduling
             if self.config.get("runtime") == "splash":
                 result["splash_configured_context_tokens"] = self.config.get("splash_max_context_tokens")
                 result["splash_effective_context_tokens"] = self.splash_context_tokens if self.model_state == "loaded" else None
@@ -336,7 +339,7 @@ class ModelWorker:
 
     def enqueue_inference(self, headers, body, *, chat, request_bytes):
         key = None
-        if self.prefix_scheduling in ("serial", "adaptive") and chat and request_bytes <= 256 * 1024:
+        if self.prefix_scheduling in ("serial", "adaptive", "auto") and chat and request_bytes <= 256 * 1024:
             key = _prefix_key(body)
         return self.admission_queue.enqueue(caller_key(headers), prefix_key=key)
 

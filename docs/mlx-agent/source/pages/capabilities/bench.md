@@ -154,18 +154,17 @@ changes, other word problems and choices. Compare both modes on the same IDs.
 
 ```bash
 python3 scripts/answer_quality.py --suite selection --prompts --with-formats > questions.jsonl
-for mode in reasoned selective
-do
-  python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode "$mode" --max-tokens 256 --sampling qwen3 --verify-arithmetic < questions.jsonl > "$mode.jsonl"
-  python3 scripts/answer_quality.py --suite selection --score < "$mode.jsonl"
-done
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode reasoned --max-tokens 256 --sampling qwen3 --verify-arithmetic < questions.jsonl > reasoned.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --max-tokens 256 --sampling qwen3 --verify-arithmetic --verify-counts < questions.jsonl > selective.jsonl
+python3 scripts/answer_quality.py --suite selection --score < reasoned.jsonl
+python3 scripts/answer_quality.py --suite selection --score < selective.jsonl
 ```
 
 In `selective` mode, `--verify-arithmetic` solves supported explicit calculations
 before generation. These rows have `verification` set to `calculated`, zero model
 requests and an empty `model_answer`. They earn no credit under `--model-only`.
-An all-calculation batch can skip loading the tokenizer and weights. Leave off
-`--verify-arithmetic` to get a model answer for every question.
+An all-calculation batch can skip loading the tokenizer and weights. Omit
+both verification options to get a model answer for every question.
 
 For model requests the draft is capped at 80 tokens for choices or 128 for
 integers. A review slot is reserved only when two complete answers and at
@@ -173,23 +172,22 @@ least 16 draft tokens fit. Use `--plan` to see `requests_max`,
 `input_tokens_max` and the combined output `limit`. Actual counts include
 every pass.
 
-For a single stock with two changes per cycle, the draft may receive
-running balances as a hint. For example, a bin holds 12 tokens. Each round
-3 tokens are removed and 1 is added. After two rounds the count is 8.
-Use matching plural units and a question such as
-`How many tokens remain after 2 rounds?` The tracker supports up to 32
-cycles and discards the hint if an intermediate count goes negative.
-`state_steps` reports how many cycles contributed context. Prose answers
-stay `unchecked`.
+The separate `--verify-counts` option evaluates a narrow form of repeated
+counting in selective mode. For example, `A bin holds 12 tokens. Each round
+3 tokens are removed and 1 is added. How many tokens remain after 2 rounds?`
+returns 8 with `verification` set to `counted`, `state_steps` set to 2 and an
+empty model prediction. Use one stock, two ordered changes per cycle, matching
+units and up to 32 cycles. Unsupported wording, an overdraw at any step or
+a result outside the answer format falls back to model generation.
 
 `first_confidence` is the lowest probability assigned to a selected token
 where the output format allowed more than one token. This score depends
 on the allowed alternatives and cannot establish correctness. Below 0.8,
 or after a truncated draft, the model can read the same draft again with a
 different cue and greedy decoding. The reviewer does not see the first answer.
-The review replaces a weak answer only if the second score reaches 0.8.
+The original prediction stays in place even if the reviewer is more confident.
 Compare `first_answer`, `review_answer` and `review_confidence` when a review
-runs. The `review` field records `agreed`, `revised`, `unresolved`,
+runs. The `review` field records `agreed`, `unresolved`,
 `not_needed` or `no_budget`.
 
 ## Workloads

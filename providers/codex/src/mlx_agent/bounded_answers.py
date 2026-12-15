@@ -6,9 +6,6 @@ import json
 import math
 from dataclasses import dataclass
 
-from .answer_state import running_balances
-
-
 REVIEW_THRESHOLD = 0.8
 
 
@@ -151,7 +148,6 @@ class AnswerPlan:
     suffix: tuple[int, ...] = ()
     selective: bool = False
     review_suffix: tuple[int, ...] = ()
-    balances: tuple[int, ...] = ()
 
     @property
     def final_limit(self):
@@ -171,7 +167,7 @@ class AnswerPlan:
             inputs = (calls * len(self.prompt) + (calls - 1) * self.draft_limit
                       + len(self.suffix) + len(self.review_suffix))
             return {"requests_max": calls, "limit": self.limit, "draft_limit": self.draft_limit,
-                    "input_tokens_max": inputs, "state_steps": max(0, len(self.balances) - 1)}
+                    "input_tokens_max": inputs}
         return {"requests": 2, "limit": self.limit, "draft_limit": self.draft_limit,
                 "input_tokens_max": 2 * len(self.prompt) + self.draft_limit + len(self.suffix)}
 
@@ -183,7 +179,6 @@ def prepare(question, tokenizer, mode, ceiling):
     suffix = ()
     selective = mode == "selective"
     review_suffix = ()
-    balances = ()
     messages = [{"role": "user", "content": question.prompt}]
     if mode in ("constrained", "reasoned", "selective"):
         constraint = AnswerConstraint(question, tokenizer)
@@ -205,10 +200,6 @@ def prepare(question, tokenizer, mode, ceiling):
                         add_special_tokens=False,
                     ))
                 limit = draft_limit + (2 if review_suffix else 1) * constraint.limit
-                balances = running_balances(question)
-                if balances:
-                    instruction += (" Check the initial count and the count after each cycle "
-                                    "against this sequence (" + ", ".join(map(str, balances)) + ").")
             messages.insert(0, {"role": "system", "content": instruction})
             suffix = tuple(tokenizer.encode("\n\nFinal answer:\n", add_special_tokens=False))
         else:
@@ -219,7 +210,7 @@ def prepare(question, tokenizer, mode, ceiling):
     if tokenizer.has_thinking and tokenizer.rfind_think_start(prompt) > tokenizer.rfind_think_end(prompt):
         raise ValueError("Chat template left thinking enabled.")
     return AnswerPlan(prompt, limit, constraint, draft_limit, suffix, selective=selective,
-                      review_suffix=review_suffix, balances=balances)
+                      review_suffix=review_suffix)
 
 
 def _sample(model, tokenizer, prompt, limit, constraint, sampling, seed, key, *, measure=False):
@@ -255,13 +246,9 @@ def _sample(model, tokenizer, prompt, limit, constraint, sampling, seed, key, *,
     return "".join(pieces), tokens, step.finish_reason == "length", weakest
 
 
-def review_decision(first, confidence, second, review_confidence):
-    """Only replace a weak answer on a stronger, high-confidence recheck."""
-    if first == second:
-        return first, "agreed"
-    if confidence < REVIEW_THRESHOLD <= review_confidence:
-        return second, "revised"
-    return first, "unresolved"
+def needs_review(confidence, draft_truncated):
+    """Use conditional likelihood to trigger review, never to override a prediction."""
+    return draft_truncated or confidence < REVIEW_THRESHOLD
 
 
 def generate(model, tokenizer, question, prepared, sampling, seed):
@@ -289,9 +276,8 @@ def generate(model, tokenizer, question, prepared, sampling, seed):
     inputs += len(prompt)
     outputs = len(tokens) + len(draft)
     if prepared.selective:
-        extra.update(first_confidence=confidence, review="not_needed",
-                     state_steps=max(0, len(prepared.balances) - 1))
-        if confidence < REVIEW_THRESHOLD or cut:
+        extra.update(first_confidence=confidence, review="not_needed")
+        if needs_review(confidence, cut):
             if prepared.review_suffix:
                 review_prompt = [*continuation, *prepared.review_suffix]
                 second, reviewed, incomplete, score = _sample(
@@ -304,7 +290,7 @@ def generate(model, tokenizer, question, prepared, sampling, seed):
                 outputs += len(reviewed)
                 extra.update(requests=3, first_answer=answer, review_answer=second,
                              review_confidence=score)
-                answer, extra["review"] = review_decision(answer, confidence, second, score)
+                extra["review"] = "agreed" if answer == second else "unresolved"
             else:
                 extra["review"] = "no_budget"
     return {"id": question.id, "answer": answer, "truncated": truncated,

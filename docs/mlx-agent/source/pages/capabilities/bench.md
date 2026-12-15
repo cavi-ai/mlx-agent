@@ -81,9 +81,9 @@ python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode constraine
 python3 scripts/answer_quality.py --suite reasoning --score < answers.jsonl
 ```
 
-Each input needs a unique string `id` and a nonempty `prompt`. For adaptive
-or constrained decoding supply one answer format. The reasoning exporter
-derives the alternatives from the question. Keep scoring keys out of the input.
+Each input needs a unique string `id` and a nonempty `prompt`. Every mode
+except `fixed` also needs one answer format. Both holdout exporters derive
+alternatives from the question. Keep scoring keys out of the input.
 
 ```json
 {"id":"route","prompt":"Pick north or south.","choices":["north","south"]}
@@ -95,9 +95,10 @@ derives the alternatives from the question. Keep scoring keys out of the input.
 | `fixed` (default) | `--max-tokens` (default 128, range 1–512) |
 | `adaptive` | Up to 128 tokens for choices or 256 for integers, capped by `--max-tokens` |
 | `constrained` | Longest allowed answer plus one stop token. Rejects an insufficient ceiling before generation |
+| `reasoned` | Adaptive budget shared by a draft and a constrained final answer |
 
 Use `--mode adaptive --max-tokens 256` to allow the full integer budget.
-Only constrained mode limits which tokens can appear. Supply 2–64 distinct
+The `constrained` and `reasoned` modes restrict the final answer. Supply 2–64 distinct
 choices or a digit limit from 1 to 12 for an unsigned integer without leading
 zeros. A valid format can still contain the wrong answer.
 
@@ -108,6 +109,42 @@ with temperature 0.7, top-p 0.8, top-k 20 and min-p 0. The sampler combines
 `--plan` reports IDs, input tokens and limits without loading weights.
 Generation adds the answer, truncation flag and output token count including
 any stop token. Score the same IDs and prompts for each comparison.
+
+### Check reasoning and arithmetic separately
+
+The verification suite has 32 explicit calculations, 32 word problems and
+32 multiple-choice questions. Compare the original prediction with the
+checked answer from the same run.
+
+```bash
+python3 scripts/answer_quality.py --suite verification --prompts --with-formats > questions.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode reasoned --max-tokens 256 --plan < questions.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode reasoned --max-tokens 256 --sampling qwen3 --verify-arithmetic < questions.jsonl > answers.jsonl
+python3 scripts/answer_quality.py --suite verification --score --model-only < answers.jsonl
+python3 scripts/answer_quality.py --suite verification --score < answers.jsonl
+```
+
+`reasoned` uses two model requests. The first drafts a solution. The second
+continues from that draft with the final answer constrained to the requested
+format. The command reserves the longest valid answer and a stop token before
+allocating the draft. Both stages must fit, with at least one token for the draft.
+The plan reports `input_tokens_max` because the draft length is unknown.
+Actual `input_tokens` and `output_tokens` include both requests.
+`draft_tokens` and `draft_truncated` describe the first stage without exposing
+draft text. Only the final generation sets `truncated`.
+
+`--verify-arithmetic` works with `constrained` and `reasoned`. It preserves
+`model_answer` and checks the entire question independently of the generated
+text. For example, `Calculate (12 + 3) * 4.` has the checked answer `60`.
+The checker accepts unsigned decimal operands, parentheses, `+`, `-`, `*`
+and exact `/`. It accepts a bare expression or one introduced by `Calculate`,
+`Compute`, `Evaluate` or `What is`, optionally followed by `Reply with one integer.`
+
+The `verification` field is `matched` for agreement or `corrected` when
+the calculation replaces the prediction. For choices, prose, unsupported
+expressions or results outside the requested format, `unchecked` preserves
+the prediction. Compare category scores to see which gains came from the
+checker. `--model-only` requires a `model_answer` on every row.
 
 ## Workloads
 

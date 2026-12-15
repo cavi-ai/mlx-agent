@@ -6,12 +6,13 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from mlx_agent.answer_arithmetic import verify_arithmetic
+from mlx_agent.answer_arithmetic import explicit_result, verify_arithmetic
+from mlx_agent.answer_state import running_balances
 from mlx_agent.bounded_answers import generate, prepare, read_questions
 from mlx_agent.shared_prefix_cache import identity_here, supported
 
 
-def run(args, questions):
+def prepare_model(args, questions):
     path = args.model_path.expanduser().resolve()
     if not (path / "config.json").is_file() or not any(path.glob("model*.safetensors")):
         raise ValueError("Supply a local MLX snapshot with config.json and model weights.")
@@ -32,40 +33,70 @@ def run(args, questions):
         path, tokenizer_config_extra={"trust_remote_code": False, "local_files_only": True},
         eos_token_ids=config.get("eos_token_id"),
     )
-    batch = []
+    batch = {}
     for question in questions:
         prepared = prepare(question, tokenizer, args.mode, args.max_tokens)
         prepared.check_context(context)
-        batch.append((question, prepared))
+        batch[question.id] = prepared
+    model = None if args.plan else load_model(path, model_config={"model_file": None})[0]
+    return model, tokenizer, batch
 
-    if args.plan:
-        for question, prepared in batch:
-            print(json.dumps({"id": question.id, **prepared.summary()}))
-        return
 
-    model, _ = load_model(path, model_config={"model_file": None})
-    for question, prepared in batch:
-        result = generate(model, tokenizer, question, prepared, args.sampling, args.seed)
-        if args.verify_arithmetic:
-            result["model_answer"] = result["answer"]
-            result["answer"], result["verification"] = verify_arithmetic(question, result["answer"])
+def run(args, questions):
+    calculated = {}
+    if args.mode == "selective" and (args.verify_arithmetic or args.verify_counts):
+        for q in questions:
+            value = explicit_result(q) if args.verify_arithmetic else None
+            if value is not None:
+                calculated[q.id] = (value, 0)
+            elif args.verify_counts and (balances := running_balances(q)):
+                calculated[q.id] = (str(balances[-1]), len(balances) - 1)
+    remaining = [q for q in questions if q.id not in calculated]
+    if remaining:
+        model, tokenizer, batch = prepare_model(args, remaining)
+    for question in questions:
+        key = question.id
+        if key in calculated:
+            value, steps = calculated[key]
+            if args.plan:
+                result = {"id": key, "requests_max": 0, "input_tokens_max": 0, "limit": 0}
+            else:
+                result = {"id": key, "answer": value, "model_answer": "",
+                          "verification": "counted" if steps else "calculated", "requests": 0, "truncated": False,
+                          "input_tokens": 0, "output_tokens": 0, "limit": 0}
+            if steps:
+                result["state_steps"] = steps
+        elif args.plan:
+            result = {"id": key, **batch[key].summary()}
+        else:
+            result = generate(model, tokenizer, question, batch[key], args.sampling, args.seed)
+            if args.verify_arithmetic or args.verify_counts:
+                result["model_answer"] = result["answer"]
+                result["verification"] = "unchecked"
+                if args.verify_arithmetic:
+                    result["answer"], result["verification"] = verify_arithmetic(question, result["answer"])
         print(json.dumps(result), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-path", type=Path, required=True, help="local MLX snapshot directory")
-    parser.add_argument("--mode", choices=("fixed", "adaptive", "constrained", "reasoned"), default="fixed")
+    parser.add_argument("--mode", choices=("fixed", "adaptive", "constrained", "reasoned", "selective"),
+                        default="fixed")
     parser.add_argument("--verify-arithmetic", action="store_true",
                         help="check explicit integer expressions and retain the original model answer")
+    parser.add_argument("--verify-counts", action="store_true",
+                        help="calculate supported repeated counts directly in selective mode")
     parser.add_argument("--sampling", choices=("greedy", "qwen3"), default="greedy",
                         help="greedy or Qwen3 non-thinking sampling")
     parser.add_argument("--seed", type=int, default=42, help="base seed for sampling by question ID")
     parser.add_argument("--max-tokens", type=int, default=128, help="per-answer ceiling, 1–512")
     parser.add_argument("--plan", action="store_true", help="count tokens without loading weights")
     args = parser.parse_args()
-    if args.verify_arithmetic and args.mode not in ("constrained", "reasoned"):
-        parser.error("--verify-arithmetic requires --mode constrained or reasoned")
+    if args.verify_counts and args.mode != "selective":
+        parser.error("--verify-counts requires --mode selective")
+    if args.verify_arithmetic and args.mode not in ("constrained", "reasoned", "selective"):
+        parser.error("--verify-arithmetic requires --mode constrained, reasoned or selective")
     try:
         questions = read_questions(iter(lambda: sys.stdin.readline(65537), ""))
         for question in questions:

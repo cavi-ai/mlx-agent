@@ -6,7 +6,8 @@ import re
 import sys
 
 
-QUESTIONS = Path(__file__).resolve().parents[1] / "benchmarks" / "answer-quality.jsonl"
+BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks"
+SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl"}
 ANSWER_LINE = re.compile(
     r"(?:(?:so|therefore),\s+)?(?:the )?(?:final )?answer(?::| is\b:?)\s*(.*)",
     re.IGNORECASE,
@@ -80,12 +81,15 @@ def score(cases, lines):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=SUITES, default="short",
+                        help="short (32 questions, default) or reasoning (80 questions)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
     args = parser.parse_args()
     try:
-        cases = [json.loads(line) for line in QUESTIONS.read_text(encoding="utf-8").splitlines()]
+        questions = BENCHMARKS / SUITES[args.suite]
+        cases = [json.loads(line) for line in questions.read_text(encoding="utf-8").splitlines()]
         if not cases or len({case["id"] for case in cases}) != len(cases):
             raise ValueError("Expected questions with unique IDs.")
         if args.prompts:

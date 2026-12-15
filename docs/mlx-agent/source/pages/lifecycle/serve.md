@@ -455,9 +455,8 @@ same fingerprint before loading. No runtime source or model code is downloaded.
 
 ## Repeated-image acceleration
 
-Add `--vision-cache` to both preview and confirmation to reuse Qwen2.5-VL and
-Qwen3-VL image features across questions about the same image, including dense
-and MoE Qwen3-VL models.
+Add `--vision-cache` to both preview and confirmation to reuse image features
+across questions about the same image on dense and MoE Qwen3-VL models.
 It preserves all DeepStack features and uses the installed MLX-VLM
 0.8.0+111ac66 backend with MLX/MLX-metal 0.32.4, MLX-LM 0.32.2, NumPy 2.5.3 and
 Transformers 5.18.0.

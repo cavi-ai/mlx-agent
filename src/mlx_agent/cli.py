@@ -714,6 +714,7 @@ def _run_wire(arguments):
 
 
 _BENCH_RUNTIMES = ("ollama", "lmstudio", "mlx_lm", "mlx-vlm", "litellm", "strata", "splash")
+_MLX_LM_BENCH_REPO = "mlx-community/Qwen3-0.6B-4bit"
 
 
 _BENCH_ORIGINS = {"ollama": "http://127.0.0.1:11434", "lmstudio": "http://127.0.0.1:1234",
@@ -758,7 +759,8 @@ def _add_bench_arguments(parser):
         "run",
         help="measure a model already served by a local runtime (never downloads)",
     )
-    run.add_argument("--repo", required=True, help="model identifier exactly as the runtime serves it")
+    run.add_argument("--repo", help="served model ID (mlx_lm defaults to {0}, required for other runtimes)".format(
+        _MLX_LM_BENCH_REPO))
     run.add_argument("--runtime", required=True, choices=_BENCH_RUNTIMES)
     run.add_argument("--role", default="general", choices=DISCOVERY_ROLES)
     run.add_argument("--runs", type=int, default=RUNS_DEFAULT, help="timed runs after one warm-up (1-10)")
@@ -832,6 +834,11 @@ def _run_bench(arguments):
                 ))
             return 0
         from .bench import validate_workload
+        repo = arguments.repo
+        if repo is None:
+            if arguments.runtime != "mlx_lm":
+                raise ValueError("--repo is required for {0}".format(arguments.runtime))
+            repo = _MLX_LM_BENCH_REPO
         validate_workload(arguments.workload, arguments.runs, arguments.concurrency)
         if arguments.export and arguments.workload != "chat":
             raise ValueError("--export records the chat workload only")
@@ -847,7 +854,7 @@ def _run_bench(arguments):
         except Exception:
             chip = None
         measurement = measure_runtime(
-            arguments.repo,
+            repo,
             client,
             runs=arguments.runs,
             gen_tokens=arguments.gen_tokens,
@@ -909,6 +916,9 @@ def _run_bench(arguments):
 
         return 0
     except BenchError as error:
+        if arguments.bench_command == "run" and arguments.repo is None and error.code == "model_not_serving":
+            error = BenchError(error.code, "MLX-LM is not serving {0}.".format(_MLX_LM_BENCH_REPO),
+                               "Pass --repo with a model ID advertised by the runtime.")
         result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation)
     except (TypeError, ValueError) as error:
         result = ResultEnvelope.fail(
@@ -1004,7 +1014,7 @@ def _add_serve_launch_arguments(subparser, *, max_tokens_default, include_launch
     subparser.add_argument("--prefix-cache-gib", type=int,
                            help="reuse prompt prefixes across requests on a JIT MLX-VLM endpoint (1–64 GiB resident)")
     subparser.add_argument("--vision-cache", action="store_true",
-                           help="opt-in bounded Qwen2.5-VL and Qwen3-VL image feature reuse with MLX-VLM")
+                           help="opt-in bounded Qwen3-VL image feature reuse with MLX-VLM")
     subparser.add_argument("--ssd-moe-expert-memory-gb", type=float, default=None,
                            help="SSD-tiered MLX-LM MoE expert cache budget in GB (0.1–4096; requires --runtime mlx_lm and --jit)")
     subparser.add_argument("--jit", action="store_true", help="keep endpoint reachable; load local weights on inference requests")

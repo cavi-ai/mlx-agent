@@ -18,8 +18,6 @@ VERSIONS = {"mlx": "0.32.4", "mlx-metal": "0.32.4", "mlx-lm": "0.32.2", "mlx-vlm
             "numpy": "2.5.3", "transformers": "5.18.0"}
 UPSTREAM_SOURCES = {
     "server/generation.py": "b081479dff45da6bb36d7b3c07c15acf43f2f1fbbf76010c962d83f19381a740",
-    "models/qwen2_5_vl/qwen2_5_vl.py": "5f0c0f5928e248cb14746b59f961bb9b51181536130007db9065da065b331e13",
-    "models/qwen2_5_vl/vision.py": "44e24161bac315d17b9673e4778020fccf7d17207aa892bfe27d78e770a319fa",
     "models/qwen3_vl/qwen3_vl.py": "40f3550f88a81090c29345c201b0c9cfc2c6e328b711f98fd496e3fe67389d66",
     "models/qwen3_vl/vision.py": "9885d83cf85e037a88f8364817007094a82b5941d49e909d2d9fe11b5e03bf6c",
     "models/qwen3_vl/processing_qwen3_vl.py": "bbd3c89872bef5741865ba8397aad184466cdf5a36d84c0b0a48cc5bb5f5fb5d",

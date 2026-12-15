@@ -1,7 +1,7 @@
 {
   "schema": "describe/1",
   "backend": "mlx-vlm",
-  "model": "/tmp/models/Qwen2.5-VL-3B-Instruct-4bit",
+  "model": "/tmp/models/Qwen3-VL-4B-Instruct-4bit",
   "text": "The image shows a red circle.",
   "prompt_tokens": 55,
   "generation_tokens": 8,

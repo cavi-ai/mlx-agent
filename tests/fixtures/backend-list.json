@@ -132,7 +132,7 @@
       "completed_at": null,
       "id": "mlx-vlm",
       "log_path": null,
-      "model_types": 250,
+      "model_types": 248,
       "registry_source": "snapshot",
       "started_at": null,
       "state": "absent",

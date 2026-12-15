@@ -331,8 +331,11 @@ class FairAdmissionQueue:
         if not matches:
             return self.max_active
         if peer:
-            # Wait only for an existing peer. Its failure discards both hints.
-            return 1
+            # Only refill from a ready pair or the queue head. A lone repeat
+            # behind other work still gets the bounded peer wait.
+            if (self._capacity_state != "paired" or (len(matches) == 1 and matches[0] != 0)
+                    or items[matches[0]]._prefix_key != completed._prefix_key):
+                return 1
 
         # Stable partition of at most four unit-cost jobs from one caller.
         # A skipped job becomes a barrier to every subsequent group.
@@ -343,6 +346,10 @@ class FairAdmissionQueue:
         items.extendleft(reversed(skipped))
         items.extendleft(window[i] for i in reversed(matches))
         self._prefix_promotions += sum(old != new for new, old in enumerate(matches))
+        # A completed prefix can refill its slot without waiting for the other
+        # leader. Move the whole pair together so skipped work is bypassed once.
+        if peer:
+            return 2
         return len(matches)
 
     def _has_queued_repeat_locked(self, completed):

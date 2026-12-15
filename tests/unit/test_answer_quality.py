@@ -27,6 +27,10 @@ class AnswerQualityTests(unittest.TestCase):
         self.check_rotation("semantic", "semantic-holdout.jsonl",
                             {"quantity", "event", "transfer", "exclusion", "other"})
 
+    def test_constraint_export_balances_positions_within_each_group_size(self):
+        self.check_rotation("constraints", "constraint-holdout.jsonl",
+                            {"measurement", "comparison", "transfer", "eligibility", "other"})
+
     def check_rotation(self, suite, filename, categories):
         path = ROOT / "benchmarks" / filename
         cases = list(map(json.loads, path.read_text().splitlines()))
@@ -39,23 +43,26 @@ class AnswerQualityTests(unittest.TestCase):
                for row in map(json.loads, other.read_text().splitlines())]
         for key in ("prompt", "id"):
             values = {row[key] for row in cases}
-            self.assertEqual(len(values), 64)
+            self.assertEqual(len(values), 80 if suite == "constraints" else 64)
             self.assertTrue(values.isdisjoint(row[key] for row in old))
         slots = {}
         for case, before, after in zip(cases, map(json.loads, original.stdout.splitlines()),
                                        map(json.loads, rotated.stdout.splitlines()), strict=True):
             text, tail = case["prompt"].split(" Reply with one of ")
             labels = tail.removesuffix(".").split(", ")
-            self.assertEqual(len(set(labels)), 4)
+            self.assertEqual(len(set(labels)), len(labels))
             self.assertEqual(before, dict(id=case["id"], prompt=case["prompt"], choices=labels))
             moved = labels[1:] + labels[:1]
             self.assertEqual(after, dict(id=case["id"], prompt=text + " Reply with one of " + ", ".join(moved) + ".",
                                          choices=moved))
-            slots.setdefault(case["category"], []).append(labels.index(case["expected"]))
+            slots.setdefault(case["category"], {}).setdefault(len(labels), []).append(labels.index(case["expected"]))
         self.assertEqual(set(slots), categories)
         for category, group in slots.items():
             repetitions = 4 if suite == "choices" or category == "other" else 3
-            self.assertEqual(sorted(group), sorted(list(range(4)) * repetitions))
+            counts = {3: 1, 4: 2, 5: 1} if suite == "constraints" else {4: repetitions}
+            self.assertEqual(set(group), set(counts))
+            for size, count in counts.items():
+                self.assertEqual(sorted(group[size]), sorted(list(range(size)) * count))
         self.assertEqual(invoke("--suite", suite, "--score", "--rotate-choices").returncode, 2)
 
     def test_selection_export_is_fresh_and_has_no_keys_or_calculated_answers(self):

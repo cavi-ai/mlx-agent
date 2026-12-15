@@ -9,8 +9,9 @@ import sys
 BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks"
 SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl",
           "verification": "verification-holdout.jsonl", "selection": "selection-holdout.jsonl",
-          "choices": "choice-holdout.jsonl", "semantic": "semantic-holdout.jsonl"}
-CHOICE_SUITES = ("choices", "semantic")
+          "choices": "choice-holdout.jsonl", "semantic": "semantic-holdout.jsonl",
+          "constraints": "constraint-holdout.jsonl"}
+CHOICE_SUITES = ("choices", "semantic", "constraints")
 ANSWER_LINE = re.compile(
     r"(?:(?:so|therefore),\s+)?(?:the )?(?:final )?answer(?::| is\b:?)\s*(.*)",
     re.IGNORECASE,
@@ -106,13 +107,14 @@ def answer_format(category, prompt):
     return {"choices": sorted(options)}
 
 
-def choice_prompt(prompt, rotate):
+def choice_prompt(prompt, rotate, *, variable=False):
     """Keep IDs and sampling seeds stable when moving every alternative one place."""
     body, marker, tail = prompt.rpartition("? Reply with one of ")
     labels = tail.removesuffix(".").split(", ")
-    if (not body or not tail.endswith(".") or len(labels) != 4 or len(set(labels)) != 4
+    valid_count = 2 <= len(labels) <= 8 if variable else len(labels) == 4
+    if (not body or not tail.endswith(".") or not valid_count or len(set(labels)) != len(labels)
             or not all(s.isalpha() for s in labels)):
-        raise ValueError("Expected four distinct choices at the end of the question.")
+        raise ValueError("Expected distinct choices at the end of the question.")
     if rotate:
         labels = labels[1:] + labels[:1]
     return body + marker + ", ".join(labels) + ".", labels
@@ -122,21 +124,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, default="short",
                         help="short (32, default), reasoning (80), verification (96), selection (48), "
-                             "choices (64) or semantic (64)")
+                             "choices (64), semantic (64) or constraints (80)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
     parser.add_argument("--model-only", action="store_true",
                         help="score model_answer without credit for solver-only answers")
     parser.add_argument("--rotate-choices", action="store_true",
-                        help="move the first option to the end in choices or semantic exports")
+                        help="move the first option to the end in choices, semantic or constraints exports")
     parser.add_argument("--with-formats", action="store_true",
                         help="include choice sets or integer limits with holdout prompts")
     args = parser.parse_args()
     if args.model_only and not args.score:
         parser.error("--model-only requires --score")
     if args.rotate_choices and (not args.prompts or args.suite not in CHOICE_SUITES):
-        parser.error("--rotate-choices requires --prompts with --suite choices or semantic")
+        parser.error("--rotate-choices requires --prompts with --suite choices, semantic or constraints")
     if args.with_formats and (not args.prompts or args.suite == "short"):
         parser.error("--with-formats requires --prompts and a holdout suite")
     try:
@@ -148,7 +150,9 @@ def main():
             for case in cases:
                 item = {"id": case["id"], "prompt": case["prompt"]}
                 if args.suite in CHOICE_SUITES:
-                    item["prompt"], labels = choice_prompt(item["prompt"], args.rotate_choices)
+                    item["prompt"], labels = choice_prompt(
+                        item["prompt"], args.rotate_choices, variable=args.suite == "constraints",
+                    )
                     if args.with_formats:
                         item["choices"] = labels
                 elif args.with_formats:

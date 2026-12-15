@@ -252,8 +252,10 @@ recognized named facts. The plan accounts for the actual prompt sent to the mode
 |---|---|
 | `quantity` | One distinct count per person with a shared verb and unit |
 | `event` | Before or after comparisons that force the requested position |
-| `transfer` | A single handoff chain with each person appearing once and a named sender or receiver in the question |
-| `exclusion` | Exactly one holder and explicit exclusions for all other people |
+| `measurement` | Distinct measurements on one scale, optionally combined with comparisons that force a rank |
+| `comparison` | Relative clues about speed, height, age or weight that force the requested rank |
+| `transfer` | A continuous chain with each person appearing once and a named sender, receiver or reference holder |
+| `exclusion` | One possible holder or eligible candidate after every other person is explicitly ruled out |
 
 Use 2–8 single-word names and the same labels in the question and the
 response format. Incomplete, inconsistent or unsupported facts keep the
@@ -262,8 +264,8 @@ against the facts. The result retains `model_answer` and sets `verification`
 to `matched` or `corrected`. The separate zero-request deductions described
 above still run first. Without a check, the prediction stays `unchecked`.
 
-The `semantic` suite includes 12 questions per relation and 16 other
-questions. Score the model and the checked answer separately.
+The `semantic` suite includes 64 questions with four options each.
+Score the model and the checked answer separately.
 
 ```bash
 python3 scripts/answer_quality.py --suite semantic --prompts --with-formats > questions.jsonl
@@ -278,6 +280,31 @@ python3 scripts/answer_quality.py --suite semantic --score < semantic.jsonl
 
 Repeat with `--rotate-choices` on the export command to compare answers
 by ID after moving the first option to the end.
+
+### Combine measurements and comparisons
+
+Use `--suite constraints` in the export and scoring commands above for 80
+questions with three to five options. Each of the five groups has 16
+questions covering measurements, comparisons, handoffs, eligibility or
+other wording. The last group tests how the model handles questions outside
+the supported forms.
+
+```json
+{"id":"height","prompt":"Mae is 2 meters tall. Ben is 175 centimeters tall. Ari is taller than Mae. Who is second tallest? Reply with one of Mae, Ari, Ben.","choices":["Mae","Ari","Ben"]}
+```
+
+Here Mae is taller than Ben after conversion to centimeters. Ari is taller
+than Mae, so Mae must be second. If Ari were only known to be taller than
+Ben, either Ari or Mae could be second. The CLI would keep the original
+question for the model.
+
+Use positive whole numbers for elapsed time (milliseconds through hours),
+height (centimeters or meters), age (years) or weight (grams or kilograms).
+Shorter times rank faster. Equal measurements, cycles and mixed scales
+disable the deduction. Handoff questions can ask who held an object a
+given number of steps before or after someone. Steps must stay within
+the recorded chain. Eligibility questions must name the entire pool and
+ask about the same action as the selection rule.
 
 ## Workloads
 

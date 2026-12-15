@@ -12,7 +12,7 @@ Generate images, video, music, speech and 3D assets with local models. Manage mo
 The core requires Python 3.11 or later and uses the standard library. Model execution needs a separately installed runtime; optional backends have their own dependencies.
 
 ```bash
-git clone --depth 1 --branch main https://github.com/cavi-ai/mlx-agent.git
+git clone --depth 1 --branch main https://git.cavi-ai.xyz/cavi-ai/mlx-agent.git
 cd mlx-agent
 python3 scripts/mlx-agent inspect-host --json
 python3 scripts/mlx-agent discover --limit 3 --json

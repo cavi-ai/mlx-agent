@@ -10,7 +10,7 @@ from tests.unit.site_catalog_schema import SchemaValidationError, validate_site_
 ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_PRODUCT_SLUG = "mlx-agent"
 CANONICAL_PRODUCT_NAME = "MLX Agent"
-CANONICAL_REPOSITORY_URL = "https://github.com/cavi-ai/mlx-agent"
+CANONICAL_REPOSITORY_URL = "https://git.cavi-ai.xyz/cavi-ai/mlx-agent"
 
 
 class SiteCatalogTests(unittest.TestCase):

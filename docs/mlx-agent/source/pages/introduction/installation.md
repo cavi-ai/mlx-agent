@@ -12,7 +12,7 @@ CLI against the current source, clone the default branch and run commands from
 the repository root:
 
 ```bash
-git clone https://github.com/cavi-ai/mlx-agent.git
+git clone https://git.cavi-ai.xyz/cavi-ai/mlx-agent.git
 cd mlx-agent
 python3 scripts/mlx-agent --help
 python3 scripts/mlx-agent inspect-host --json
@@ -41,7 +41,7 @@ Restart Codex, then invoke `$mlx-agent:mlx-scout` and the other skills. Codex do
 ## Agy
 
 ```bash
-git clone --depth 1 --branch v0.18.0 https://github.com/cavi-ai/mlx-agent.git
+git clone --depth 1 --branch v0.18.0 https://git.cavi-ai.xyz/cavi-ai/mlx-agent.git
 agy plugin validate ./mlx-agent/providers/agy
 agy plugin install ./mlx-agent/providers/agy
 ```
@@ -51,7 +51,7 @@ Restart Agy, use `/skills` to confirm the package, then ask it to use `mlx-scout
 ## OpenCode
 
 ```bash
-git clone --depth 1 --branch v0.18.0 https://github.com/cavi-ai/mlx-agent.git
+git clone --depth 1 --branch v0.18.0 https://git.cavi-ai.xyz/cavi-ai/mlx-agent.git
 cd mlx-agent
 python3 scripts/mlx-agent install opencode --scope user --dry-run --json
 # Review the plan; copy data.preview.preview_hash.
@@ -151,7 +151,7 @@ for both preview and confirmation. Use the same sequence for `update` and
 Installer changes are receipt-owned; unowned or user-modified artifacts are
 refused. Installing an adapter does not download model weights.
 
-The [provider lifecycle guide](https://github.com/cavi-ai/mlx-agent/blob/main/docs/install/index.md)
+The [provider lifecycle guide](https://git.cavi-ai.xyz/cavi-ai/mlx-agent/src/branch/main/docs/install/index.md)
 includes host-specific configuration paths and recovery. See
 [Backends](../lifecycle/backends.md) for explicit dependency installation and
 [Runtimes](../reference/runtimes.md) for model execution choices.

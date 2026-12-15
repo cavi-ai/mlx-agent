@@ -4,6 +4,9 @@
 
 ## 0.18.0 - 2026-12-15
 
+- Check arithmetic in `constrained` and `reasoned` answers with `generate_answers.py --verify-arithmetic`, and score it with the 96-question `verification` suite in `answer_quality.py`.
+- Spend fewer tokens with the `selective` answer mode: a shorter draft, a constrained answer and an optional review. Check repeated counts with `--verify-counts`, and compare modes with the 48-question `selection` suite.
+- Keep completed downloads reusable when the umask makes new files group-writable. The completion marker is now always written private.
 - Scan installed backends once per workflow preview, stage estimate or task endpoint plan. `serve start --json` now reports invalid backend manifests as structured errors.
 - Scan for existing services once per workflow preview. Model ownership checks no longer wait for gateway status requests.
 - Speed up service discovery and route refreshes on macOS by scanning the current user's gateway arguments directly. Fall back to `ps` within the same time limit.

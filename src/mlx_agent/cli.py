@@ -992,8 +992,11 @@ def _add_serve_launch_arguments(subparser, *, max_tokens_default, include_launch
     subparser.add_argument("--prompt-lookup", action="store_true",
                            help="opt-in code-edit decoding; plain greedy requests run one at a time")
     subparser.add_argument("--shared-prefix-cache-mib", type=int, help="reuse instruction prefixes within a keyed project endpoint (16–2048 MiB)")
-    subparser.add_argument("--serial-prefix-scheduling", action="store_true",
-                           help="serve one request at a time and favor matching queued prefixes (requires --shared-prefix-cache-mib)")
+    scheduling = subparser.add_mutually_exclusive_group()
+    scheduling.add_argument("--serial-prefix-scheduling", action="store_true",
+                            help="serve one request at a time and favor matching queued prefixes (requires --shared-prefix-cache-mib)")
+    scheduling.add_argument("--adaptive-prefix-scheduling", action="store_true",
+                            help="group likely prefix hits with one or two active requests (requires --shared-prefix-cache-mib)")
     subparser.add_argument("--prefix-cache-gib", type=int,
                            help="reuse prompt prefixes across requests on a JIT MLX-VLM endpoint (1–64 GiB resident)")
     subparser.add_argument("--vision-cache", action="store_true",
@@ -1614,6 +1617,7 @@ def _run_serve(arguments):
             prompt_lookup=arguments.prompt_lookup,
             shared_prefix_cache_mib=arguments.shared_prefix_cache_mib,
             serial_prefix_scheduling=arguments.serial_prefix_scheduling,
+            adaptive_prefix_scheduling=arguments.adaptive_prefix_scheduling,
             prefix_cache_gib=arguments.prefix_cache_gib,
             vision_cache=arguments.vision_cache,
             splash_draft_model=arguments.splash_draft_model,

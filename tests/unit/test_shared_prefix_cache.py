@@ -71,6 +71,16 @@ class PrefixCacheTests(unittest.TestCase):
     self.assertIsNotNone(cache.fetch_nearest_cache('m', ScopedPrompt([128, 9], (128,)))[0])
 
 class PolicyTests(unittest.TestCase):
+ def test_adaptive_scheduling_requires_exclusive_shared_cache_mode(self):
+    from mlx_agent.serve import plan_start, load_recipes, ServeError
+    for options in ({'adaptive_prefix_scheduling': True},
+                    {'adaptive_prefix_scheduling': 'false', 'shared_prefix_cache_mib': 25},
+                    {'adaptive_prefix_scheduling': True, 'serial_prefix_scheduling': True, 'shared_prefix_cache_mib': 25}):
+        with self.subTest(options=options):
+            with self.assertRaisesRegex(ServeError, 'Adaptive prefix scheduling') as caught:
+                plan_start('pub/model', 'mlx_lm', load_recipes(), **options)
+            self.assertEqual(caught.exception.code, 'invalid_arguments')
+
  def test_serial_scheduling_requires_an_explicit_shared_cache(self):
     from mlx_agent.serve import plan_start, load_recipes, ServeError
     for options in ({'serial_prefix_scheduling': True},

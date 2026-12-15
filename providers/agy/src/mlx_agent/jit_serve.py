@@ -41,12 +41,13 @@ from mlx_agent.admission_queue import (
     FairAdmissionQueue, QueueCancelledError, QueueClosedError, QueueFullError, caller_key,
 )
 from mlx_agent.inference_telemetry import InferenceTelemetry
+from mlx_agent.contextfit import kv_bytes_per_token
 from mlx_agent import inference_defaults
 from mlx_agent.compute import ComputeBusy, ComputeLease, ExecutionAdmission, group_members, process_identity, process_birth_identity
 from mlx_agent.process_table import identities
 from mlx_agent.identity_pass import listed_paths, recheck_bound_identity
 from mlx_agent.memory_policy import (DEFAULT_AVAILABLE_PAGES, RUNTIME_ALLOWANCE_GB, PolicyRejected, enforce_configure,
-                                     execution_wait_seconds, reject_cache_outside_tasks, release_reason,
+                                     execution_wait_seconds, model_architecture, reject_cache_outside_tasks, release_reason,
                                      releases_after_request, reservation, validate as validate_memory_policy)
 
 MAX_BODY = 16 * 1024 * 1024
@@ -125,7 +126,7 @@ def model_fingerprint(path):
     return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
 
 
-def _prefix_key(body):
+def _prefix_hint(body):
     """Hint for queue ordering only. The worker still verifies the exact token boundary."""
     messages = body.get("messages")
     if not isinstance(messages, list):
@@ -142,7 +143,8 @@ def _prefix_key(body):
         # Preserve the order in which templates may render tool definitions.
         prefix = (messages[:index], body.get("tools"), body.get("chat_template_kwargs"))
         try:
-            return hashlib.sha256(json.dumps(prefix, separators=(",", ":"), allow_nan=False).encode()).digest()
+            encoded = json.dumps(prefix, separators=(",", ":"), allow_nan=False).encode()
+            return hashlib.sha256(encoded).digest(), len(encoded)
         except (ValueError, TypeError, RecursionError):
             return None
     return None
@@ -165,13 +167,21 @@ class ModelWorker:
         self.prefix_scheduling = prefix.get("scheduling") if config.get("runtime") == "mlx_lm" else None
         if self.prefix_scheduling == "serial":
             max_active = 1
+        prefix_budget = 0
+        if self.prefix_scheduling == "capacity":
+            per_token = kv_bytes_per_token(model_architecture(config["local_path"]))
+            if per_token:
+                # Approximate serialized bytes at four bytes per token. This is only
+                # a scheduling hint. The worker checks actual tokens and KV sizes.
+                prefix_budget = 4 * (prefix["mib"] * 2**20 // per_token)
         max_queued = config.get("max_queued_requests", DEFAULT_MAX_QUEUED)
         self.queue_keepalive_seconds = float(config.get("queue_keepalive_seconds", DEFAULT_QUEUE_KEEPALIVE_SECONDS))
         self.admission_queue = FairAdmissionQueue(
             max_active=DEFAULT_MAX_ACTIVE if max_active is None else max_active,
             max_queued=DEFAULT_MAX_QUEUED if max_queued is None else max_queued,
             adaptive_prefix=self.prefix_scheduling == "adaptive",
-            auto_prefix=self.prefix_scheduling == "auto",
+            auto_prefix=self.prefix_scheduling in ("auto", "capacity"),
+            prefix_budget=prefix_budget,
             estimator=self._estimate_queue_wait_ms,
         )
         defaults = config.get('request_defaults', {})
@@ -324,7 +334,7 @@ class ModelWorker:
                     "last_unload_reason": self.last_unload_reason,
                     "last_activity_at": self.last_activity_at,
                     "api_key_sha256": self.config.get("api_key_sha256", self.config.get("access_key_sha256"))}
-            if self.prefix_scheduling in ("serial", "adaptive", "auto"):
+            if self.prefix_scheduling in ("serial", "adaptive", "auto", "capacity"):
                 result["queue"]["prefix_scheduling"] = self.prefix_scheduling
             if self.config.get("runtime") == "splash":
                 result["splash_configured_context_tokens"] = self.config.get("splash_max_context_tokens")
@@ -338,10 +348,11 @@ class ModelWorker:
             return result
 
     def enqueue_inference(self, headers, body, *, chat, request_bytes):
-        key = None
-        if self.prefix_scheduling in ("serial", "adaptive", "auto") and chat and request_bytes <= 256 * 1024:
-            key = _prefix_key(body)
-        return self.admission_queue.enqueue(caller_key(headers), prefix_key=key)
+        hint = None
+        if self.prefix_scheduling in ("serial", "adaptive", "auto", "capacity") and chat and request_bytes <= 256 * 1024:
+            hint = _prefix_hint(body)
+        key, size = hint or (None, 0)
+        return self.admission_queue.enqueue(caller_key(headers), prefix_key=key, prefix_size=size)
 
     def _estimate_queue_wait_ms(self, *, position=0, active_requests=0, max_active=1):
         cold = self.model_state != "loaded"

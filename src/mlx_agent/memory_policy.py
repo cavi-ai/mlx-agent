@@ -7,6 +7,7 @@ Strata sizes are read from the serving plan; those modules still compute them.
 import json
 import hashlib
 import math
+import stat
 from pathlib import Path
 
 from .allocator_cache import FIELDS as CACHE_FIELDS
@@ -299,19 +300,23 @@ def release_reason(policy, *, busy, idle_seconds, budget_reload, available=_UNME
     return None
 
 
-def _kv_cache_bytes(local_path, context_tokens):
-    """KV cache bytes at the context from the local config.json, or None when its architecture is unknown."""
+def model_architecture(local_path):
+    """Read bounded architecture facts once per planning or worker setup operation."""
     try:
         location = Path(local_path) / "config.json"
-        if location.stat().st_size > 1024 * 1024:
+        info = location.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
             return None
         config = json.loads(location.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(config, dict):
         return None
-    architecture = extract_architecture(config) or extract_architecture(config.get("text_config"))
-    return kv_cache_bytes(architecture, context_tokens)
+    return extract_architecture(config) or extract_architecture(config.get("text_config"))
+
+
+def _kv_cache_bytes(local_path, context_tokens):
+    return kv_cache_bytes(model_architecture(local_path), context_tokens)
 
 
 def _weight_bytes(local_path):

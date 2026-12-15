@@ -70,8 +70,6 @@ class WorkflowSupplyChainTests(unittest.TestCase):
         for path in WORKFLOWS:
             for job, block in _jobs(path.read_text(encoding="utf-8")).items():
                 with self.subTest(workflow=path.name, job=job):
-                    if (path.name, job) == ("release.yml", "pypi"):
-                        self.assertIn("    permissions: {}", block)
                     self.assertEqual(expected.get((path.name, job), {}), _grants(block))
 
 

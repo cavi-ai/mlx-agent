@@ -1,9 +1,10 @@
 name: Release
 
-# Cuts the release for a v* tag, publishes the Python package to PyPI,
-# and hands the documentation artifact to every consumer that subscribes to
-# cavi-oss-release. Plugin hosts install from this repository; the PyPI package
-# carries the CLI and MCP server for hosts without a plugin system.
+# Cuts the release for a v* tag and hands the documentation artifact to every
+# consumer that subscribes to cavi-oss-release. Plugin hosts install from this
+# repository; the PyPI package carries the CLI and MCP server for hosts without
+# a plugin system. The GitLab mirror publishes it from the same tag through
+# Trusted Publishing with attestations (.gitlab-ci.yml).
 
 on:
   push:
@@ -98,13 +99,6 @@ jobs:
           test -f "dist/mlx_agent-${VERSION}-py3-none-any.whl"
           test -f "dist/mlx_agent-${VERSION}.tar.gz"
 
-      - name: Keep the Python distributions for publishing
-        uses: forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
-        with:
-          name: python-distributions
-          path: dist/
-          if-no-files-found: error
-
       - name: Build the release artifact
         id: artifact
         env:
@@ -160,32 +154,6 @@ jobs:
             curl -fsS -X DELETE -H "$auth" "$api/$id/assets/$old"
           done
           curl -fsS -X POST -H "$auth" -F "attachment=@${ASSET}" "$api/$id/assets?name=${ASSET}" > /dev/null
-
-  pypi:
-    needs: release
-    runs-on: linux-x64
-    permissions: {}
-    steps:
-      - uses: forgejo/download-artifact@1314311ddb542af343a82d478ac786ceada4143a # v5
-        with:
-          name: python-distributions
-          path: dist/
-
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: false
-
-      # A PyPI version cannot be re-uploaded; --check-url makes a re-run a no-op.
-      - name: Publish to PyPI
-        env:
-          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${UV_PUBLISH_TOKEN:-}" ]]; then
-            echo "::error::PYPI_TOKEN is required"
-            exit 1
-          fi
-          uv publish --trusted-publishing never --check-url https://pypi.org/simple/ dist/*
 
   # The consumer dispatch still uses the GitHub CLI.
   notify-consumers:

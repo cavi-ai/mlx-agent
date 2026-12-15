@@ -20,6 +20,37 @@ def invoke(*options, answers=()):
 
 
 class AnswerQualityTests(unittest.TestCase):
+    def test_choice_rotation_preserves_questions_and_changes_every_option_position(self):
+        path = ROOT / "benchmarks/choice-holdout.jsonl"
+        cases = list(map(json.loads, path.read_text().splitlines()))
+        args = ("--suite", "choices", "--prompts", "--with-formats")
+        original = invoke(*args)
+        rotated = invoke(*args, "--rotate-choices")
+        self.assertEqual(original.returncode, 0, original.stderr)
+        self.assertEqual(rotated.returncode, 0, rotated.stderr)
+        old = [row for other in (ROOT / "benchmarks").glob("*.jsonl") if other != path
+               for row in map(json.loads, other.read_text().splitlines())]
+        for key in ("prompt", "id"):
+            values = {row[key] for row in cases}
+            self.assertEqual(len(values), 64)
+            self.assertTrue(values.isdisjoint(row[key] for row in old))
+        slots = {}
+        for case, before, after in zip(cases, map(json.loads, original.stdout.splitlines()),
+                                       map(json.loads, rotated.stdout.splitlines()), strict=True):
+            text, tail = case["prompt"].split(" Reply with one of ")
+            labels = tail.removesuffix(".").split(", ")
+            self.assertEqual(len(set(labels)), 4)
+            self.assertEqual(before, dict(id=case["id"], prompt=case["prompt"], choices=labels))
+            moved = labels[1:] + labels[:1]
+            self.assertEqual(after, dict(id=case["id"], prompt=text + " Reply with one of " + ", ".join(moved) + ".",
+                                         choices=moved))
+            slots.setdefault(case["category"], []).append(labels.index(case["expected"]))
+        self.assertEqual(len(slots), 4)
+        for group in slots.values():
+            self.assertEqual(sorted(group), sorted(list(range(4)) * 4))
+        self.assertEqual(invoke("--prompts", "--rotate-choices").returncode, 2)
+        self.assertEqual(invoke("--suite", "choices", "--score", "--rotate-choices").returncode, 2)
+
     def test_selection_export_is_fresh_and_has_no_keys_or_calculated_answers(self):
         def cases(name):
             path = ROOT / "benchmarks" / (name + ".jsonl")

@@ -8,7 +8,8 @@ import sys
 
 BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks"
 SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl",
-          "verification": "verification-holdout.jsonl", "selection": "selection-holdout.jsonl"}
+          "verification": "verification-holdout.jsonl", "selection": "selection-holdout.jsonl",
+          "choices": "choice-holdout.jsonl"}
 ANSWER_LINE = re.compile(
     r"(?:(?:so|therefore),\s+)?(?:the )?(?:final )?answer(?::| is\b:?)\s*(.*)",
     re.IGNORECASE,
@@ -104,20 +105,36 @@ def answer_format(category, prompt):
     return {"choices": sorted(options)}
 
 
+def choice_prompt(prompt, rotate):
+    """Keep IDs and sampling seeds stable when moving every alternative one place."""
+    body, marker, tail = prompt.rpartition("? Reply with one of ")
+    labels = tail.removesuffix(".").split(", ")
+    if (not body or not tail.endswith(".") or len(labels) != 4 or len(set(labels)) != 4
+            or not all(s.isalpha() for s in labels)):
+        raise ValueError("Expected four distinct choices at the end of the question.")
+    if rotate:
+        labels = labels[1:] + labels[:1]
+    return body + marker + ", ".join(labels) + ".", labels
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, default="short",
-                        help="short (32 questions, default), reasoning (80), verification (96) or selection (48)")
+                        help="short (32, default), reasoning (80), verification (96), selection (48) or choices (64)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
     parser.add_argument("--model-only", action="store_true",
-                        help="score model_answer before arithmetic verification")
+                        help="score model_answer without credit for solver-only answers")
+    parser.add_argument("--rotate-choices", action="store_true",
+                        help="move the first option to the end for --suite choices --prompts")
     parser.add_argument("--with-formats", action="store_true",
                         help="include choice sets or integer limits with holdout prompts")
     args = parser.parse_args()
     if args.model_only and not args.score:
         parser.error("--model-only requires --score")
+    if args.rotate_choices and (not args.prompts or args.suite != "choices"):
+        parser.error("--rotate-choices requires --suite choices --prompts")
     if args.with_formats and (not args.prompts or args.suite == "short"):
         parser.error("--with-formats requires --prompts and a holdout suite")
     try:
@@ -128,7 +145,11 @@ def main():
         if args.prompts:
             for case in cases:
                 item = {"id": case["id"], "prompt": case["prompt"]}
-                if args.with_formats:
+                if args.suite == "choices":
+                    item["prompt"], labels = choice_prompt(item["prompt"], args.rotate_choices)
+                    if args.with_formats:
+                        item["choices"] = labels
+                elif args.with_formats:
                     item.update(answer_format(case["category"], case["prompt"]))
                 print(json.dumps(item))
         else:

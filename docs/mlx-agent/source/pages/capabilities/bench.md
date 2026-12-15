@@ -82,7 +82,7 @@ python3 scripts/answer_quality.py --suite reasoning --score < answers.jsonl
 ```
 
 Each input needs a unique string `id` and a nonempty `prompt`. Every mode
-except `fixed` also needs one answer format. Both holdout exporters derive
+except `fixed` also needs one answer format. The holdout exporters derive
 alternatives from the question. Keep scoring keys out of the input.
 
 ```json
@@ -164,7 +164,7 @@ In `selective` mode, `--verify-arithmetic` solves supported explicit calculation
 before generation. These rows have `verification` set to `calculated`, zero model
 requests and an empty `model_answer`. They earn no credit under `--model-only`.
 An all-calculation batch can skip loading the tokenizer and weights. Omit
-both verification options to get a model answer for every question.
+all verification options to get a model answer for every question.
 
 For model requests the draft is capped at 80 tokens for choices or 128 for
 integers. A review slot is reserved only when two complete answers and at
@@ -189,6 +189,47 @@ The original prediction stays in place even if the reviewer is more confident.
 Compare `first_answer`, `review_answer` and `review_confidence` when a review
 runs. The `review` field records `agreed`, `unresolved`,
 `not_needed` or `no_budget`.
+
+### Verify multiple-choice answers
+
+Use `--verify-choices` with `--mode selective` for questions that state all
+the facts and end with a list matching the `choices` field. For example,
+the clues below force blue into the last position.
+
+```json
+{"id":"tiles","prompt":"The red tile is above the blue tile. The red tile is above the white tile. The white tile is not third from the top. What is the lowest tile? Reply with one of blue, white, red.","choices":["blue","white","red"]}
+```
+
+The verifier accepts 2–8 distinct single-word labels using English letters
+and up to 4,096 characters per prompt. It recognizes three forms.
+
+| Question | Check |
+|---|---|
+| Which tile is second from the top? | Combine relative positions and excluded ranks along one axis. Every complete order must give the same answer at the requested position. |
+| Which bag has the second fewest coins? | Require one nonnegative integer per bag, matching units and no ties. A heading or the first count in a list can supply a shared unit. |
+| Who held the key immediately before Jo? | Follow an explicit chain such as "The key travels from Fay to Jo, then to Max." Each holder must occur once and steps must stay within the chain. |
+
+A proved answer has `verification` set to `deduced`, zero requests and an
+empty `model_answer`. An ambiguous rank, inconsistent facts or unfamiliar
+wording sends the original question to the model with `verification` set to
+`unchecked`. A fully solved batch skips loading the model.
+
+The `choices` suite has 16 questions per form and 16 other questions.
+Compare a model run with the verified run on identical prompts.
+
+```bash
+python3 scripts/answer_quality.py --suite choices --prompts --with-formats > questions.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --sampling qwen3 < questions.jsonl > baseline.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --sampling qwen3 --verify-choices < questions.jsonl > verified.jsonl
+python3 scripts/answer_quality.py --suite choices --score < baseline.jsonl
+python3 scripts/answer_quality.py --suite choices --score < verified.jsonl
+```
+
+To check sensitivity to option order, add `--rotate-choices` to the export
+and repeat both runs. This moves the first option to the end, preserving
+the question ID, sampling seed and correct label. Compare answers by ID
+and score each order separately. Use the baseline for model accuracy.
+`--model-only` counts skipped predictions as misses on the verified run.
 
 ## Workloads
 

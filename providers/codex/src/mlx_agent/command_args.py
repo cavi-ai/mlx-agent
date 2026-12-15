@@ -257,7 +257,7 @@ def _parse_bench(tokens):
         return _parse_bench_coding(tokens)
     argv, index = ["bench", "run"], 1
     replay = any(pair == ("--workload", "replay") for pair in zip(tokens, tokens[1:]))
-    seen = set()
+    seen = {}
     values = {
         "--repo": (lambda value: _model(value), "repo"),
         "--runtime": (lambda value: value if value in _BENCH_RUNTIMES else None, "runtime"),
@@ -280,7 +280,7 @@ def _parse_bench(tokens):
         if flag == "--json":
             if flag in seen:
                 raise CommandArgumentError("duplicate flag: --json")
-            seen.add(flag)
+            seen[flag] = True
             argv.append(flag)
             index += 1
         elif flag in values:
@@ -289,14 +289,15 @@ def _parse_bench(tokens):
             value = values[flag][0](_value(tokens, index, flag))
             if value is None:
                 raise CommandArgumentError("invalid {0} value".format(values[flag][1]))
-            seen.add(flag)
+            seen[flag] = value
             argv.extend([flag, value])
             index += 2
         else:
             raise CommandArgumentError("unsupported Bench argument: {0}".format(flag))
-    for required in ("--repo", "--runtime"):
-        if required not in seen:
-            raise CommandArgumentError("Bench run requires {0}".format(required))
+    if "--runtime" not in seen:
+        raise CommandArgumentError("Bench run requires --runtime")
+    if "--repo" not in seen and seen["--runtime"] != "mlx_lm":
+        raise CommandArgumentError("Bench run requires --repo")
     return argv
 
 

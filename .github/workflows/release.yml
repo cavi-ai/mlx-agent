@@ -1,6 +1,6 @@
 name: Release
 
-# Cuts the GitHub Release for a v* tag, publishes the Python package to PyPI,
+# Cuts the release for a v* tag, publishes the Python package to PyPI,
 # and hands the documentation artifact to every consumer that subscribes to
 # cavi-oss-release. Plugin hosts install from this repository; the PyPI package
 # carries the CLI and MCP server for hosts without a plugin system.
@@ -119,26 +119,38 @@ jobs:
             echo "url=https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
           } >> "$GITHUB_OUTPUT"
 
-      # Release creation and the consumer dispatch still use the GitHub CLI.
-      - name: Publish the GitHub Release
-        if: vars.RELEASE_AUTOMATION == 'true'
+      # A re-run updates the release notes and replaces the asset.
+      - name: Publish the release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TOKEN: ${{ github.token }}
           TAG: ${{ steps.identity.outputs.tag }}
           VERSION: ${{ steps.identity.outputs.version }}
           ASSET: ${{ steps.artifact.outputs.asset }}
           SHA256: ${{ steps.artifact.outputs.sha256 }}
         run: |
           set -euo pipefail
-          notes="$(mktemp)"
+          api="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}/releases"
+          auth="Authorization: token ${TOKEN}"
+          notes="$RUNNER_TEMP/notes.md"
+          release="$RUNNER_TEMP/release.json"
           python3 scripts/release_notes.py --version "$VERSION" > "$notes"
           printf '\n\n`%s`\n\nsha256 `%s`\n' "$ASSET" "$SHA256" >> "$notes"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "mlx-agent $TAG" --notes-file "$notes"
-            gh release upload "$TAG" "$ASSET" --clobber
+          payload="$(python3 -c 'import json, os, sys; print(json.dumps({"tag_name": os.environ["TAG"], "name": "mlx-agent " + os.environ["TAG"], "body": open(sys.argv[1], encoding="utf-8").read()}))' "$notes")"
+          status="$(curl -sS -o "$release" -w '%{http_code}' -H "$auth" "$api/tags/$TAG")"
+          if [[ "$status" == 200 ]]; then
+            id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$release")"
+            curl -fsS -X PATCH -H "$auth" -H 'Content-Type: application/json' -d "$payload" "$api/$id" > "$release"
+          elif [[ "$status" == 404 ]]; then
+            curl -fsS -X POST -H "$auth" -H 'Content-Type: application/json' -d "$payload" "$api" > "$release"
           else
-            gh release create "$TAG" "$ASSET" --title "mlx-agent $TAG" --notes-file "$notes"
+            echo "::error::Release lookup for $TAG returned HTTP $status"
+            exit 1
           fi
+          id="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$release")"
+          for old in $(python3 -c 'import json, os, sys; print(" ".join(str(a["id"]) for a in json.load(open(sys.argv[1])).get("assets") or [] if a["name"] == os.environ["ASSET"]))' "$release"); do
+            curl -fsS -X DELETE -H "$auth" "$api/$id/assets/$old"
+          done
+          curl -fsS -X POST -H "$auth" -F "attachment=@${ASSET}" "$api/$id/assets?name=${ASSET}" > /dev/null
 
   pypi:
     needs: release
@@ -166,6 +178,7 @@ jobs:
           fi
           uv publish --trusted-publishing never --check-url https://pypi.org/simple/ dist/*
 
+  # The consumer dispatch still uses the GitHub CLI.
   notify-consumers:
     needs: release
     if: vars.RELEASE_AUTOMATION == 'true'

@@ -160,7 +160,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn(gate, self.workflow)
 
     def test_release_publishes_the_artifact_and_notifies_consumers(self):
-        self.assertIn("gh release create", self.workflow)
+        self.assertIn('/api/v1/repos/${GITHUB_REPOSITORY}/releases', self.workflow)
+        self.assertIn('-F "attachment=@${ASSET}"', self.workflow)
         self.assertIn("release_envelope.py manifest", self.workflow)
         self.assertIn("release_envelope.py dispatch", self.workflow)
         self.assertIn("CONSUMER_DISPATCH_TOKEN", self.workflow)

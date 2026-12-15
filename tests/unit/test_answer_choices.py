@@ -22,6 +22,58 @@ def relation(text, labels=("Mae", "Ben", "Ari")):
 
 
 class SemanticChoiceTests(unittest.TestCase):
+    def test_elapsed_time_uses_one_scale_and_keeps_facts_in_source_order(self):
+        facts = "Mae took 1 minute. Ben took 55 seconds. Ari took 65000 milliseconds. "
+        for labels in itertools.permutations(("Mae", "Ben", "Ari")):
+            item = relation(facts + "Who was fastest", labels)
+            self.assertEqual(item.check("Mae"), ("Ben", "corrected"))
+            self.assertEqual(item.prompt.splitlines()[:-1], [
+                "Mae = 60000 milliseconds.", "Ben = 55000 milliseconds.", "Ari = 65000 milliseconds.",
+            ])
+            self.assertEqual(relation(facts + "Who took the second longest time", labels).proof, "Mae")
+        for invalid in ("60 seconds", "1 seconds", "1 hour later", "55 minutes each", "50 yards"):
+            self.assertIsNone(relation(facts.replace("55 seconds", invalid) + "Who was fastest"))
+
+    def test_measurements_constrain_only_the_measured_people(self):
+        facts = "Ben is 175 centimeters tall. Mae is 2 meters tall. "
+        self.assertEqual(relation(facts + "Ari is taller than Mae. Who is second tallest").proof, "Mae")
+        self.assertEqual(relation(facts + "Ari is taller than Ben. Who is shortest").proof, "Ben")
+        for clue in ("Ari is taller than Ben", "Ben is taller than Ari and Ari is taller than Mae",
+                     "Ari is 10 years old", "Leo is taller than Ben", "Ben is 3 meters tall",
+                     "Ari is not taller than Mae", "Ari is taller than Ben or Mae"):
+            self.assertIsNone(relation(facts + clue + ". Who is tallest"), clue)
+        self.assertEqual(relation("Ari weighed 2 kilograms. Mae weighed 950 grams. "
+                                  "Ben was heavier than Ari. Who was lightest").proof, "Mae")
+
+    def test_relative_clues_must_force_the_requested_rank(self):
+        facts = "Ari is older than Ben and Ben is younger than Mae. "
+        self.assertEqual(relation(facts + "Who is youngest").proof, "Ben")
+        self.assertIsNone(relation(facts + "Who is the second oldest"))
+        self.assertIsNone(relation(facts + "Ben is older than Ari. Who is youngest"))
+        self.assertIsNone(relation(facts + "Who was youngest"))
+        self.assertIsNone(relation(facts + "Who is fourth youngest"))
+
+    def test_relative_holder_checks_stops_and_chain_boundaries(self):
+        facts = "Ari gave a map to Ben. The next stop was Mae, followed by Jo. "
+        labels = ("Mae", "Ben", "Ari", "Jo")
+        self.assertEqual(relation(facts + "Who had the map just before Mae", labels).proof, "Ben")
+        self.assertEqual(relation(facts + "Who held the map two steps after Ben", labels).proof, "Jo")
+        for query in ("Who held the map just before Ari", "Who had the map one step after Jo",
+                      "Who had the key just before Mae", "Who gave the map to Jo"):
+            self.assertIsNone(relation(facts + query, labels))
+        for broken in (facts.replace("by Jo", "by Ben"), facts.replace(", followed by Jo", "")):
+            self.assertIsNone(relation(broken + "Who had the map just before Mae", labels))
+
+    def test_eligibility_requires_matching_action_and_exclusions(self):
+        intro = "The judge must choose one of Mae, Ben, Ari. "
+        query = "Who can be chosen"
+        for clauses in ("Mae and Ari withdrew.", "Ari is unavailable. Mae cannot be chosen."):
+            self.assertEqual(relation(intro + clauses + " " + query).proof, "Ben")
+        for bad in ("Mae withdrew.", "Mae and Ari is unavailable.", "Mae and Ari cannot be invited.",
+                    "Ari and Leo withdrew.", "Mae and Ari withdrew. Ben is ineligible."):
+            self.assertIsNone(relation(intro + bad + " " + query))
+        self.assertIsNone(relation(intro + "Mae and Ari withdrew. Who can be nominated"))
+
     def test_source_facts_keep_their_order_when_options_and_rank_change(self):
         facts = "Mae earned 10 stars. Ben earned 2 stars. Ari earned 0 stars. "
         for labels in itertools.permutations(("Mae", "Ben", "Ari")):
@@ -161,13 +213,18 @@ class ChoiceTests(unittest.TestCase):
             self.assertEqual(json.loads(run(*flags, "--semantic-choices").stdout), json.loads(result.stdout))
             counts = dict(id="scores", choices=["Mae", "Rex"], prompt="Mae scored 8 points. Rex scored 15 points. "
                           "Who scored the most points? Reply with one of Rex, Mae.")
-            direct = run(*flags, extra=[counts])
+            elapsed = dict(id="time", choices=["Maya", "Tess"], prompt="Maya took 1 minute. Tess took 55 seconds. "
+                           "Who was fastest? Reply with one of Maya, Tess.")
+            direct = run(*flags, extra=[counts, elapsed])
             self.assertEqual(direct.returncode, 0, direct.stderr)
-            first, proof = map(json.loads, direct.stdout.splitlines())
+            first, proof, time = map(json.loads, direct.stdout.splitlines())
             self.assertEqual(first, json.loads(result.stdout))
             self.assertEqual(proof, dict(id="scores", answer="Rex", model_answer="", verification="deduced",
                                          choice_relation="quantity", requests=0, input_tokens=0,
                                          output_tokens=0, limit=0, truncated=False))
-            audit = run(*flags, "--semantic-choices", extra=[counts])
+            self.assertEqual(time, dict(proof, id="time", answer="Tess", choice_relation="measurement"))
+            tied = dict(elapsed, prompt=elapsed["prompt"].replace("55", "60"))
+            self.assertEqual(run(*flags, extra=[tied]).returncode, 2)
+            audit = run(*flags, "--semantic-choices", extra=[counts, elapsed])
             self.assertEqual((audit.returncode, audit.stdout), (2, ""))
             self.assertIn("local MLX snapshot", audit.stderr)

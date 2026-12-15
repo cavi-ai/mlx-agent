@@ -2,10 +2,11 @@
 from dataclasses import dataclass
 import re
 
+from .answer_comparisons import ORDINALS as _ORDINALS, parse_comparison
 
-_ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth")
 _COUNTS = ("One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight")
-_OFFSETS = {"immediately": 1, "one step": 1, **{f"{n.lower()} steps": i for i, n in enumerate(_COUNTS[1:], 2)}}
+_OFFSETS = {"just": 1, "immediately": 1, "one step": 1,
+            **{f"{n.lower()} steps": i for i, n in enumerate(_COUNTS[1:], 2)}}
 _AXES = {
     "top": ("bottom", ("above", "over"), ("below", "under")),
     "left": ("right", ("left of",), ("right of",)),
@@ -102,21 +103,27 @@ def _quantity(facts, query, choices):
     return order[_ORDINALS.index(ordinal)]
 
 
-def _handoff(facts, query, choices):
-    match = re.fullmatch(r"Who held the ([a-z]+) (immediately|[a-z]+ steps?) (before|after) ([A-Za-z]+)", query)
-    if not match or match[2] not in _OFFSETS or match[4] not in choices:
+def _relative_holder(chain, noun, query):
+    match = re.fullmatch(
+        rf"Who (?:had|held) the {noun} (just|immediately|[a-z]+ steps?) (before|after) ([A-Za-z]+)", query,
+    )
+    if not match or match[1] not in _OFFSETS or match[3] not in chain:
         return None
+    delta = _OFFSETS[match[1]]
+    index = chain.index(match[3]) + (delta if match[2] == "after" else -delta)
+    return chain[index] if 0 <= index < len(chain) else None
+
+
+def _handoff(facts, query, choices):
     route = re.fullmatch(
-        rf"(?:A|The) {match[1]} travels from ([A-Za-z]+ to [A-Za-z]+(?:, then to [A-Za-z]+)*)", facts,
+        r"(?:A|The) ([a-z]+) travels from ([A-Za-z]+ to [A-Za-z]+(?:, then to [A-Za-z]+)*)", facts,
     )
     if not route:
         return None
-    names = re.split(r", then to | to ", route[1])
+    names = re.split(r", then to | to ", route[2])
     if len(names) != len(choices) or set(names) != set(choices):
         return None
-    delta = _OFFSETS[match[2]]
-    index = names.index(match[4]) + (delta if match[3] == "after" else -delta)
-    return names[index] if 0 <= index < len(names) else None
+    return _relative_holder(names, route[1], query)
 
 
 def _choice_parts(question):
@@ -142,7 +149,7 @@ def verified_choice(question):
         return None
     facts, query = parts
     choices = question.choices
-    if query.startswith("Who held "):
+    if query.startswith(("Who held ", "Who had ")):
         return _handoff(facts, query, choices)
     if " has the " in query:
         return _quantity(facts, query, choices)
@@ -219,17 +226,29 @@ def _events(lines, query, names):
 
 def _transfers(lines, query, names):
     first = re.fullmatch(r"([A-Za-z]+) (gave|sent|passed|handed) (?:a|the) ([a-z]+) to ([A-Za-z]+)", lines[0])
-    if not first or len(lines) != len(names) - 1:
+    if not first:
         return None
     chain = [first[1], first[4]]
     verbs = [first[2]]
     for line in lines[1:]:
+        stops = re.fullmatch(r"The next stop was ([A-Za-z]+(?:, followed by [A-Za-z]+)*)", line)
+        if stops:
+            holders = stops[1].split(", followed by ")
+            chain.extend(holders)
+            verbs.extend([None] * len(holders))
+            continue
         link = re.fullmatch(r"([A-Za-z]+) (gave|sent|passed|handed) it to ([A-Za-z]+)", line)
         if not link or link[1] != chain[-1]:
             return None
         chain.append(link[3])
         verbs.append(link[2])
-    if set(chain) != names:
+    if len(chain) != len(names) or set(chain) != names:
+        return None
+    if answer := _relative_holder(chain, first[3], query):
+        prompt = f"Order of holders of the {first[3]}\n{' -> '.join(chain)}\n{query}?"
+        return SemanticChoice("transfer", prompt, answer)
+    if None in verbs:
+        # A stop identifies the holder, but does not specify the act of transfer.
         return None
     received = re.fullmatch(rf"Who received the {first[3]} from ([A-Za-z]+)", query)
     sent = re.fullmatch(rf"Who (gave|sent|passed|handed) the {first[3]} to ([A-Za-z]+)", query)
@@ -246,6 +265,16 @@ def _transfers(lines, query, names):
     return SemanticChoice("transfer", "\n".join([*pairs, f"Who {role} {target}?"]), answer)
 
 
+def _remaining(pool, excluded, names):
+    if len(pool) != len(names) or set(pool) != names:
+        return None
+    if len(excluded) != len(names) - 1 or len(set(excluded)) != len(excluded) or not names.issuperset(excluded):
+        return None
+    prompt = (f"All names = {', '.join(pool)}\nExcluded names = {', '.join(excluded)}\n"
+              "Which name is missing from the excluded names?")
+    return SemanticChoice("exclusion", prompt, (names - set(excluded)).pop())
+
+
 def _exclusions(lines, query, names):
     request = re.fullmatch(r"Who has the ([a-z]+)", query)
     if not request:
@@ -255,8 +284,6 @@ def _exclusions(lines, query, names):
     if not intro:
         return None
     pool = intro[1].split(", ")
-    if len(pool) != len(names) or set(pool) != names:
-        return None
     excluded = []
     for line in lines[1:]:
         pair = re.fullmatch(rf"Neither ([A-Za-z]+) nor ([A-Za-z]+) has (?:it|the {noun})", line)
@@ -267,11 +294,31 @@ def _exclusions(lines, query, names):
             excluded.append(single[1])
         else:
             return None
-    if len(excluded) != len(names) - 1 or len(set(excluded)) != len(excluded) or not names.issuperset(excluded):
+    return _remaining(pool, excluded, names)
+
+
+def _eligibility(lines, query, names):
+    actions = {"select": "selected", "choose": "chosen", "invite": "invited", "nominate": "nominated"}
+    intro = re.fullmatch(
+        r"The [a-z]+ must ([a-z]+) one of ([A-Za-z]+(?:, [A-Za-z]+)+)", lines[0],
+    )
+    if not intro or intro[1] not in actions:
         return None
-    prompt = (f"All names = {', '.join(pool)}\nExcluded names = {', '.join(excluded)}\n"
-              "Which name is missing from the excluded names?")
-    return SemanticChoice("exclusion", prompt, (names - set(excluded)).pop())
+    action = actions[intro[1]]
+    if query != f"Who can be {action}":
+        return None
+    excluded = []
+    for line in lines[1:]:
+        group = re.fullmatch(r"([A-Za-z]+)(?: and ([A-Za-z]+))? (.+)", line)
+        if not group:
+            return None
+        verb = "are" if group[2] else "is"
+        if group[3] not in ("withdrew", f"{verb} unavailable", f"{verb} ineligible", f"cannot be {action}"):
+            return None
+        excluded.append(group[1])
+        if group[2]:
+            excluded.append(group[2])
+    return _remaining(intro[2].split(", "), excluded, names)
 
 
 def semantic_choice(question):
@@ -282,7 +329,12 @@ def semantic_choice(question):
     facts, query = parts
     lines = facts.split(". ")
     names = set(question.choices)
-    for parse in (_scores, _events, _transfers, _exclusions):
+    if order := parse_comparison(lines, query, names):
+        answer = _forced_rank(names, order.before, dict.fromkeys(names, ()), order.rank)
+        if answer is not None:
+            return SemanticChoice(order.kind, order.prompt, answer)
+        return None
+    for parse in (_scores, _events, _transfers, _exclusions, _eligibility):
         result = parse(lines, query, names)
         if result is not None:
             return result

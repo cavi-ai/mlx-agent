@@ -35,6 +35,35 @@ directly into a user message. Requests larger than 256 KiB and unsupported
 message layouts keep their places. The worker verifies the actual tokens
 before reusing any cache entry.
 
+### Group requests with reusable prefixes
+
+Use `--adaptive-prefix-scheduling` for bursts that revisit several long system
+prompts. Include it with `--shared-prefix-cache-mib` in both the preview and
+confirmed launch. Choose either adaptive or serial scheduling. Omitting both
+keeps the default concurrency and queue order.
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 256 --adaptive-prefix-scheduling --json
+```
+
+Adaptive scheduling allows at most two active requests and respects a lower
+configured limit. When a caller has the queue to itself, the gateway looks
+for likely matches among the next four eligible requests. It can wait for an
+active peer to finish, then admit two matching requests together or let one
+match run alone. The gateway sets a 250 ms deadline for each hold, then
+resumes normal admission. A competing caller, cancellation or failed request
+ends the hold early. The gateway never waits for a future request to arrive.
+
+At most one group of up to two requests can pass a waiting request. The same
+message, size and token verification rules as serial scheduling apply.
+`queue.prefix_holds` counts decisions to leave one slot temporarily idle.
+`queue.prefix_promotions` counts individual requests moved forward.
+
+Size the cache for the model's key and value tensors. The same prompt length
+can require different budgets on different models. Check cache hits, time to
+first token, tail latency and requests per second together. For mostly unique
+prompts or long generations, the default order may give better throughput.
+
 ## Prompt prefix cache
 
 A JIT MLX-VLM endpoint can reuse the prompt prefix of an earlier request, so a growing agent

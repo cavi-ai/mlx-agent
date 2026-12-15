@@ -26,6 +26,110 @@ DIGEST = hashlib.sha256(AUTH_PROBE.encode()).hexdigest()
 
 
 class FairAdmissionQueueUnitTests(unittest.TestCase):
+    def test_adaptive_prefix_pairs_avoid_mixing_and_bound_bypass(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for first, second in ((0, 1), (1, 0)):
+            with self.subTest(first=first):
+                queue = FairAdmissionQueue(max_active=2, adaptive_prefix=True)
+                active = [queue.enqueue(prefix_key=k) for k in (b"A", b"B")]
+                left, right, a, b, repeat = [queue.enqueue(prefix_key=k)
+                                             for k in (b"C", b"D", b"A", b"B", b"A")]
+                self.assertEqual((left.position, a.position), (1, 3))
+                active[first].release(successful=True)
+                self.assertEqual((queue.active_count, queue.depth), (1, 5))
+                active[second].release(successful=True)
+                self.assertEqual((a.state, b.state), ("active", "active"))
+                self.assertEqual((left.position, right.position, repeat.position), (1, 2, 3))
+                b.release(successful=True)
+                a.release(successful=True)
+                self.assertEqual((left.state, right.state, repeat.position), ("active", "active", 1))
+                self.assertEqual(queue.snapshot()["prefix_promotions"], 2)
+
+    def test_adaptive_single_match_limits_admission_until_release(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue, QueueFullError
+
+        queue = FairAdmissionQueue(max_active=2, max_queued=2, adaptive_prefix=True)
+        first, second, cold, warm = [queue.enqueue(prefix_key=k) for k in (b"A", b"B", b"C", b"B")]
+        first.release(successful=True)
+        with self.assertRaises(QueueFullError):
+            queue.check_capacity()
+        second.release(successful=True)
+        self.assertEqual((warm.state, cold.position), ("active", 1))
+        self.assertGreater(queue.snapshot()["estimated_wait_ms"], 0)
+        self.assertGreater(queue.snapshot()["prefix_holds"], 0)
+        another = queue.enqueue(prefix_key=b"D")
+        self.assertTrue(another.cancel())
+        warm.release()
+        self.assertEqual(cold.state, "active")
+        self.assertEqual(queue.enqueue(prefix_key=b"E").state, "active")
+
+    def test_adaptive_prefix_falls_back_on_contention_or_failure(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for case in ("caller", "failure", "cancel", "ineligible", "weight", "window"):
+            with self.subTest(case=case):
+                queue = FairAdmissionQueue(max_active=2, adaptive_prefix=True)
+                a, b = [queue.enqueue(prefix_key=k) for k in (b"A", b"B")]
+                first = queue.enqueue(prefix_key=None if case == "ineligible" else b"C",
+                                      cost=2 if case == "weight" else 1)
+                if case == "window":
+                    for _ in range(3):
+                        queue.enqueue(prefix_key=b"D")
+                match = queue.enqueue(prefix_key=b"A")
+                if case == "caller":
+                    other = queue.enqueue("other", prefix_key=b"A")
+                a.release(successful=True)
+                if case == "cancel":
+                    self.assertTrue(match.cancel())
+                b.release(successful=case != "failure")
+                self.assertEqual(first.state, "active")
+                if case == "caller":
+                    self.assertEqual((other.state, match.position), ("active", 1))
+                self.assertEqual(queue.snapshot()["prefix_promotions"], 0)
+
+    def test_adaptive_hold_ends_on_deadline_cancellation_or_new_caller(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        for case in ("timeout", "cancel", "arrival", "close"):
+            with self.subTest(case=case):
+                offset = 0.0
+                queue = FairAdmissionQueue(max_active=2, max_queued=2, adaptive_prefix=True,
+                                           clock=lambda: time.monotonic() + offset)
+                a, slow, first, match = [queue.enqueue(prefix_key=k) for k in (b"A", b"B", b"C", b"A")]
+                a.release(successful=True)
+                self.assertEqual((slow.state, first.state), ("active", "queued"))
+                if case == "timeout":
+                    offset += 0.25
+                    self.assertIs(first.wait(timeout=1), first)
+                elif case == "cancel":
+                    self.assertTrue(match.cancel())
+                elif case == "arrival":
+                    self.assertEqual(queue.enqueue("other").state, "queued")
+                else:
+                    self.assertEqual(queue.close(), [first, match])
+                    slow.release(successful=True)
+                    self.assertEqual(queue.active_count, 0)
+                    continue
+                self.assertEqual(first.state, "active")
+                self.assertEqual(queue.snapshot()["prefix_promotions"], 0)
+
+    def test_adaptive_worker_respects_limits_and_chat_eligibility(self):
+        from mlx_agent.jit_serve import ModelWorker
+
+        config = dict(local_path="/unused", runtime="mlx_lm",
+                      shared_prefix_cache={"mib": 25, "scheduling": "adaptive"})
+        self.assertEqual(ModelWorker(dict(config, max_active_requests=1)).admission_queue.max_active, 1)
+        worker = ModelWorker(config)
+        self.assertEqual(worker.admission_queue.max_active, 2)
+        body = {"messages": [{"role": "system", "content": "system"}, {"role": "user", "content": "input"}]}
+        active, peer, first, later = [worker.enqueue_inference({}, body, chat=chat, request_bytes=123)
+                                     for chat in (True, True, False, True)]
+        active.release(successful=True)
+        self.assertEqual((first.state, later.position), ("active", 1))
+        peer.release(successful=True)
+        self.assertEqual(later.state, "active")
+
     def test_prefix_preference_respects_caller_turns_and_bounds_delay(self):
         from mlx_agent.admission_queue import FairAdmissionQueue
 

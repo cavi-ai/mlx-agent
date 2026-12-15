@@ -162,14 +162,15 @@ class ModelWorker:
         self.inference_telemetry = InferenceTelemetry()
         max_active = config.get("max_active_requests", DEFAULT_MAX_ACTIVE)
         prefix = config.get("shared_prefix_cache") or {}
-        self.serial_prefix_scheduling = config.get("runtime") == "mlx_lm" and prefix.get("scheduling") == "serial"
-        if self.serial_prefix_scheduling:
+        self.prefix_scheduling = prefix.get("scheduling") if config.get("runtime") == "mlx_lm" else None
+        if self.prefix_scheduling == "serial":
             max_active = 1
         max_queued = config.get("max_queued_requests", DEFAULT_MAX_QUEUED)
         self.queue_keepalive_seconds = float(config.get("queue_keepalive_seconds", DEFAULT_QUEUE_KEEPALIVE_SECONDS))
         self.admission_queue = FairAdmissionQueue(
             max_active=DEFAULT_MAX_ACTIVE if max_active is None else max_active,
             max_queued=DEFAULT_MAX_QUEUED if max_queued is None else max_queued,
+            adaptive_prefix=self.prefix_scheduling == "adaptive",
             estimator=self._estimate_queue_wait_ms,
         )
         defaults = config.get('request_defaults', {})
@@ -335,7 +336,7 @@ class ModelWorker:
 
     def enqueue_inference(self, headers, body, *, chat, request_bytes):
         key = None
-        if self.serial_prefix_scheduling and chat and request_bytes <= 256 * 1024:
+        if self.prefix_scheduling in ("serial", "adaptive") and chat and request_bytes <= 256 * 1024:
             key = _prefix_key(body)
         return self.admission_queue.enqueue(caller_key(headers), prefix_key=key)
 

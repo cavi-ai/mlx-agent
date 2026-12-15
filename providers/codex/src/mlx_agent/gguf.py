@@ -1021,23 +1021,37 @@ def _config_structure(value):
     return hashlib.sha256("|".join(fields).encode("utf-8")).hexdigest()[:16]
 
 
-def _mlx_files(directory):
-    """(relative path, size, file identity) of every file in an MLX folder, cache symlinks followed.
-
-    None when a file cannot be read, such as a cache symlink whose blob is gone.
+def _model_files(directory, *, storage, compare):
+    """Read each file identity once. Storage includes hidden trees. Duplicate
+    review ignores those trees and requires every included file to be readable.
     """
-    base = Path(directory)
-    files = []
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-        dirnames[:] = sorted(name for name in dirnames if name not in _SKIP_DIRECTORIES and not name.startswith("."))
-        for filename in filenames:
-            location = Path(dirpath) / filename
+    stored, comparable = [], []
+    base = str(Path(directory))
+    for folder, dirs, names in os.walk(base, followlinks=False):
+        if not storage:
+            dirs[:] = [d for d in dirs if d not in _SKIP_DIRECTORIES and not d.startswith(".")]
+        dirs.sort()
+        relative = "" if folder == base else os.path.relpath(folder, base)
+        include = compare and not any(
+            part.startswith(".") or part in _SKIP_DIRECTORIES for part in relative.split(os.sep)
+        )
+        for name in sorted(names):
+            # A parent component after a symlink must be resolved by the filesystem.
+            path = name if folder == "." else os.path.join(folder, name)
             try:
-                stat = location.stat()
+                info = os.stat(path)
             except OSError:
-                return None
-            files.append((location.relative_to(base).as_posix(), stat.st_size, (stat.st_dev, stat.st_ino)))
-    return sorted(files)
+                if include:
+                    comparable = None
+                continue
+            if storage:
+                stored.append(_file_record(path, info))
+            if include and comparable is not None:
+                key = relative.replace(os.sep, "/") + "/" + name if relative else name
+                comparable.append((key, info.st_size, (info.st_dev, info.st_ino)))
+    if comparable:
+        comparable.sort()
+    return stored, comparable
 
 
 def _mlx_quantization(output):
@@ -1188,11 +1202,18 @@ def group_mlx_duplicates(outputs, signature=True, ollama=()):
     Ollama safetensors models share a model name (without its parameter count)
     and architecture at different bit widths.
     """
+    return _group_mlx_duplicates(outputs, signature, ollama, files_by_path=None)
+
+
+def _group_mlx_duplicates(outputs, signature, ollama, files_by_path):
     described = []
     for output in outputs:
         if output.get("runtime") == "strata":
             continue
-        files = _mlx_files(output["path"])
+        if files_by_path is None:
+            _, files = _model_files(output["path"], storage=False, compare=True)
+        else:
+            files = files_by_path[output["path"]]
         if files is None:
             continue
         weights = [item for item in files if item[0].endswith(".safetensors")]
@@ -1289,16 +1310,11 @@ def _stored_file(location):
         stat = Path(location).stat()
     except OSError:
         return None
+    return _file_record(location, stat)
+
+
+def _file_record(location, stat):
     return {"id": "{0}:{1}".format(stat.st_dev, stat.st_ino), "path": str(location), "bytes": stat.st_size}
-
-
-def _folder_files(directory):
-    """Every file in a model folder, hidden ones included: they leave with the folder."""
-    files = []
-    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
-        dirnames.sort()
-        files.extend(item for item in (_stored_file(Path(dirpath) / name) for name in sorted(filenames)) if item)
-    return files
 
 
 def _gguf_items(entries):
@@ -1336,13 +1352,17 @@ def _gguf_items(entries):
     return items
 
 
-def _storage_items(entries, outputs, ollama):
+def _storage_items(entries, outputs, ollama, *, files_by_path=None):
     items = _gguf_items(entries)
     for output in outputs:
+        compare = files_by_path is not None and output.get("runtime") != "strata"
+        stored, comparable = _model_files(output["path"], storage=True, compare=compare)
+        if compare:
+            files_by_path[output["path"]] = comparable
         items.append({
             "path": output["path"], "kind": "folder", "format": output.get("format", "mlx"),
             "name": _mlx_name(output["path"]), "model_key": _mlx_model_key(output["path"]),
-            "shape": output.get("shape"), "files": _folder_files(output["path"]),
+            "shape": output.get("shape"), "files": stored,
         })
     for model in ollama:
         files = [_stored_file(location) for location in [model["path"]] + model.get("blobs", [])]
@@ -1426,7 +1446,11 @@ def storage(entries, outputs, ollama, roots, assets=()):
     also reports ``total_bytes``, every file beneath it, and ``other``: where the
     bytes that belong to no recognized model sit.
     """
-    items = sorted(_storage_items(entries, outputs, ollama) + list(assets), key=lambda item: item["path"])
+    return _storage_report(_storage_items(entries, outputs, ollama), roots, assets)
+
+
+def _storage_report(models, roots, assets):
+    items = sorted(models + list(assets), key=lambda item: item["path"])
     claimed = set()
     by_root = {root: 0 for root in roots}
     by_store = {}
@@ -1501,11 +1525,16 @@ def inventory(gguf_roots, mlx_roots=(), receipts=(), signature=True, limit=MAX_S
     outputs = scan_mlx_outputs(mlx_roots or gguf_roots, limit=limit, errors=errors)
     ollama = scan_ollama(list(gguf_roots) + list(mlx_roots), signature=signature, limit=limit)
     paired = pair_conversions(entries, outputs, receipts)
-    duplicates = group_duplicates(paired + _ollama_gguf_entries(ollama)) + group_mlx_duplicates(
-        outputs, signature=signature, ollama=ollama)
+    # Keep this snapshot local to one inventory. A subsequent scan must see edits
+    # even when the containing directory's modification time is unchanged.
+    files_by_path = {}
+    models = _storage_items(paired, outputs, ollama, files_by_path=files_by_path)
+    duplicates = group_duplicates(paired + _ollama_gguf_entries(ollama)) + _group_mlx_duplicates(
+        outputs, signature, ollama, files_by_path)
+    del files_by_path
     from .standalone_assets import scan as scan_assets
     all_roots = list(dict.fromkeys([str(Path(root).expanduser()) for root in list(gguf_roots) + list(mlx_roots or gguf_roots)]))
-    assets, asset_duplicates, asset_scan = scan_assets(all_roots, _storage_items(paired, outputs, ollama), limit, compare_assets, asset_exclude_roots)
+    assets, asset_duplicates, asset_scan = scan_assets(all_roots, models, limit, compare_assets, asset_exclude_roots)
     duplicates.extend(asset_duplicates)
     for group in duplicates:
         group["group_id"] = "{0}:{1}".format(group["kind"], group["identity"])
@@ -1514,7 +1543,7 @@ def inventory(gguf_roots, mlx_roots=(), receipts=(), signature=True, limit=MAX_S
         "gguf": [str(Path(root).expanduser()) for root in gguf_roots],
         "mlx": [str(Path(root).expanduser()) for root in (mlx_roots or gguf_roots)],
     }
-    stored = storage(paired, outputs, ollama, list(dict.fromkeys(roots["gguf"] + roots["mlx"])), assets)
+    stored = _storage_report(models, all_roots, assets)
     sizes = {item["path"]: item["bytes"] for item in stored["items"]}
     for output in outputs:
         output["bytes"] = sizes.get(output["path"], 0)

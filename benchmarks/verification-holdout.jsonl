@@ -1,0 +1,96 @@
+{"id":"expression-01","category":"expression","prompt":"Calculate 27 + 36 * 4. Reply with one integer.","expected":"171"}
+{"id":"expression-02","category":"expression","prompt":"Calculate 209 - 17 * 6. Reply with one integer.","expected":"107"}
+{"id":"expression-03","category":"expression","prompt":"Calculate 152 / 8 + 11. Reply with one integer.","expected":"30"}
+{"id":"expression-04","category":"expression","prompt":"Calculate 72 - 18 / 3. Reply with one integer.","expected":"66"}
+{"id":"expression-05","category":"expression","prompt":"Calculate 143 + 57 - 89. Reply with one integer.","expected":"111"}
+{"id":"expression-06","category":"expression","prompt":"Calculate 256 / 4 / 8. Reply with one integer.","expected":"8"}
+{"id":"expression-07","category":"expression","prompt":"Calculate 74 - 31 - 16. Reply with one integer.","expected":"27"}
+{"id":"expression-08","category":"expression","prompt":"Calculate 12 * 9 + 14. Reply with one integer.","expected":"122"}
+{"id":"expression-09","category":"expression","prompt":"Compute (32 + 19) * 5. Reply with one integer.","expected":"255"}
+{"id":"expression-10","category":"expression","prompt":"Compute 9 * (63 - 27). Reply with one integer.","expected":"324"}
+{"id":"expression-11","category":"expression","prompt":"Compute (700 - 220) / 6. Reply with one integer.","expected":"80"}
+{"id":"expression-12","category":"expression","prompt":"Compute 81 / (3 + 6). Reply with one integer.","expected":"9"}
+{"id":"expression-13","category":"expression","prompt":"Compute (146 - 98) * 12. Reply with one integer.","expected":"576"}
+{"id":"expression-14","category":"expression","prompt":"Compute 300 - (51 + 49). Reply with one integer.","expected":"200"}
+{"id":"expression-15","category":"expression","prompt":"Compute (135 + 93) / 12. Reply with one integer.","expected":"19"}
+{"id":"expression-16","category":"expression","prompt":"Compute 17 * (14 - 8). Reply with one integer.","expected":"102"}
+{"id":"expression-17","category":"expression","prompt":"Evaluate 48 / 6 * 7 + 5. Reply with one integer.","expected":"61"}
+{"id":"expression-18","category":"expression","prompt":"Evaluate 17 * 5 - 45 / 9. Reply with one integer.","expected":"80"}
+{"id":"expression-19","category":"expression","prompt":"Evaluate 5 * 16 + 6 * 3. Reply with one integer.","expected":"98"}
+{"id":"expression-20","category":"expression","prompt":"Evaluate 198 - 12 * 7 - 4. Reply with one integer.","expected":"110"}
+{"id":"expression-21","category":"expression","prompt":"Evaluate 100 / 5 + 48 / 6. Reply with one integer.","expected":"28"}
+{"id":"expression-22","category":"expression","prompt":"Evaluate 24 + 9 * 12 - 66. Reply with one integer.","expected":"66"}
+{"id":"expression-23","category":"expression","prompt":"Evaluate 14 * 15 - 12 * 9. Reply with one integer.","expected":"102"}
+{"id":"expression-24","category":"expression","prompt":"Evaluate 315 / 7 - 90 / 2. Reply with one integer.","expected":"0"}
+{"id":"expression-25","category":"expression","prompt":"What is (46 + 14) / (9 - 4)? Reply with one integer.","expected":"12"}
+{"id":"expression-26","category":"expression","prompt":"What is 7 * (18 - (5 + 4))? Reply with one integer.","expected":"63"}
+{"id":"expression-27","category":"expression","prompt":"What is 3 * (36 / 4 + 7)? Reply with one integer.","expected":"48"}
+{"id":"expression-28","category":"expression","prompt":"What is 150 - (240 / 8 + 27)? Reply with one integer.","expected":"93"}
+{"id":"expression-29","category":"expression","prompt":"What is (120 - 5 * 6) / 9? Reply with one integer.","expected":"10"}
+{"id":"expression-30","category":"expression","prompt":"What is 8 * (12 + 5) - 69? Reply with one integer.","expected":"67"}
+{"id":"expression-31","category":"expression","prompt":"What is 600 / (5 * (8 + 4))? Reply with one integer.","expected":"10"}
+{"id":"expression-32","category":"expression","prompt":"What is (9 + 7) * (24 - 16)? Reply with one integer.","expected":"128"}
+{"id":"story-01","category":"story","prompt":"A florist makes 7 bundles of 13 flowers each. She sells 16 flowers individually from that stock. How many flowers remain? Reply with one integer.","expected":"75"}
+{"id":"story-02","category":"story","prompt":"A florist makes 12 bundles of 8 flowers each. She sells 29 flowers individually from that stock. How many flowers remain? Reply with one integer.","expected":"67"}
+{"id":"story-03","category":"story","prompt":"A florist makes 5 bundles of 19 flowers each. She sells 38 flowers individually from that stock. How many flowers remain? Reply with one integer.","expected":"57"}
+{"id":"story-04","category":"story","prompt":"A florist makes 16 bundles of 6 flowers each. She sells 45 flowers individually from that stock. How many flowers remain? Reply with one integer.","expected":"51"}
+{"id":"story-05","category":"story","prompt":"A crew sets aside 12 of its 96 boards. The rest are shared equally by 7 teams. How many boards does each team receive? Reply with one integer.","expected":"12"}
+{"id":"story-06","category":"story","prompt":"A crew sets aside 14 of its 125 boards. The rest are shared equally by 3 teams. How many boards does each team receive? Reply with one integer.","expected":"37"}
+{"id":"story-07","category":"story","prompt":"A crew sets aside 24 of its 204 boards. The rest are shared equally by 9 teams. How many boards does each team receive? Reply with one integer.","expected":"20"}
+{"id":"story-08","category":"story","prompt":"A crew sets aside 10 of its 82 boards. The rest are shared equally by 6 teams. How many boards does each team receive? Reply with one integer.","expected":"12"}
+{"id":"story-09","category":"story","prompt":"A hall has 9 rows. Each of the first 3 rows has 10 seats and every other row has 7 seats. How many seats are there in total? Reply with one integer.","expected":"72"}
+{"id":"story-10","category":"story","prompt":"A hall has 6 rows. Each of the first 2 rows has 10 seats and every other row has 5 seats. How many seats are there in total? Reply with one integer.","expected":"40"}
+{"id":"story-11","category":"story","prompt":"A hall has 11 rows. Each of the first 4 rows has 10 seats and every other row has 8 seats. How many seats are there in total? Reply with one integer.","expected":"96"}
+{"id":"story-12","category":"story","prompt":"A hall has 8 rows. Each of the first 3 rows has 10 seats and every other row has 9 seats. How many seats are there in total? Reply with one integer.","expected":"75"}
+{"id":"story-13","category":"story","prompt":"A bike rental costs 15 coins to start plus 6 coins per hour. How many coins does a 4-hour rental cost? Reply with one integer.","expected":"39"}
+{"id":"story-14","category":"story","prompt":"A bike rental costs 11 coins to start plus 9 coins per hour. How many coins does a 5-hour rental cost? Reply with one integer.","expected":"56"}
+{"id":"story-15","category":"story","prompt":"A bike rental costs 8 coins to start plus 12 coins per hour. How many coins does a 3-hour rental cost? Reply with one integer.","expected":"44"}
+{"id":"story-16","category":"story","prompt":"A bike rental costs 17 coins to start plus 7 coins per hour. How many coins does a 6-hour rental cost? Reply with one integer.","expected":"59"}
+{"id":"story-17","category":"story","prompt":"A ferry starts with 13 passengers. At every stop 5 passengers leave and 7 board. How many passengers are aboard after 7 stops? Reply with one integer.","expected":"27"}
+{"id":"story-18","category":"story","prompt":"A ferry starts with 9 passengers. At every stop 4 passengers leave and 6 board. How many passengers are aboard after 6 stops? Reply with one integer.","expected":"21"}
+{"id":"story-19","category":"story","prompt":"A ferry starts with 20 passengers. At every stop 11 passengers leave and 13 board. How many passengers are aboard after 3 stops? Reply with one integer.","expected":"26"}
+{"id":"story-20","category":"story","prompt":"A ferry starts with 12 passengers. At every stop 8 passengers leave and 10 board. How many passengers are aboard after 9 stops? Reply with one integer.","expected":"30"}
+{"id":"story-21","category":"story","prompt":"Each of 3 shelves held 24 books. After 11 books are borrowed, how many more books are needed to reach 100 on the shelves? Reply with one integer.","expected":"39"}
+{"id":"story-22","category":"story","prompt":"Each of 5 shelves held 18 books. After 33 books are borrowed, how many more books are needed to reach 100 on the shelves? Reply with one integer.","expected":"43"}
+{"id":"story-23","category":"story","prompt":"Each of 6 shelves held 12 books. After 28 books are borrowed, how many more books are needed to reach 100 on the shelves? Reply with one integer.","expected":"56"}
+{"id":"story-24","category":"story","prompt":"Each of 4 shelves held 15 books. After 18 books are borrowed, how many more books are needed to reach 100 on the shelves? Reply with one integer.","expected":"58"}
+{"id":"story-25","category":"story","prompt":"Red and blue tiles are mixed in a ratio of 3 red to 4 blue. Of 14 tiles in this ratio, how many are blue? Reply with one integer.","expected":"8"}
+{"id":"story-26","category":"story","prompt":"Red and blue tiles are mixed in a ratio of 5 red to 2 blue. Of 21 tiles in this ratio, how many are blue? Reply with one integer.","expected":"6"}
+{"id":"story-27","category":"story","prompt":"Red and blue tiles are mixed in a ratio of 4 red to 3 blue. Of 28 tiles in this ratio, how many are blue? Reply with one integer.","expected":"12"}
+{"id":"story-28","category":"story","prompt":"Red and blue tiles are mixed in a ratio of 7 red to 3 blue. Of 10 tiles in this ratio, how many are blue? Reply with one integer.","expected":"3"}
+{"id":"story-29","category":"story","prompt":"A runner aims for 140 kilometers this month. After 12 days of running 8 kilometers each day, how many kilometers remain? Reply with one integer.","expected":"44"}
+{"id":"story-30","category":"story","prompt":"A runner aims for 84 kilometers this month. After 5 days of running 6 kilometers each day, how many kilometers remain? Reply with one integer.","expected":"54"}
+{"id":"story-31","category":"story","prompt":"A runner aims for 160 kilometers this month. After 7 days of running 10 kilometers each day, how many kilometers remain? Reply with one integer.","expected":"90"}
+{"id":"story-32","category":"story","prompt":"A runner aims for 210 kilometers this month. After 11 days of running 14 kilometers each day, how many kilometers remain? Reply with one integer.","expected":"56"}
+{"id":"choice-01","category":"choice","prompt":"Four flags form a row from left to right. The first flag is amber. The red flag is right of green, the blue flag is right of amber, and the green flag is right of blue. What color is the third flag? Reply with one of amber, blue, green, red.","expected":"green"}
+{"id":"choice-02","category":"choice","prompt":"Four flags form a row from left to right. The first flag is green. The amber flag is right of blue, the red flag is right of green, and the blue flag is right of red. What color is the third flag? Reply with one of amber, blue, green, red.","expected":"blue"}
+{"id":"choice-03","category":"choice","prompt":"Four flags form a row from left to right. The first flag is red. The green flag is right of amber, the blue flag is right of red, and the amber flag is right of blue. What color is the third flag? Reply with one of amber, blue, green, red.","expected":"amber"}
+{"id":"choice-04","category":"choice","prompt":"Four flags form a row from left to right. The first flag is amber. The blue flag is right of red, the green flag is right of amber, and the red flag is right of green. What color is the third flag? Reply with one of amber, blue, green, red.","expected":"red"}
+{"id":"choice-05","category":"choice","prompt":"The amber team beat the blue team. The red team beat the amber team. The green team lost to the red team. Which team won twice? Reply with one of amber, blue, green, red.","expected":"red"}
+{"id":"choice-06","category":"choice","prompt":"The blue team beat the red team. The green team beat the blue team. The amber team lost to the green team. Which team won twice? Reply with one of amber, blue, green, red.","expected":"green"}
+{"id":"choice-07","category":"choice","prompt":"The blue team beat the red team. The amber team beat the blue team. The green team lost to the amber team. Which team won twice? Reply with one of amber, blue, green, red.","expected":"amber"}
+{"id":"choice-08","category":"choice","prompt":"The red team beat the amber team. The blue team beat the red team. The green team lost to the blue team. Which team won twice? Reply with one of amber, blue, green, red.","expected":"blue"}
+{"id":"choice-09","category":"choice","prompt":"A box is neither red nor amber. The blue box is empty. Our box contains a coin. What color is our box? Reply with one of amber, blue, green, red.","expected":"green"}
+{"id":"choice-10","category":"choice","prompt":"A box is neither blue nor green. The amber box is empty. Our box contains a coin. What color is our box? Reply with one of amber, blue, green, red.","expected":"red"}
+{"id":"choice-11","category":"choice","prompt":"A box is neither amber nor green. The red box is empty. Our box contains a coin. What color is our box? Reply with one of amber, blue, green, red.","expected":"blue"}
+{"id":"choice-12","category":"choice","prompt":"A box is neither blue nor red. The green box is empty. Our box contains a coin. What color is our box? Reply with one of amber, blue, green, red.","expected":"amber"}
+{"id":"choice-13","category":"choice","prompt":"The buses form a loop from red to green to amber to blue and back to red. Starting at blue, which bus is two steps forward? Reply with one of amber, blue, green, red.","expected":"green"}
+{"id":"choice-14","category":"choice","prompt":"The buses form a loop from green to amber to blue to red and back to green. Starting at red, which bus is two steps forward? Reply with one of amber, blue, green, red.","expected":"amber"}
+{"id":"choice-15","category":"choice","prompt":"The buses form a loop from amber to blue to red to green and back to amber. Starting at green, which bus is two steps forward? Reply with one of amber, blue, green, red.","expected":"blue"}
+{"id":"choice-16","category":"choice","prompt":"The buses form a loop from amber to red to blue to green and back to amber. Starting at green, which bus is two steps forward? Reply with one of amber, blue, green, red.","expected":"red"}
+{"id":"choice-17","category":"choice","prompt":"Rin wears green. Sol wears red. Uma wears amber. Val wears blue. The person carrying the map is Sol. What color does the map carrier wear? Reply with one of amber, blue, green, red.","expected":"red"}
+{"id":"choice-18","category":"choice","prompt":"Rin wears blue. Sol wears green. Uma wears red. Val wears amber. The person carrying the map is Sol. What color does the map carrier wear? Reply with one of amber, blue, green, red.","expected":"green"}
+{"id":"choice-19","category":"choice","prompt":"Rin wears blue. Sol wears amber. Uma wears red. Val wears green. The person carrying the map is Sol. What color does the map carrier wear? Reply with one of amber, blue, green, red.","expected":"amber"}
+{"id":"choice-20","category":"choice","prompt":"Rin wears amber. Sol wears blue. Uma wears red. Val wears green. The person carrying the map is Sol. What color does the map carrier wear? Reply with one of amber, blue, green, red.","expected":"blue"}
+{"id":"choice-21","category":"choice","prompt":"A signal cycles from red to amber, from amber to green, from green to blue, and from blue to red. Which signal comes immediately before blue? Reply with one of amber, blue, green, red.","expected":"green"}
+{"id":"choice-22","category":"choice","prompt":"A signal cycles from green to amber, from amber to blue, from blue to red, and from red to green. Which signal comes immediately before red? Reply with one of amber, blue, green, red.","expected":"blue"}
+{"id":"choice-23","category":"choice","prompt":"A signal cycles from green to red, from red to amber, from amber to blue, and from blue to green. Which signal comes immediately before blue? Reply with one of amber, blue, green, red.","expected":"amber"}
+{"id":"choice-24","category":"choice","prompt":"A signal cycles from green to amber, from amber to red, from red to blue, and from blue to green. Which signal comes immediately before blue? Reply with one of amber, blue, green, red.","expected":"red"}
+{"id":"choice-25","category":"choice","prompt":"The green shelf is above the red shelf. The amber shelf is below the blue shelf. The red shelf is above the blue shelf. What is the lowest shelf? Reply with one of amber, blue, green, red.","expected":"amber"}
+{"id":"choice-26","category":"choice","prompt":"The amber shelf is above the green shelf. The blue shelf is below the red shelf. The green shelf is above the red shelf. What is the lowest shelf? Reply with one of amber, blue, green, red.","expected":"blue"}
+{"id":"choice-27","category":"choice","prompt":"The red shelf is above the amber shelf. The green shelf is below the blue shelf. The amber shelf is above the blue shelf. What is the lowest shelf? Reply with one of amber, blue, green, red.","expected":"green"}
+{"id":"choice-28","category":"choice","prompt":"The blue shelf is above the green shelf. The red shelf is below the amber shelf. The green shelf is above the amber shelf. What is the lowest shelf? Reply with one of amber, blue, green, red.","expected":"red"}
+{"id":"choice-29","category":"choice","prompt":"Four folders contain files. The green folder has 13, the amber folder has 27, the blue folder has 21, and the red folder has 16. Which folder has the second most files? Reply with one of amber, blue, green, red.","expected":"blue"}
+{"id":"choice-30","category":"choice","prompt":"Four folders contain files. The green folder has 13, the blue folder has 27, the amber folder has 21, and the red folder has 16. Which folder has the second most files? Reply with one of amber, blue, green, red.","expected":"amber"}
+{"id":"choice-31","category":"choice","prompt":"Four folders contain files. The blue folder has 13, the amber folder has 27, the green folder has 21, and the red folder has 16. Which folder has the second most files? Reply with one of amber, blue, green, red.","expected":"green"}
+{"id":"choice-32","category":"choice","prompt":"Four folders contain files. The green folder has 13, the blue folder has 27, the red folder has 21, and the amber folder has 16. Which folder has the second most files? Reply with one of amber, blue, green, red.","expected":"red"}

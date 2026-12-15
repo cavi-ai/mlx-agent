@@ -1,6 +1,7 @@
 """Exercise the offline question export and exact answer scorer through their CLI."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
@@ -19,6 +20,48 @@ def invoke(*options, answers=()):
 
 
 class AnswerQualityTests(unittest.TestCase):
+    def test_equal_share_questions_have_no_remainder(self):
+        path = ROOT / "benchmarks/verification-holdout.jsonl"
+        shares = [r for r in map(json.loads, path.read_text().splitlines()) if "shared equally" in r["prompt"]]
+        self.assertTrue(shares)
+        for row in shares:
+            reserved, total, teams = map(int, re.findall(r"\d+", row["prompt"]))
+            self.assertEqual(divmod(total - reserved, teams), (int(row["expected"]), 0), row["id"])
+
+    def test_new_holdout_is_disjoint_and_keeps_model_and_verified_scores_separate(self):
+        def cases(name):
+            return [json.loads(line) for line in (ROOT / f"benchmarks/{name}.jsonl").read_text().splitlines()]
+
+        new = cases("verification-holdout")
+        old = CASES + cases("reasoning-holdout")
+        for key in ("id", "prompt"):
+            values = {row[key] for row in new}
+            self.assertEqual(len(values), 96)
+            self.assertTrue(values.isdisjoint(row[key] for row in old))
+        result = invoke("--suite", "verification", "--prompts", "--with-formats")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for item, row in zip(map(json.loads, result.stdout.splitlines()), new, strict=True):
+            expected = {"id": row["id"], "prompt": row["prompt"]}
+            if row["category"] == "choice":
+                expected["choices"] = ["amber", "blue", "green", "red"]
+                self.assertIn(row["expected"], expected["choices"])
+            else:
+                expected["max_digits"] = 6
+            self.assertEqual(item, expected)
+        replies = [{"id": r["id"], "answer": r["expected"], "model_answer": r["expected"]}
+                   for r in reversed(new)]
+        replies[-1]["model_answer"] = "999999"
+        replies[0]["truncated"] = True
+        args = ("--suite", "verification", "--score")
+        verified = json.loads(invoke(*args, answers=replies).stdout)
+        raw = json.loads(invoke(*args, "--model-only", answers=replies).stdout)
+        self.assertEqual((verified["correct"], raw["correct"]), (95, 94))
+        self.assertEqual({k: v["total"] for k, v in raw["categories"].items()},
+                         {"expression": 32, "story": 32, "choice": 32})
+        del replies[-1]["model_answer"]
+        self.assertEqual(invoke(*args, "--model-only", answers=replies).returncode, 2)
+        self.assertEqual(invoke("--prompts", "--model-only").returncode, 2)
+
     def test_reasoning_formats_cover_every_alternative_without_exporting_keys(self):
         cases = [json.loads(line) for line in (ROOT / "benchmarks/reasoning-holdout.jsonl").read_text().splitlines()]
         export = invoke("--suite", "reasoning", "--prompts", "--with-formats")

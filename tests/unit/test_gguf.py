@@ -564,6 +564,24 @@ class MLXDuplicateTests(unittest.TestCase):
         self.assertFalse([g for g in updated["duplicates"] if g["kind"] == "exact"])
         self.assertEqual(sizes, {item["path"]: item["bytes"] for item in updated["outputs"]})
 
+    def test_inventory_preserves_parent_components_after_a_symlink(self):
+        child = self.root / "real" / "child"
+        child.mkdir(parents=True)
+        link = self.root / "alias"
+        link.symlink_to(child, target_is_directory=True)
+        model = write_mlx_model(child.parent / "models" / "Model-4bit")
+        direct = self.root / "direct"
+        write_mlx_model(direct / model.name)
+        configured = link / ".." / "models"
+
+        report = inventory([], [configured, direct])
+
+        expected = sum(file.stat().st_size for file in model.iterdir())
+        sizes = {item["path"]: item["bytes"] for item in report["outputs"]}
+        self.assertEqual(sizes[str(configured / model.name)], expected)
+        self.assertEqual(sizes[str(direct / model.name)], expected)
+        self.assertEqual(len([g for g in report["duplicates"] if g["kind"] == "exact"]), 1)
+
     def test_mlx_bit_widths_of_one_model_group_as_variant(self):
         write_mlx_model(self.root / "Mu-Model-MLX-4bit", bits=4, weights=b"four")
         write_mlx_model(self.root / "Mu-Model-MLX-8bit", bits=8, weights=b"eight-bit")

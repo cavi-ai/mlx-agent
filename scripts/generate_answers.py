@@ -61,8 +61,11 @@ def run(args, questions):
     for question in questions:
         if question.id in calculated:
             continue
-        if args.semantic_choices and (relation := semantic_choice(question)):
+        if (args.semantic_choices or args.verify_choices) and (relation := semantic_choice(question)):
             relations[question.id] = relation
+            if not args.semantic_choices:
+                calculated[question.id] = (relation.proof, "deduced", 0)
+                continue
             # Keep the original ID, sampling seed and complete answer constraint.
             question = replace(question, prompt=relation.prompt)
         remaining.append(question)
@@ -106,7 +109,7 @@ def main():
     parser.add_argument("--verify-counts", action="store_true",
                         help="calculate supported repeated counts directly in selective mode")
     parser.add_argument("--verify-choices", action="store_true",
-                        help="deduce explicit choices and check predictions on semantic prompts")
+                        help="deduce explicit choices directly or check predictions with --semantic-choices")
     parser.add_argument("--semantic-choices", action="store_true",
                         help="present named facts without an ordered answer list in selective mode")
     parser.add_argument("--sampling", choices=("greedy", "qwen3"), default="greedy",

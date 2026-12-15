@@ -159,3 +159,15 @@ class ChoiceTests(unittest.TestCase):
             self.assertIn("--semantic-choices requires", run("--mode", "fixed", "--semantic-choices").stderr)
             # Existing deductions retain their zero-request path with both switches.
             self.assertEqual(json.loads(run(*flags, "--semantic-choices").stdout), json.loads(result.stdout))
+            counts = dict(id="scores", choices=["Mae", "Rex"], prompt="Mae scored 8 points. Rex scored 15 points. "
+                          "Who scored the most points? Reply with one of Rex, Mae.")
+            direct = run(*flags, extra=[counts])
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            first, proof = map(json.loads, direct.stdout.splitlines())
+            self.assertEqual(first, json.loads(result.stdout))
+            self.assertEqual(proof, dict(id="scores", answer="Rex", model_answer="", verification="deduced",
+                                         choice_relation="quantity", requests=0, input_tokens=0,
+                                         output_tokens=0, limit=0, truncated=False))
+            audit = run(*flags, "--semantic-choices", extra=[counts])
+            self.assertEqual((audit.returncode, audit.stdout), (2, ""))
+            self.assertIn("local MLX snapshot", audit.stderr)

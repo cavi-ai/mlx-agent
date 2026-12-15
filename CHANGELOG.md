@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Present named facts without an ordered answer list using `--semantic-choices`. Compare original predictions and independently checked answers on the 64-question `semantic` suite.
+- Deduce answers to named comparisons, transfers and exclusions with `--verify-choices`. Add `--semantic-choices` to compare model predictions and independently checked answers on the 64-question `semantic` suite.
 
 - Verify explicit positions, quantity ranks and handoffs with `generate_answers.py --mode selective --verify-choices`. Compare the same 64 questions with reordered options using the `choices` suite.
 

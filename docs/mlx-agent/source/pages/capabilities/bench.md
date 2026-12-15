@@ -67,6 +67,48 @@ can still miss both scores even when its reasoning is sound. Review the
 original replies before drawing conclusions about reasoning. Compare output
 consistency between schedules separately from accuracy.
 
+### Generate bounded answers offline
+
+Run `scripts/generate_answers.py` from a checkout with MLX-LM 0.31.3,
+MLX and MLX Metal 0.32.0 and a local MLX Qwen3 snapshot. Set `MODEL_PATH`
+to the snapshot directory. The command disables thinking, reads JSONL from
+stdin and writes one result per line. It runs independently of the gateway.
+
+```bash
+python3 scripts/answer_quality.py --suite reasoning --prompts --with-formats > questions.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode constrained --plan < questions.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode constrained --sampling qwen3 < questions.jsonl > answers.jsonl
+python3 scripts/answer_quality.py --suite reasoning --score < answers.jsonl
+```
+
+Each input needs a unique string `id` and a nonempty `prompt`. For adaptive
+or constrained decoding supply one answer format. The reasoning exporter
+derives the alternatives from the question. Keep scoring keys out of the input.
+
+```json
+{"id":"route","prompt":"Pick north or south.","choices":["north","south"]}
+{"id":"count","prompt":"How many hours in a day?","max_digits":2}
+```
+
+| Mode | Per-answer limit |
+|---|---|
+| `fixed` (default) | `--max-tokens` (default 128, range 1–512) |
+| `adaptive` | Up to 128 tokens for choices or 256 for integers, capped by `--max-tokens` |
+| `constrained` | Longest allowed answer plus one stop token. Rejects an insufficient ceiling before generation |
+
+Use `--mode adaptive --max-tokens 256` to allow the full integer budget.
+Only constrained mode limits which tokens can appear. Supply 2–64 distinct
+choices or a digit limit from 1 to 12 for an unsigned integer without leading
+zeros. A valid format can still contain the wrong answer.
+
+The default sampler is greedy. `--sampling qwen3` uses
+[Qwen3 non-thinking settings](https://huggingface.co/Qwen/Qwen3-0.6B)
+with temperature 0.7, top-p 0.8, top-k 20 and min-p 0. The sampler combines
+`--seed` (default 42) with each ID so reordering rows preserves the seed.
+`--plan` reports IDs, input tokens and limits without loading weights.
+Generation adds the answer, truncation flag and output token count including
+any stop token. Score the same IDs and prompts for each comparison.
+
 ## Workloads
 
 `--workload` selects what each run sends; `chat`, the default, is the measurement above.

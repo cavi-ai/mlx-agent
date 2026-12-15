@@ -26,6 +26,34 @@ DIGEST = hashlib.sha256(AUTH_PROBE.encode()).hexdigest()
 
 
 class FairAdmissionQueueUnitTests(unittest.TestCase):
+    def test_capacity_refills_a_ready_match_while_the_other_leader_runs(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        queue = FairAdmissionQueue(auto_prefix=True, prefix_budget=10, clock=lambda: 0.0)
+        a, b, c, d, again_a, again_b, again_c, again_d = [
+            queue.enqueue(prefix_key=key, prefix_size=4) for key in "ABCDABCD"
+        ]
+        self.assertIs(a.release(successful=True), again_a)
+        self.assertEqual((queue.active_count, b.state, again_b.state), (2, "active", "queued"))
+        self.assertIs(b.release(successful=True), again_b)
+        self.assertEqual((c.state, d.state), ("queued", "queued"))
+        self.assertEqual(queue.snapshot()["prefix_promotions"], 2)
+        for ticket in (again_a, again_b, c, d, again_c, again_d):
+            self.assertEqual(ticket.state, "active")
+            self.assertLessEqual(queue.active_count, 2)
+            ticket.release(successful=True)
+        self.assertEqual((queue.depth, queue.active_count), (0, 0))
+
+    def test_capacity_keeps_the_peer_first_when_its_repeat_is_next(self):
+        from mlx_agent.admission_queue import FairAdmissionQueue
+
+        queue = FairAdmissionQueue(auto_prefix=True, prefix_budget=10, clock=lambda: 0.0)
+        a, b, c, again_b, again_a = [queue.enqueue(prefix_key=key, prefix_size=4) for key in "ABCBA"]
+        a.release(successful=True)
+        self.assertEqual((queue.active_count, again_b.state, again_a.state), (1, "queued", "queued"))
+        b.release(successful=True)
+        self.assertEqual((again_b.state, again_a.state, c.state), ("active", "active", "queued"))
+
     def test_capacity_pairs_only_when_repeats_compete_for_space(self):
         from mlx_agent.jit_serve import ModelWorker
 

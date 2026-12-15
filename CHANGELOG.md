@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Verify named prices, activity times including rest and counts within a shared time window. Compare three phrasings of each question with the `wording` suite.
+
 - Verify counts, combined activity times and relative prices with `--verify-choices`. Compare direct answers and model predictions on the 80-question `totals` suite.
 
 - Combine measurements and relative clues with `--verify-choices`. Check handoff distances and eligibility, then compare answers across option orders on the 80-question `constraints` suite.

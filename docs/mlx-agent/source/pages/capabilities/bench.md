@@ -24,18 +24,30 @@ the complete reply as a string in a JSON Lines file. Keep empty responses
 as empty strings so they count as misses. Each line has this shape.
 
 ```json
-{"id":"arithmetic-01","answer":"<model reply>"}
+{"id":"arithmetic-01","answer":"<model reply>","truncated":false}
 ```
 
 ```bash
 python3 scripts/answer_quality.py --score < answers.jsonl
 ```
 
-The scorer joins by ID, rejects missing, duplicate or unknown IDs, and checks
-exact answers after trimming outer whitespace. It prints totals, category
-counts and missed IDs. Extra explanation or a formatting change can cost a
-point. These questions measure short-answer accuracy and instruction following.
-Compare output consistency between schedules separately from accuracy.
+Set the optional `truncated` flag to `true` when generation stopped at the
+length limit. These IDs appear in `truncated_ids` and count as misses in both
+scores. Omitted flags default to `false`. The scorer joins by ID and rejects
+missing, duplicate or unknown IDs.
+
+The top-level totals, categories and missed IDs use exact matches after
+trimming outer whitespace. The `content` section scores the answer value
+separately. It accepts a standalone value or a final line labeled `Answer:`
+or `Final answer:`. It ignores letter case, a trailing period and one pair
+of double quotes, backticks or Markdown bold markers. The scorer never
+searches the explanation for a matching word or number.
+
+For an expected value of `NO`, a reply of `No.` earns content credit only.
+Use `content_only_ids` to inspect these differences. An unlabeled sentence
+can still miss both scores even when its reasoning is sound. Review the
+original replies before drawing conclusions about reasoning. Compare output
+consistency between schedules separately from accuracy.
 
 ## Workloads
 

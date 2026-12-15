@@ -999,6 +999,8 @@ def _add_serve_launch_arguments(subparser, *, max_tokens_default, include_launch
                             help="group likely prefix hits with one or two active requests (requires --shared-prefix-cache-mib)")
     scheduling.add_argument("--auto-prefix-scheduling", action="store_true",
                             help="wait briefly for repeated prefixes and keep normal parallelism for other prompts (requires --shared-prefix-cache-mib)")
+    scheduling.add_argument("--capacity-prefix-scheduling", action="store_true",
+                            help="group competing prefixes when the shared cache may be too small (requires --shared-prefix-cache-mib)")
     subparser.add_argument("--prefix-cache-gib", type=int,
                            help="reuse prompt prefixes across requests on a JIT MLX-VLM endpoint (1–64 GiB resident)")
     subparser.add_argument("--vision-cache", action="store_true",
@@ -1621,6 +1623,7 @@ def _run_serve(arguments):
             serial_prefix_scheduling=arguments.serial_prefix_scheduling,
             adaptive_prefix_scheduling=arguments.adaptive_prefix_scheduling,
             auto_prefix_scheduling=arguments.auto_prefix_scheduling,
+            capacity_prefix_scheduling=arguments.capacity_prefix_scheduling,
             prefix_cache_gib=arguments.prefix_cache_gib,
             vision_cache=arguments.vision_cache,
             splash_draft_model=arguments.splash_draft_model,

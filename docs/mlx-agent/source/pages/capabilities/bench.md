@@ -250,7 +250,9 @@ recognized named facts. The plan accounts for the actual prompt sent to the mode
 
 | Relation | Required evidence |
 |---|---|
-| `quantity` | One distinct count per person with a shared verb and unit |
+| `quantity` | Counts or comparisons with the same action and unit that determine one rank |
+| `duration` | A time for each of two or three named activities per person and a request for the combined time |
+| `cost` | Amounts or relative prices with one payment or cost verb that determine one rank |
 | `event` | Before or after comparisons that force the requested position |
 | `measurement` | Distinct measurements on one scale, optionally combined with comparisons that force a rank |
 | `comparison` | Relative clues about speed, height, age or weight that force the requested rank |
@@ -286,8 +288,8 @@ by ID after moving the first option to the end.
 Use `--suite constraints` in the export and scoring commands above for 80
 questions with three to five options. Each of the five groups has 16
 questions covering measurements, comparisons, handoffs, eligibility or
-other wording. The last group tests how the model handles questions outside
-the supported forms.
+other wording. The last group also includes counts, combined activity
+times and prices.
 
 ```json
 {"id":"height","prompt":"Mae is 2 meters tall. Ben is 175 centimeters tall. Ari is taller than Mae. Who is second tallest? Reply with one of Mae, Ari, Ben.","choices":["Mae","Ari","Ben"]}
@@ -305,6 +307,39 @@ disable the deduction. Handoff questions can ask who held an object a
 given number of steps before or after someone. Steps must stay within
 the recorded chain. Eligibility questions must name the entire pool and
 ask about the same action as the selection rule.
+
+### Compare counts, combined times and prices
+
+```json
+{"id":"laps","prompt":"Ada ran 5 laps. Bo ran fewer laps than Ada. Lea ran 8 laps. Who ran the second most laps? Reply with one of Ada, Lea, Bo.","choices":["Ada","Lea","Bo"]}
+{"id":"time","prompt":"Ada spent 1 minute walking and 5 seconds waiting. Bo spent 20 seconds waiting and 40 seconds walking. Who spent the least time walking and waiting combined? Reply with one of Bo, Ada.","choices":["Bo","Ada"]}
+{"id":"price","prompt":"Ada paid 99 cents. Bo paid $1.05. Lea paid more than Bo. Who paid the most? Reply with one of Bo, Lea, Ada.","choices":["Bo","Lea","Ada"]}
+```
+
+Ada ranks second with five laps. Bo spent 60 seconds in total and Lea
+paid more than 105 cents. Counts must refer to the
+same action and unit, such as laps run or pages read. For a total, name
+each activity once per person. The order can vary. The verifier converts
+the terms to a common unit and adds them. With `--semantic-choices` the
+model sees the individual terms and performs its own addition.
+
+Use whole dollars, whole cents or dollar amounts such as `$1.05`.
+The verifier checks prices in cents. If the comparisons leave no room
+for a whole count or cent, the original question goes to the model.
+
+The `totals` suite has 16 questions each on counts, relative quantities,
+combined durations, prices and alternate wording. Compare both answer
+paths on the same questions. Add `--rotate-choices` to the export command
+for a second pass with the same IDs.
+
+```bash
+python3 scripts/answer_quality.py --suite totals --prompts --with-formats > questions.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --sampling qwen3 --verify-choices < questions.jsonl > direct.jsonl
+python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --sampling qwen3 --verify-choices --semantic-choices < questions.jsonl > checked.jsonl
+python3 scripts/answer_quality.py --suite totals --score < direct.jsonl
+python3 scripts/answer_quality.py --suite totals --score --model-only < checked.jsonl
+python3 scripts/answer_quality.py --suite totals --score < checked.jsonl
+```
 
 ## Workloads
 

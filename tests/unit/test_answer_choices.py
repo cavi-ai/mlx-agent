@@ -22,6 +22,68 @@ def relation(text, labels=("Mae", "Ben", "Ari")):
 
 
 class SemanticChoiceTests(unittest.TestCase):
+    def test_counts_require_the_same_action_and_unit_across_every_clue(self):
+        facts = "Mae ran 1 lap. Ben ran 10 laps. Ari ran more laps than Ben. "
+        for labels in itertools.permutations(("Mae", "Ben", "Ari")):
+            self.assertEqual(relation(facts + "Who ran the most laps", labels).proof, "Ari")
+            self.assertEqual(relation(facts + "Which person ran the second fewest laps", labels).proof, "Ben")
+        for invalid in ("Ari walked more laps than Ben", "Ari ran fewer miles than Ben", "Ari ran 10 laps",
+                        "Ari ran more laps than Mae", "Ari ran fewer laps than Jo", "Ari ran -2 laps"):
+            self.assertIsNone(relation(f"Mae ran 1 lap. Ben ran 10 laps. {invalid}. Who ran the most laps"), invalid)
+
+    def test_whole_unit_constraints_must_be_possible_even_when_the_order_is_unique(self):
+        chain = "Ari read fewer pages than Ben. Ben read fewer pages than Mae. "
+        query = "Who read the fewest pages"
+        self.assertIsNone(relation(chain + "Mae read 1 page. " + query))
+        self.assertEqual(relation(chain + "Mae read 2 pages. " + query).proof, "Ari")
+        prices = "Mae paid $1.00. Ben paid $1.01. Ari paid more than Mae. Ari paid less than Ben. "
+        self.assertIsNone(relation(prices + "Who paid the most"))
+        self.assertEqual(relation(prices.replace("$1.01", "$1.02") + "Who paid the second most").proof, "Ari")
+
+    def test_combined_times_preserve_terms_and_align_activities_by_name(self):
+        facts = ("Ben spent 1 minute walking and 10 seconds waiting. Mae spent 9 seconds waiting "
+                 "and 59 seconds walking. Ari spent 44000 milliseconds walking and 30 seconds waiting. ")
+        item = relation(facts + "Who spent the least time walking and waiting combined")
+        self.assertEqual(item.prompt.splitlines()[:-1], [
+            "Time in seconds for walking + waiting", "Ben = 60 + 10", "Mae = 59 + 9", "Ari = 44 + 30",
+        ])
+        self.assertEqual(item.check("Ari"), ("Mae", "corrected"))
+        second = relation(facts + "Who spent the second most total time waiting and walking")
+        self.assertEqual(second.proof, "Ben")
+        self.assertEqual(relation(facts + "Who spent the most time walking and waiting in total").proof, "Ari")
+
+    def test_three_activities_keep_subsecond_differences(self):
+        facts = ("Mae spent 1 minute reading, 0 seconds eating and 9 milliseconds waiting. "
+                 "Ben spent 1 second waiting, 1 minute reading and 0 seconds eating. ")
+        item = relation(facts + "Who spent the least total time waiting, eating and reading", ("Ben", "Mae"))
+        self.assertEqual(item.proof, "Mae")
+        self.assertIn("Mae = 9 + 0 + 60000", item.prompt)
+
+    def test_total_time_does_not_guess_missing_or_unrelated_terms(self):
+        facts = ("Mae spent 1 hour reading and 5 minutes drawing. Ben spent 50 minutes reading and "
+                 "4 minutes drawing. Ari spent 30 minutes reading and 24 minutes drawing. ")
+        query = "Who spent the most total time reading and drawing"
+        self.assertIsNone(relation(facts + query))
+        for invalid in ("30 minutes reading", "30 minutes reading and 20 minutes reading",
+                        "30 minutes reading and 20 minutes painting", "30 minutes reading and 8 years drawing",
+                        "30 minutes reading or 20 minutes drawing", "30 minutes reading and 2 minute drawing"):
+            self.assertIsNone(relation(facts.replace("30 minutes reading and 24 minutes drawing", invalid) + query))
+        valid = facts.replace("24 minutes", "21 minutes")
+        self.assertIsNone(relation(valid + "Who spent the most total time reading and reading"))
+        self.assertIsNone(relation(valid + "Who spent the least time drawing"))
+
+    def test_exact_prices_and_relative_costs_must_agree(self):
+        facts = "Mae paid $1.05. Ari paid 99 cents. Ben paid more than Mae. "
+        self.assertEqual(relation(facts + "Who paid the least").proof, "Ari")
+        self.assertEqual(relation(facts.replace("paid", "cost") + "Which item cost the most").proof, "Ben")
+        self.assertIsNone(relation(facts + "Who spent the least"))
+        for price in ("$0.99", "$1.005", "2 euros", "$01.99", "one dollar", "1 cents"):
+            self.assertIsNone(relation(facts.replace("$1.05", price) + "Who paid the least"), price)
+        partial = "Ari spent more than Ben. Mae spent less than Ari. "
+        self.assertEqual(relation(partial + "Who spent the most").proof, "Ari")
+        self.assertIsNone(relation(partial + "Who spent the least"))
+        self.assertIsNone(relation(partial + "Ari spent less than Mae. Who spent the most"))
+
     def test_elapsed_time_uses_one_scale_and_keeps_facts_in_source_order(self):
         facts = "Mae took 1 minute. Ben took 55 seconds. Ari took 65000 milliseconds. "
         for labels in itertools.permutations(("Mae", "Ben", "Ari")):

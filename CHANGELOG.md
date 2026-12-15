@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Verify counts, combined activity times and relative prices with `--verify-choices`. Compare direct answers and model predictions on the 80-question `totals` suite.
+
 - Combine measurements and relative clues with `--verify-choices`. Check handoff distances and eligibility, then compare answers across option orders on the 80-question `constraints` suite.
 
 - Deduce answers to named comparisons, transfers and exclusions with `--verify-choices`. Add `--semantic-choices` to compare model predictions and independently checked answers on the 64-question `semantic` suite.

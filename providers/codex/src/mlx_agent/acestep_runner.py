@@ -8,8 +8,11 @@ The network is closed: every file comes from the folders beside the checkpoint.
 
 import argparse
 import atexit
+import hashlib
+import math
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import socket
 import tempfile
@@ -196,6 +199,47 @@ def _load_acestep_bundle(model_path):
     return _AceStepBundle(model, handler, checkpoints, staging, persistent)
 
 
+def _apg_mode(second, coefficient):
+    """Distinguish the unweighted MLX accumulator from a fixed backend."""
+    if math.isclose(second, 1.0 + coefficient, abs_tol=1e-5):
+        return "native"
+    if math.isclose(second, 2.0, abs_tol=1e-5):
+        return "matched"
+    raise RuntimeError("Unrecognized ACE-Step XL guidance update.")
+
+
+@contextmanager
+def _xl_guidance(mx, enabled, info):
+    """Match the XL reference for one render, including in a resident runner."""
+    if not enabled:
+        yield
+        return
+    from acestep.models.mlx import dit_generate
+    from acestep.models.xl_sft.apg_guidance import MomentumBuffer
+
+    forward = dit_generate._mlx_apg_forward
+    coefficient = MomentumBuffer().momentum
+    # Unit difference orthogonal to the condition. At scale 2 the second
+    # coordinate exposes the accumulator before it hits the norm limit.
+    cond, uncond = mx.array([[[1.0], [0.0]]]), mx.array([[[1.0], [-1.0]]])
+    state = {}
+    forward(cond, uncond, 2.0, state)
+    mode = _apg_mode(forward(cond, uncond, 2.0, state)[0, 1, 0].item(), coefficient)
+    info.update(guidance_mode=mode, momentum=coefficient, apg_calls=0)
+
+    def guided(pred_cond, pred_uncond, guidance_scale, momentum_state=None, *args, **kwargs):
+        if mode == "matched" and momentum_state is not None and "running" in momentum_state:
+            momentum_state["running"] = coefficient * momentum_state["running"]
+        info["apg_calls"] += 1
+        return forward(pred_cond, pred_uncond, guidance_scale, momentum_state, *args, **kwargs)
+
+    dit_generate._mlx_apg_forward = guided
+    try:
+        yield
+    finally:
+        dit_generate._mlx_apg_forward = forward
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "caption", "lyrics", "out"):
@@ -300,11 +344,28 @@ def main(argv=None):
                 **extra_params, **task)
             config = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[args.seed], audio_format="wav")
             started = time.perf_counter()
-            result = generate_music(dit_handler=handler, llm_handler=planner, params=params, config=config,
-                                    save_dir=scratch)
+            fidelity = {}
+            xl = (args.task == "text2music" and model.name == "acestep-v15-xl-sft"
+                  and args.guidance > 1 and getattr(handler, "use_mlx_dit", False)
+                  and getattr(handler, "mlx_decoder", None) is not None)
+            with _xl_guidance(mx, xl, fidelity):
+                # The MLX single-item planner samples from the process RNG.
+                # GenerationConfig seeds the DiT but only batch planning consumes its seeds.
+                if getattr(planner, "llm_backend", None) == "mlx":
+                    mx.random.seed(args.seed)
+                    fidelity.update(planner_seed=args.seed, planner_backend="mlx",
+                                    planner_temperature=params.lm_temperature, planner_guidance=params.lm_cfg_scale)
+                result = generate_music(dit_handler=handler, llm_handler=planner, params=params, config=config,
+                                        save_dir=scratch)
             seconds = time.perf_counter() - started
             if not result.success or not result.audios:
                 raise RuntimeError("ACE-Step generated nothing: {0}".format(result.error))
+            # ACE-Step can fall back to PyTorch after an MLX exception.
+            if xl and fidelity["apg_calls"] != args.steps:
+                fidelity["guidance_mode"] = "unverified"
+            codes = result.audios[0].get("params", {}).get("audio_codes")
+            if isinstance(codes, str) and codes:
+                fidelity["plan_sha256"] = hashlib.sha256(codes.encode()).hexdigest()
             written = Path(result.audios[0]["path"])
             info = soundfile.info(str(written))
             if repaint_frames is not None:
@@ -326,6 +387,8 @@ def main(argv=None):
               "peak_memory_gb": mx.get_peak_memory() / 1e9}
     if planner is not None:
         report["planned"] = planned((result.extra_outputs or {}).get("lm_metadata"), args.caption, args.keep_caption)
+    if fidelity:
+        report["fidelity"] = fidelity
     print(json.dumps(report), flush=True)
     return 0
 

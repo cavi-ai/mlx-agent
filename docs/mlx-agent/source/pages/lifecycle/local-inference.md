@@ -105,7 +105,21 @@ The `ace-step` backend runs ACE-Step 1.5 checkpoints such as `acestep-v15-turbo`
 and `acestep-v15-xl-sft`. Pass the DiT folder inside the ACE-Step `checkpoints/`
 folder; `vae` and `Qwen3-Embedding-0.6B` must sit beside it. When an
 `acestep-5Hz-lm-*` planner sits there too, it plans the song's structure and
-metadata before the DiT renders it. Turbo checkpoints take 1 to 20 steps (8 is
+metadata before the DiT renders it. Automatic selection prefers the local 4B
+planner, then 1.7B, then the first other available planner by name. Use
+`--planner-mode off` to skip planning for a music render. When planning is on,
+`--planner-temp` sets the sampling temperature (0 to 2). Set `--guidance`
+(0 to 20) and `--shift` (0.1 to 10) to adjust diffusion separately.
+The single-take
+MLX planner uses the render seed. The JSON result includes a `fidelity`
+object with the planner settings and a SHA-256 digest of generated audio
+codes when available. Matching digests identify the same plan across takes.
+For guided XL SFT text-to-music jobs the MLX runner checks the guidance
+update against the XL reference and reports the mode and number of updates.
+An incomplete count is marked `unverified`. Automatic selection skips
+planner directories with missing weights or missing indexed shards.
+
+Turbo checkpoints take 1 to 20 steps (8 is
 typical) at shift 3; the others take up to 64 steps at guidance 7.
 
 ```bash

@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -20,6 +21,68 @@ def invoke(*options, answers=()):
 
 
 class AnswerQualityTests(unittest.TestCase):
+    def test_wording_exports_preserve_seed_and_options_without_answer_hints(self):
+        path = ROOT / "benchmarks/wording-holdout.jsonl"
+        cases = list(map(json.loads, path.read_text().splitlines()))
+        self.assertEqual(len(cases), 32)
+        old = [row for other in path.parent.glob("*.jsonl") if other != path
+               for row in map(json.loads, other.read_text().splitlines())]
+        self.assertTrue({row["id"] for row in cases}.isdisjoint(row["id"] for row in old))
+        slots = {}
+        prompts = set()
+        args = ("--suite", "wording", "--prompts", "--with-formats")
+        for variant in (1, 2, 3):
+            result = invoke(*args, "--variant", str(variant))
+            rotated = invoke(*args, "--variant", str(variant), "--rotate-choices")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(rotated.returncode, 0, rotated.stderr)
+            for case, row, moved in zip(cases, map(json.loads, result.stdout.splitlines()),
+                                        map(json.loads, rotated.stdout.splitlines()), strict=True):
+                prompt = [case["prompt"], *case["alternatives"]][variant - 1]
+                prompts.add(prompt)
+                labels = case["prompt"].split("? Reply with one of ")[1][:-1].split(", ")
+                self.assertEqual(row, dict(id=case["id"], prompt=prompt, choices=labels))
+                rotated_labels = labels[1:] + labels[:1]
+                question = prompt.split("? Reply with one of ")[0]
+                self.assertEqual(moved, dict(id=case["id"], choices=rotated_labels,
+                                            prompt=question + "? Reply with one of " + ", ".join(rotated_labels) + "."))
+                if variant == 1:
+                    slots.setdefault(case["category"], []).append(labels.index(case["expected"]))
+        self.assertEqual(len(prompts), 96)
+        self.assertTrue(prompts.isdisjoint(row["prompt"] for row in old))
+        self.assertEqual(set(slots), {"receipt", "fare", "duration", "count"})
+        for group in slots.values():
+            self.assertEqual(sorted(group), [0, 0, 1, 1, 2, 2, 3, 3])
+        self.assertEqual(invoke("--suite", "totals", "--prompts", "--variant", "2").returncode, 2)
+
+    def test_wording_scores_match_ids_and_separate_errors_from_missing_predictions(self):
+        cases = list(map(json.loads, (ROOT / "benchmarks/wording-holdout.jsonl").read_text().splitlines()))
+        rows = [dict(id=c["id"], answer=c["expected"], model_answer=c["expected"]) for c in cases]
+        wrong = [next(x for x in c["prompt"].split("one of ")[-1][:-1].split(", ") if x != c["expected"])
+                 for c in cases[:2]]
+        rows[0]["model_answer"] = wrong[0]
+        rows[2]["model_answer"] = ""
+        rows[3]["model_answer"] = "invalid"
+        with tempfile.TemporaryDirectory() as folder:
+            second, third = (Path(folder) / f"{n}.jsonl" for n in (2, 3))
+            args = ("--suite", "wording", "--score", "--compare-variants", second, third)
+            second.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)))
+            last = [dict(row) for row in rows]
+            last[1]["model_answer"] = wrong[1]
+            last[4]["truncated"] = True
+            third.write_text("".join(json.dumps(row) + "\n" for row in last))
+            self.assertEqual(json.loads(invoke(*args, answers=rows).stdout)["correct"], 95)
+            result = invoke(*args, "--model-only", answers=rows)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual((report["correct"], report["total"]), (85, 96))
+            self.assertEqual(report["scenarios"], dict(total=32, all_correct=27, consistent_wrong=1,
+                                                       changed=1, incomplete=3))
+            self.assertEqual(report["scenario_ids"]["changed"], [rows[1]["id"]])
+            for invalid in (rows[1:], rows + rows[:1]):
+                third.write_text("".join(json.dumps(row) + "\n" for row in invalid))
+                self.assertEqual(invoke(*args, answers=rows).returncode, 2)
+
     def test_choice_rotation_preserves_questions_and_changes_every_option_position(self):
         self.check_rotation("choices", "choice-holdout.jsonl", {"position", "quantity", "handoff", "other"})
 

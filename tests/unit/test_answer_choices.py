@@ -22,6 +22,66 @@ def relation(text, labels=("Mae", "Ben", "Ari")):
 
 
 class SemanticChoiceTests(unittest.TestCase):
+    def test_removing_a_deciding_fact_withholds_the_proof_for_both_completions(self):
+        path = Path(__file__).resolve().parents[2] / "benchmarks/context-holdout.jsonl"
+        for case in map(json.loads, path.read_text().splitlines()):
+            with self.subTest(case=case["id"]):
+                stem, options = case["prompt"][:-1].split("? Reply with one of ")
+                labels = tuple(options.split(", "))
+                parts = stem.split(". ")
+                change = case["replacement"]
+                index = change["index"]
+                self.assertIn(index, range(len(parts) - 1))
+                self.assertNotEqual(case["expected"], change["expected"])
+                self.assertEqual(relation(stem, labels).proof, case["expected"])
+                parts[index] = change["fact"]
+                self.assertEqual(relation(". ".join(parts), labels).proof, change["expected"])
+                parts.pop(index)
+                missing = ". ".join(parts)
+                self.assertIsNone(solve(missing, labels))
+                self.assertIsNone(relation(missing, labels))
+
+    def test_price_for_a_person_agrees_on_both_sides_of_each_comparison(self):
+        facts = ("The total on the bill for Mae was $1.15. Ben's bill was 98 cents. "
+                 "The bill for Ari was more than the bill for Mae. ")
+        query = "Which person had the second highest bill total"
+        item = relation(facts + query)
+        self.assertEqual(item.proof, "Mae")
+        self.assertIn("Mae = 115 cents.", item.prompt)
+        for change in ("the fee for Mae", "the bill for Jo", "the bill for Ari", "the bill for Mae yesterday"):
+            self.assertIsNone(relation(facts.replace("than the bill for Mae", "than " + change) + query))
+        for bad in (facts.replace("more", "not more"), facts.replace("more", "less"),
+                    facts.replace("for Mae was", "for Ben was"), facts.replace("on the bill", "on the receipt")):
+            self.assertIsNone(relation(bad + query))
+
+    def test_relative_fees_need_enough_evidence_for_the_specific_rank(self):
+        facts = "The fee for Ari was less than the fee for Ben. The fee for Ari was less than Mae's. "
+        self.assertEqual(relation(facts + "Which person had the lowest fee").proof, "Ari")
+        self.assertIsNone(relation(facts + "Which person had the highest fee"))
+        self.assertIsNone(relation(facts + "Ben's fee was lower than the fee for Ari. Who had the lowest fee"))
+
+    def test_explicit_totals_preserve_the_time_window_and_action(self):
+        facts = ("By noon, Mae solved a total of 3 puzzles. Ben finished 1 puzzle by noon. "
+                 "Ari completed a total of 8 puzzles by noon. ")
+        query = "Which player solved the second most puzzles by noon"
+        self.assertEqual(relation(facts + query).proof, "Mae")
+        for value in ("attempted a total of 8 puzzles by noon", "completed a total of 8 riddles by noon",
+                      "completed at least 8 puzzles by noon", "completed 8 puzzles before noon",
+                      "completed a total of 3 puzzles by noon"):
+            self.assertIsNone(relation(facts.replace("completed a total of 8 puzzles by noon", value) + query))
+
+    def test_followed_by_rest_requires_both_intervals_and_the_named_activity(self):
+        facts = ("Ben spent 1 minute hiking followed by 15 seconds of rest. Mae hiked for 50 seconds "
+                 "then rested for 30 seconds. Ari spent 40 seconds hiking and 10 seconds resting. ")
+        query = "Whose combined time for hiking and rest was longest"
+        item = relation(facts + query)
+        self.assertEqual(item.proof, "Mae")
+        self.assertIn("Ben = 60 + 15", item.prompt)
+        for bad in ("15 seconds of walking", "15 seconds without rest", "20 seconds of rest", "a short rest"):
+            self.assertIsNone(relation(facts.replace("15 seconds of rest", bad) + query))
+        self.assertIsNone(relation(facts + query.replace("hiking", "cycling")))
+        self.assertIsNone(relation(facts + query.replace(" and rest", "")))
+
     def test_receipts_and_relative_prices_keep_the_object_and_requested_rank(self):
         facts = "Mae's bill came to 95 cents. Ben’s bill totaled $1.05. Ari's bill was higher than Ben's. "
         for labels in itertools.permutations(("Mae", "Ben", "Ari")):

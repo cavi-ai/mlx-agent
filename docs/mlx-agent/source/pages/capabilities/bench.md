@@ -373,6 +373,29 @@ For model predictions, add `--semantic-choices` when generating each file
 and `--model-only` when scoring. To isolate option order, repeat all three
 exports with `--rotate-choices` and score the rotated files separately.
 
+### Check whether a fact determines the answer
+
+Use `--suite context` in the export and scoring commands above for 40 new
+scenarios with three phrasings each. The verifier matches “the fee for
+Mae” to “Mae's fee” on either side of a comparison. It also recognizes
+“a total of 3 puzzles” within a shared time window and “followed by
+2 minutes of rest” when the question includes rest.
+
+Each scenario has a second version of one fact that changes the correct
+answer. For example, knowing that Mae and Ben both paid more than Ari
+settles who paid least. To decide who paid most, the verifier also needs
+to know how Mae's payment compares with Ben's.
+
+Run the following check from the repository root without loading a model.
+It checks both answers and then removes the deciding fact. Neither choice
+verifier may deduce an answer from the remaining facts. During normal
+generation, unresolved questions still go to the model. Exported prompts
+omit the replacement fact and both answer keys.
+
+```bash
+PYTHONPATH=src python3 -m unittest tests.unit.test_answer_choices.SemanticChoiceTests.test_removing_a_deciding_fact_withholds_the_proof_for_both_completions
+```
+
 ## Workloads
 
 `--workload` selects what each run sends; `chat`, the default, is the measurement above.

@@ -10,9 +10,10 @@ BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks"
 SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl",
           "verification": "verification-holdout.jsonl", "selection": "selection-holdout.jsonl",
           "choices": "choice-holdout.jsonl", "semantic": "semantic-holdout.jsonl",
-          "constraints": "constraint-holdout.jsonl", "totals": "totals-holdout.jsonl"}
+          "constraints": "constraint-holdout.jsonl", "totals": "totals-holdout.jsonl",
+          "wording": "wording-holdout.jsonl"}
 VARIABLE_CHOICE_SUITES = ("constraints", "totals")
-CHOICE_SUITES = ("choices", "semantic", *VARIABLE_CHOICE_SUITES)
+CHOICE_SUITES = ("choices", "semantic", "wording", *VARIABLE_CHOICE_SUITES)
 ANSWER_LINE = re.compile(
     r"(?:(?:so|therefore),\s+)?(?:the )?(?:final )?answer(?::| is\b:?)\s*(.*)",
     re.IGNORECASE,
@@ -57,10 +58,11 @@ def summary(cases, correct):
             "missed_ids": sorted(case["id"] for case in cases if case["id"] not in correct)}
 
 
-def score(cases, lines, *, model_only=False):
+def _score_and_answers(cases, lines, model_only):
     pending = {case["id"]: case for case in cases}
     field = "model_answer" if model_only else "answer"
     exact, content, truncated = set(), set(), set()
+    answers = {}
     for number, line in enumerate(lines, 1):
         row = json.loads(line)
         if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
@@ -75,14 +77,46 @@ def score(cases, lines, *, model_only=False):
         if row.get("truncated"):
             truncated.add(case["id"])
             continue
+        answers[case["id"]] = answer
         if answer == case["expected"]:
             exact.add(case["id"])
         if content_value(answer) == case["expected"].casefold():
             content.add(case["id"])
     if pending:
         raise ValueError(f"Missing answers for {len(pending)} questions.")
-    return {**summary(cases, exact), "content": summary(cases, content),
-            "content_only_ids": sorted(content - exact), "truncated_ids": sorted(truncated)}
+    report = {**summary(cases, exact), "content": summary(cases, content),
+              "content_only_ids": sorted(content - exact), "truncated_ids": sorted(truncated)}
+    return report, answers
+
+
+def score(cases, lines, *, model_only=False):
+    return _score_and_answers(cases, lines, model_only)[0]
+
+
+def compare_variants(cases, first, paths, *, model_only=False):
+    """Align by scenario ID. Repeating an empty or invalid prediction is not agreement."""
+    runs = [_score_and_answers(cases, first, model_only)]
+    for path in paths:
+        with path.open(encoding="utf-8") as lines:
+            runs.append(_score_and_answers(cases, lines, model_only))
+    groups = {"all_correct": [], "consistent_wrong": [], "changed": [], "incomplete": []}
+    for case in cases:
+        key = case["id"]
+        _, labels = choice_prompt(case["prompt"], False)
+        predictions = {answers.get(key) for _, answers in runs}
+        if not predictions.issubset(labels):
+            outcome = "incomplete"
+        elif len(predictions) > 1:
+            outcome = "changed"
+        elif case["expected"] in predictions:
+            outcome = "all_correct"
+        else:
+            outcome = "consistent_wrong"
+        groups[outcome].append(key)
+    reports = [report for report, _ in runs]
+    return {"total": len(cases) * len(runs), "correct": sum(r["correct"] for r in reports),
+            "variants": reports, "scenarios": {"total": len(cases), **{k: len(v) for k, v in groups.items()}},
+            "scenario_ids": groups}
 
 
 def answer_format(category, prompt):
@@ -125,10 +159,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, default="short",
                         help="short (32, default), reasoning (80), verification (96), selection (48), "
-                             "choices (64), semantic (64), constraints (80) or totals (80)")
+                             "choices (64), semantic (64), constraints (80), totals (80) or wording (32 x 3)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
+    parser.add_argument("--variant", type=int, choices=(1, 2, 3),
+                        help="export one wording per scenario (default 1), keeping the same IDs")
+    parser.add_argument("--compare-variants", type=Path, nargs=2, metavar=("SECOND", "THIRD"),
+                        help="compare wording answers from stdin with two more JSONL files")
     parser.add_argument("--model-only", action="store_true",
                         help="score model_answer without credit for solver-only answers")
     parser.add_argument("--rotate-choices", action="store_true",
@@ -136,6 +174,10 @@ def main():
     parser.add_argument("--with-formats", action="store_true",
                         help="include choice sets or integer limits with holdout prompts")
     args = parser.parse_args()
+    if args.variant is not None and (not args.prompts or args.suite != "wording"):
+        parser.error("--variant requires --suite wording --prompts")
+    if args.compare_variants and (not args.score or args.suite != "wording"):
+        parser.error("--compare-variants requires --suite wording --score")
     if args.model_only and not args.score:
         parser.error("--model-only requires --score")
     if args.rotate_choices and (not args.prompts or args.suite not in CHOICE_SUITES):
@@ -150,6 +192,8 @@ def main():
         if args.prompts:
             for case in cases:
                 item = {"id": case["id"], "prompt": case["prompt"]}
+                if args.variant in (2, 3):
+                    item["prompt"] = case["alternatives"][args.variant - 2]
                 if args.suite in CHOICE_SUITES:
                     item["prompt"], labels = choice_prompt(
                         item["prompt"], args.rotate_choices, variable=args.suite in VARIABLE_CHOICE_SUITES,
@@ -159,6 +203,9 @@ def main():
                 elif args.with_formats:
                     item.update(answer_format(case["category"], case["prompt"]))
                 print(json.dumps(item))
+        elif args.compare_variants:
+            report = compare_variants(cases, sys.stdin, args.compare_variants, model_only=args.model_only)
+            print(json.dumps(report, sort_keys=True))
         else:
             print(json.dumps(score(cases, sys.stdin, model_only=args.model_only), sort_keys=True))
     except (OSError, ValueError) as error:

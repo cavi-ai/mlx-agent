@@ -22,6 +22,54 @@ def relation(text, labels=("Mae", "Ben", "Ari")):
 
 
 class SemanticChoiceTests(unittest.TestCase):
+    def test_receipts_and_relative_prices_keep_the_object_and_requested_rank(self):
+        facts = "Mae's bill came to 95 cents. Ben’s bill totaled $1.05. Ari's bill was higher than Ben's. "
+        for labels in itertools.permutations(("Mae", "Ben", "Ari")):
+            self.assertEqual(relation(facts + "Whose bill had the second highest total", labels).proof, "Ben")
+            self.assertEqual(relation(facts + "Who had the lowest bill", labels).proof, "Mae")
+        query = "Whose bill had the highest total"
+        for bad in (facts.replace("Ari's bill", "Ari's fee"), facts.replace("than Ben's", "than Ben's fare"),
+                    facts.replace("higher", "not higher"), facts.replace("$1.05", "95 cents"),
+                    facts.replace("95 cents", "95 euros"), facts.replace("Ari's", "Jo's")):
+            self.assertIsNone(relation(bad + query), bad)
+        self.assertIsNone(relation(facts + "Whose receipt had the highest total"))
+
+    def test_fare_direction_agrees_across_equivalent_wordings(self):
+        a = "Mae's fare was cheaper than Ben's fare. Ari's fare was more expensive than Ben's. "
+        b = "Ben’s fare was higher than Mae’s. Ben's fare was cheaper than Ari's. "
+        for body in (a, b):
+            self.assertEqual(relation(body + "Who had the highest fare").proof, "Ari")
+            self.assertEqual(relation(body + "Whose fare was cheapest").proof, "Mae")
+            self.assertIsNone(relation(body + "Ari's fare was cheaper than Mae's. Who had the lowest fare"))
+        self.assertIsNone(relation(a.replace("than Ben's. ", "than Mae's. ") + "Who had the highest fare"))
+
+    def test_time_windows_match_all_claims_and_the_question(self):
+        facts = "Before noon, Ben solved 2 puzzles. Ari completed 9 puzzles before noon. Mae finished 1 puzzle before noon. "
+        query = "Which player solved the most puzzles before noon"
+        self.assertEqual(relation(facts + query).proof, "Ari")
+        self.assertEqual(relation(facts + "Before noon, who finished the fewest puzzles").proof, "Mae")
+        for bad in (facts.replace("before noon", "after noon", 1), facts.replace("Before noon, ", ""),
+                    facts.replace("9 puzzles", "9 riddles"), facts.replace("solved", "attempted")):
+            self.assertIsNone(relation(bad + query), bad)
+        for suffix in ("", " by noon", " before lunch", " before noon except for guesses"):
+            self.assertIsNone(relation(facts + "Who completed the most puzzles" + suffix))
+        books = "Ben finished 2 books. Mae finished 1 book. Ari finished 4 books. "
+        self.assertIsNone(relation(books + "Who solved the most books"))
+
+    def test_elapsed_time_requires_the_same_activity_and_explicit_rest(self):
+        facts = ("Mae walked for 40 seconds then rested for 1 minute. Ben walked for 1 minute and rested for "
+                 "5 seconds. Ari walked for 45 seconds, then rested for 10 seconds. ")
+        query = "Who took the longest time including rest"
+        item = relation(facts + query)
+        self.assertEqual(item.proof, "Mae")
+        self.assertIn("Mae = 40 + 60", item.prompt)
+        self.assertEqual(relation(facts + "Who had the second shortest total time, including rest").proof, "Ben")
+        for bad in (facts.replace("Ben walked", "Ben swam"), facts.replace("rested", "worked", 1),
+                    facts.replace("then rested for 1 minute", "without resting"), facts.replace("45", "55"),
+                    facts.replace("1 minute.", "1 minute and ran another lap.")):
+            self.assertIsNone(relation(bad + query), bad)
+        self.assertIsNone(relation(facts + query.replace("including", "excluding")))
+
     def test_counts_require_the_same_action_and_unit_across_every_clue(self):
         facts = "Mae ran 1 lap. Ben ran 10 laps. Ari ran more laps than Ben. "
         for labels in itertools.permutations(("Mae", "Ben", "Ari")):

@@ -250,9 +250,9 @@ recognized named facts. The plan accounts for the actual prompt sent to the mode
 
 | Relation | Required evidence |
 |---|---|
-| `quantity` | Counts or comparisons with the same action and unit that determine one rank |
-| `duration` | A time for each of two or three named activities per person and a request for the combined time |
-| `cost` | Amounts or relative prices with one payment or cost verb that determine one rank |
+| `quantity` | Counts or comparisons for the same action, unit and time window that determine one rank |
+| `duration` | Times for the same activities and an explicit request for their total, including rest when specified |
+| `cost` | Amounts or relative prices for the same object or payment action that determine one rank |
 | `event` | Before or after comparisons that force the requested position |
 | `measurement` | Distinct measurements on one scale, optionally combined with comparisons that force a rank |
 | `comparison` | Relative clues about speed, height, age or weight that force the requested rank |
@@ -340,6 +340,38 @@ python3 scripts/answer_quality.py --suite totals --score < direct.jsonl
 python3 scripts/answer_quality.py --suite totals --score --model-only < checked.jsonl
 python3 scripts/answer_quality.py --suite totals --score < checked.jsonl
 ```
+
+### Check whether an answer changes with the wording
+
+The verifier recognizes equivalent phrases for receipts, bills, invoices,
+fares, fees and tickets. It can also add an activity and a rest period
+when the question explicitly includes rest. For puzzles, riddles and
+problems, it treats finishing, completing and solving as equivalent.
+If a question specifies a time window such as “before noon”, every
+count must have that same window. Changing one to “after noon” sends
+the original question to the model.
+
+The `wording` suite has 32 scenarios with three phrasings each. Each
+export keeps the same IDs and option order so the sampling seed for a
+scenario stays fixed. Run each export separately using the same settings.
+
+```bash
+for variant in 1 2 3; do
+  python3 scripts/answer_quality.py --suite wording --prompts --with-formats --variant "$variant" > "questions-$variant.jsonl"
+  python3 scripts/generate_answers.py --model-path "$MODEL_PATH" --mode selective --sampling qwen3 --verify-choices < "questions-$variant.jsonl" > "answers-$variant.jsonl"
+done
+python3 scripts/answer_quality.py --suite wording --score --compare-variants answers-2.jsonl answers-3.jsonl < answers-1.jsonl
+```
+
+The report scores 96 answers and groups the 32 scenarios by exact label.
+`all_correct` counts scenarios with three correct answers. `consistent_wrong`
+means the same wrong label appeared three times. `changed` means the labels
+differed. Any blank, invalid or truncated prediction makes a scenario
+`incomplete`. A missing or duplicate ID rejects the comparison.
+
+For model predictions, add `--semantic-choices` when generating each file
+and `--model-only` when scoring. To isolate option order, repeat all three
+exports with `--rotate-choices` and score the rotated files separately.
 
 ## Workloads
 

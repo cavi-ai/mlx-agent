@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 import re
 
+from .answer_wording import normalize_comparison
+
 
 ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth")
 
@@ -169,6 +171,7 @@ def _durations(lines, request, names):
 
 def parse_comparison(lines, query, names):
     """Parse every clause on the requested scale. Keep source order in the model prompt."""
+    lines, query = normalize_comparison(lines, query)
     counts = re.fullmatch(
         r"(?:Who|Which person) (collected|found|scored|earned|gathered|counted|saved|has|ran|walked|"
         r"swam|completed|read|wrote|made|built|sold|won|picked|planted|baked) the "

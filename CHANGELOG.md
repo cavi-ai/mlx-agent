@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Match prices to their owners, interpret explicit counts and include rest in combined times. The `context` suite checks how changing or removing one fact affects the answer.
+
 - Verify named prices, activity times including rest and counts within a shared time window. Compare three phrasings of each question with the `wording` suite.
 
 - Verify counts, combined activity times and relative prices with `--verify-choices`. Compare direct answers and model predictions on the 80-question `totals` suite.

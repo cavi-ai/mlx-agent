@@ -22,15 +22,22 @@ def invoke(*options, answers=()):
 
 class AnswerQualityTests(unittest.TestCase):
     def test_wording_exports_preserve_seed_and_options_without_answer_hints(self):
-        path = ROOT / "benchmarks/wording-holdout.jsonl"
+        self.check_variant_exports("wording", 32)
+        self.assertEqual(invoke("--suite", "totals", "--prompts", "--variant", "2").returncode, 2)
+
+    def test_context_exports_exclude_the_replacement_fact_and_both_answer_keys(self):
+        self.check_variant_exports("context", 40)
+
+    def check_variant_exports(self, suite, count):
+        path = ROOT / f"benchmarks/{suite}-holdout.jsonl"
         cases = list(map(json.loads, path.read_text().splitlines()))
-        self.assertEqual(len(cases), 32)
+        self.assertEqual(len(cases), count)
         old = [row for other in path.parent.glob("*.jsonl") if other != path
                for row in map(json.loads, other.read_text().splitlines())]
         self.assertTrue({row["id"] for row in cases}.isdisjoint(row["id"] for row in old))
         slots = {}
         prompts = set()
-        args = ("--suite", "wording", "--prompts", "--with-formats")
+        args = ("--suite", suite, "--prompts", "--with-formats")
         for variant in (1, 2, 3):
             result = invoke(*args, "--variant", str(variant))
             rotated = invoke(*args, "--variant", str(variant), "--rotate-choices")
@@ -48,12 +55,15 @@ class AnswerQualityTests(unittest.TestCase):
                                             prompt=question + "? Reply with one of " + ", ".join(rotated_labels) + "."))
                 if variant == 1:
                     slots.setdefault(case["category"], []).append(labels.index(case["expected"]))
-        self.assertEqual(len(prompts), 96)
-        self.assertTrue(prompts.isdisjoint(row["prompt"] for row in old))
+        self.assertEqual(len(prompts), 3 * count)
+        self.assertTrue(prompts.isdisjoint(p for row in old for p in [row["prompt"], *row.get("alternatives", [])]))
         self.assertEqual(set(slots), {"receipt", "fare", "duration", "count"})
+        all_slots = [index for group in slots.values() for index in group]
+        self.assertEqual([all_slots.count(i) for i in range(4)], [count // 4] * 4)
         for group in slots.values():
-            self.assertEqual(sorted(group), [0, 0, 1, 1, 2, 2, 3, 3])
-        self.assertEqual(invoke("--suite", "totals", "--prompts", "--variant", "2").returncode, 2)
+            self.assertEqual(len(group), count // 4)
+            frequencies = [group.count(i) for i in range(4)]
+            self.assertLessEqual(max(frequencies) - min(frequencies), 1)
 
     def test_wording_scores_match_ids_and_separate_errors_from_missing_predictions(self):
         cases = list(map(json.loads, (ROOT / "benchmarks/wording-holdout.jsonl").read_text().splitlines()))

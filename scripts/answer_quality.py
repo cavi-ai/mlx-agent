@@ -11,9 +11,10 @@ SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl
           "verification": "verification-holdout.jsonl", "selection": "selection-holdout.jsonl",
           "choices": "choice-holdout.jsonl", "semantic": "semantic-holdout.jsonl",
           "constraints": "constraint-holdout.jsonl", "totals": "totals-holdout.jsonl",
-          "wording": "wording-holdout.jsonl"}
+          "wording": "wording-holdout.jsonl", "context": "context-holdout.jsonl"}
 VARIABLE_CHOICE_SUITES = ("constraints", "totals")
-CHOICE_SUITES = ("choices", "semantic", "wording", *VARIABLE_CHOICE_SUITES)
+VARIANT_SUITES = ("wording", "context")
+CHOICE_SUITES = ("choices", "semantic", *VARIANT_SUITES, *VARIABLE_CHOICE_SUITES)
 ANSWER_LINE = re.compile(
     r"(?:(?:so|therefore),\s+)?(?:the )?(?:final )?answer(?::| is\b:?)\s*(.*)",
     re.IGNORECASE,
@@ -159,7 +160,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=SUITES, default="short",
                         help="short (32, default), reasoning (80), verification (96), selection (48), "
-                             "choices (64), semantic (64), constraints (80), totals (80) or wording (32 x 3)")
+                             "choices (64), semantic (64), constraints (80), totals (80), "
+                             "wording (32 x 3) or context (40 x 3)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
@@ -174,10 +176,10 @@ def main():
     parser.add_argument("--with-formats", action="store_true",
                         help="include choice sets or integer limits with holdout prompts")
     args = parser.parse_args()
-    if args.variant is not None and (not args.prompts or args.suite != "wording"):
-        parser.error("--variant requires --suite wording --prompts")
-    if args.compare_variants and (not args.score or args.suite != "wording"):
-        parser.error("--compare-variants requires --suite wording --score")
+    if args.variant is not None and (not args.prompts or args.suite not in VARIANT_SUITES):
+        parser.error("--variant requires --prompts with " + " or ".join(VARIANT_SUITES))
+    if args.compare_variants and (not args.score or args.suite not in VARIANT_SUITES):
+        parser.error("--compare-variants requires --score with " + " or ".join(VARIANT_SUITES))
     if args.model_only and not args.score:
         parser.error("--model-only requires --score")
     if args.rotate_choices and (not args.prompts or args.suite not in CHOICE_SUITES):

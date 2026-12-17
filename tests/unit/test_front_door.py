@@ -138,6 +138,15 @@ class FrontDoorTests(unittest.TestCase):
         models = json.loads(raw)['data']
         self.assertEqual([model['id'] for model in models], ['Chat-9B-4bit', 'Embed-4B'])
         self.assertEqual(models[1]['task_kinds'], ['embedding'])
+
+    def test_task_kind_fallback_does_not_replace_an_explicit_model(self):
+        status, raw = self.request('POST', '/v1/tasks', {'model': 'Missing-4B', 'kind': 'embedding'})
+        self.assertEqual(status, 404, raw)
+        self.assertEqual(self.forwarded(), 0)
+
+        status, raw = self.request('POST', '/v1/tasks', {'model': 'auto', 'kind': 'embedding'})
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(self.upstreams['embed'].seen[0]['body'])['model'], '/models/Embed-4B')
         self.assertNotIn(b'/models/', raw)
 
     def test_routes_by_model_and_forwards_the_client_credential_to_the_route_port(self):

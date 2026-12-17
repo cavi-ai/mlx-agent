@@ -49,6 +49,42 @@ class EvaluationSuiteTests(unittest.TestCase):
         self.assertEqual([x["max_tokens"] for x in calls], [32, 64])
         self.assertEqual([x["id"] for x in result["samples"]], ["first", "second"])
 
+    def test_runtime_applies_chat_template_for_completion_and_handles_typeerror_and_text_format(self):
+        from mlx_agent.training_eval_runtime import generate_outputs
+
+        class ThinkingTokenizer:
+            chat_template = "{{ messages }}"
+
+            def apply_chat_template(self, messages, *, tokenize=True, add_generation_prompt=False, enable_thinking=True):
+                assert tokenize is False and add_generation_prompt is True
+                return f"<chat thinking={enable_thinking}>{messages[0]['content']}</chat>"
+
+        class PlainChatTokenizer:
+            chat_template = "{{ messages }}"
+
+            def apply_chat_template(self, messages, *, tokenize=True, add_generation_prompt=False):
+                assert tokenize is False and add_generation_prompt is True
+                return f"<plain>{messages[0]['content']}</plain>"
+
+        base_plan = {"base_path": "/base", "adapter_path": "/adapter", "prompt_suite": suite(), "seed": 42, "temperature": 0.0}
+        for fmt, tok, expected_prefix in (
+            ("completion", ThinkingTokenizer(), "<chat thinking=False>Explain previews.</chat>"),
+            ("chat", PlainChatTokenizer(), "<plain>Explain previews.</plain>"),
+            ("text", ThinkingTokenizer(), "Explain previews."),
+        ):
+            seen = []
+            plan = {**base_plan, "dataset": {"formats": {"train.jsonl": fmt}}}
+            result = generate_outputs(
+                plan,
+                "adapter",
+                lambda *_, **__: ("model", tok),
+                lambda _, __, **kw: (seen.append(kw["prompt"]), "allow")[1],
+                lambda **kw: kw,
+                lambda *_: None,
+            )
+            self.assertEqual(seen[0], expected_prefix)
+            self.assertEqual(result["samples"][0]["text"], "allow")
+
 
 @unittest.skipUnless(sys.version_info >= (3, 12) and importlib.util.find_spec("pydantic") is not None,
                      "Optional Python 3.12 lab runtime is not installed.")

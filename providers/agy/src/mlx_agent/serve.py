@@ -1144,6 +1144,71 @@ def _status_warning(root, errors, message):
             errors.append(warning)
 
 
+def _read_bounded_json_dict(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 1024 * 1024:
+                return None
+            raw = source.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                return None
+            value = json.loads(raw)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _recovered_jit_receipt(root, port_text, *, pid_alive=_pid_alive, pid_command=_pid_command):
+    """Reconstruct a verified read-only receipt when `<port>.json` is absent but JIT config/state point to a live gateway."""
+    if not re.fullmatch(r"[0-9]{1,5}", port_text):
+        return None
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        return None
+    cfg_path = root / f"{port}.jit-config.json"
+    state_path = root / f"{port}.jit-state.json"
+    jit_cfg = _read_bounded_json_dict(cfg_path)
+    jit_state = _read_bounded_json_dict(state_path)
+    if jit_cfg is None or jit_state is None or jit_cfg.get("port") != port:
+        return None
+    pid = jit_state.get("gateway_pid")
+    if type(pid) is not int or not 0 < pid < 2**31 or not pid_alive(pid):
+        return None
+    command = pid_command(pid)
+    if not command:
+        return None
+    model = jit_cfg.get("local_path") or jit_cfg.get("model")
+    if not isinstance(model, str) or not model:
+        return None
+    is_task = "task_serve.py" in command
+    script_name = "task_serve.py" if is_task else "jit_serve.py"
+    script_path = str(Path(__file__).with_name(script_name))
+    runtime = "tasks" if is_task else jit_cfg.get("runtime", "mlx_lm")
+    if not isinstance(runtime, str) or not runtime:
+        runtime = "mlx_lm"
+    receipt = {
+        "schema_version": SERVE_RECEIPT_SCHEMA_VERSION,
+        "kind": SERVE_RECEIPT_KIND,
+        "repo": jit_cfg.get("repo"),
+        "path": jit_cfg.get("local_path") or jit_cfg.get("model"),
+        "runtime": runtime,
+        "api_key_sha256": jit_cfg.get("api_key_sha256") or jit_cfg.get("access_key_sha256"),
+        "port": port,
+        "pid": pid,
+        "argv": [sys.executable, script_path, "--model", model, "--port", str(port), "--config", str(cfg_path)],
+        "log_path": jit_cfg.get("log_path"),
+        "jit": True,
+        "receipt_missing": True,
+    }
+    if jit_cfg.get("task_kinds"):
+        receipt["task_kinds"] = jit_cfg["task_kinds"]
+    if not _argv_matches(receipt, command):
+        return None
+    return receipt
+
+
 def _read_receipt(path, *, errors=None):
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1180,6 +1245,8 @@ def routing_candidates(receipts_dir, deadline):
     """Collect unverified receipts from one directory, enforcing its own scan limits."""
     root = receipts_root(receipts_dir)
     receipts = []
+    seen_ports = set()
+    jit_ports = []
     try:
         with os.scandir(root) as directory:
             for index, entry in enumerate(directory):
@@ -1187,6 +1254,9 @@ def routing_candidates(receipts_dir, deadline):
                     raise ValueError("Service receipt directory exceeds the routing scan limit.")
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Service routing discovery timed out.")
+                if re.fullmatch(r"([0-9]{1,5})\.jit-config\.json", entry.name):
+                    jit_ports.append(entry.name.split(".", 1)[0])
+                    continue
                 if not re.fullmatch(r"[0-9]{1,5}\.json", entry.name):
                     continue
                 receipt = _read_receipt(root / entry.name)
@@ -1194,8 +1264,20 @@ def routing_candidates(receipts_dir, deadline):
                         and entry.name == f'{receipt["port"]}.json'
                         and (receipt.get("jit") or receipt.get("runtime") == "tasks")):
                     receipts.append(receipt)
+                    seen_ports.add(receipt["port"])
                     if len(receipts) > MAX_RECEIPTS:
                         raise ValueError("Service routing receipt limit reached.")
+        for port_text in sorted(jit_ports):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Service routing discovery timed out.")
+            if int(port_text) in seen_ports:
+                continue
+            recovered = _recovered_jit_receipt(root, port_text)
+            if recovered is not None:
+                receipts.append(recovered)
+                seen_ports.add(recovered["port"])
+                if len(receipts) > MAX_RECEIPTS:
+                    raise ValueError("Service routing receipt limit reached.")
     except FileNotFoundError:
         return []
     return receipts
@@ -1266,14 +1348,18 @@ def status_candidates(receipts_dir, deadline, errors, pid_alive=_pid_alive):
     if not root.is_dir():
         return
     paths = []
+    jit_ports = []
     with os.scandir(root) as directory:
         for index, entry in enumerate(directory):
             if errors is not None and index >= MAX_RECEIPTS * 8:
                 _status_warning(root, errors, "Service receipt directory exceeds the discovery scan limit")
                 break
-            if entry.name.endswith(".json"):
+            if re.fullmatch(r"([0-9]{1,5})\.jit-config\.json", entry.name):
+                jit_ports.append(entry.name.split(".", 1)[0])
+            elif entry.name.endswith(".json") and not entry.name.endswith(".jit-state.json"):
                 paths.append(root / entry.name)
     count = 0
+    seen_ports = set()
     for path in sorted(paths):
         if deadline is not None and time.monotonic() >= deadline:
             _status_warning(root, errors, "Service status deadline reached")
@@ -1285,9 +1371,22 @@ def status_candidates(receipts_dir, deadline, errors, pid_alive=_pid_alive):
             _status_warning(root, errors, "Service status receipt limit reached")
             break
         count += 1
+        seen_ports.add(receipt["port"])
         yield path, receipt, pid_alive(receipt["pid"])
         if count == MAX_RECEIPTS and errors is None:
             break
+    for port_text in sorted(jit_ports):
+        if count >= MAX_RECEIPTS:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if int(port_text) in seen_ports:
+            continue
+        recovered = _recovered_jit_receipt(root, port_text, pid_alive=pid_alive)
+        if recovered is not None:
+            count += 1
+            seen_ports.add(recovered["port"])
+            yield root / f"{port_text}.json", recovered, True
 
 
 def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_command, deadline=None, errors=None):

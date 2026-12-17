@@ -1019,29 +1019,36 @@ class JITServingTests(unittest.TestCase):
     def test_waiting_model_starts_after_execution_and_same_backend_batches(self):
         from mlx_agent.jit_serve import ModelWorker
         from mlx_agent.compute import ComputeLease, ComputeBusy
-        self.config['worker_argv'] += ['--reply-delay', '.6']
+        release_streams = self.root / 'release-stream'
+        self.config['worker_argv'] += ['--stream-release', str(release_streams)]
         second_trace = self.root / 'second.txt'
         second_config = dict(self.config, worker_argv=[sys.executable, str(self.worker), '--model', str(self.model),
-            '--port', '{worker_port}', '--trace', str(second_trace)], memory_policy={'execution_wait_seconds': 3})
+            '--port', '{worker_port}', '--trace', str(second_trace)], memory_policy={'execution_wait_seconds': 10})
         second = ModelWorker(second_config)
         self.addCleanup(second.close)
-        # This case exercises execution ordering, independently of host headroom.
+        # Shared jobs may overlap when they fit; an exclusive job must wait for the batch.
+        second.execution.shared = False
         self.server.controller.memory_probe = second.memory_probe = lambda: 8_000_000_000
+        request = {'stream': True, 'messages': []}
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            first = pool.submit(self.request, 'POST', '/v1/chat/completions', {'messages': []})
-            deadline = time.monotonic() + 5
-            while self.server.controller.execution.users != 1 and time.monotonic() < deadline:
-                time.sleep(.01)
-            batch = pool.submit(self.request, 'POST', '/v1/chat/completions', {'messages': []})
-            waiting = pool.submit(second.acquire)
-            deadline = time.monotonic() + .4
-            while self.server.controller.execution.users != 2 and time.monotonic() < deadline:
-                time.sleep(.01)
-            self.assertEqual(self.server.controller.execution.users, 2)
-            self.assertFalse(second_trace.exists())
-            with self.assertRaises(ComputeBusy):
-                with ComputeLease('third-model', self.root / 'compute'):
-                    pass
+            first = pool.submit(self.stream, '/v1/chat/completions', request)
+            batch = pool.submit(self.stream, '/v1/chat/completions', request)
+            try:
+                deadline = time.monotonic() + 5
+                while self.server.controller.execution.users != 2 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(self.server.controller.execution.users, 2)
+                waiting = pool.submit(second.acquire)
+                deadline = time.monotonic() + 2
+                while second.execution.waiting != 1 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(second.execution.waiting, 1)
+                self.assertFalse(second_trace.exists())
+                with self.assertRaises(ComputeBusy):
+                    with ComputeLease('third-model', self.root / 'compute'):
+                        pass
+            finally:
+                release_streams.touch()
             self.assertEqual(first.result()[0], 200)
             self.assertEqual(batch.result()[0], 200)
             self.assertIsInstance(waiting.result(), int)

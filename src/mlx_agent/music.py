@@ -20,7 +20,7 @@ STEP_LIMITS = {"mlx-audio": 30}
 DEFAULT_TIMEOUT_SECONDS = 3600
 # ACE-Step 1.5 loads its VAE and text encoder from folders beside the DiT checkpoint.
 ACESTEP_SIBLINGS = ("vae", "Qwen3-Embedding-0.6B")
-ACESTEP_PLANNER = "acestep-5Hz-lm-1.7B"
+ACESTEP_PLANNERS = ("acestep-5Hz-lm-4B", "acestep-5Hz-lm-1.7B")
 ACESTEP_TURBO_STEPS = 20
 TIME_SIGNATURES = (2, 3, 4, 6)
 REFERENCE_FORMATS = (".wav", ".flac", ".mp3", ".m4a", ".aif", ".aiff", ".ogg")
@@ -260,6 +260,27 @@ def _base_checkpoint(model):
     return "base" in words and not words & {"sft", "turbo"}
 
 
+def _planner_present(folder):
+    """A config can arrive long before the weight files in a local snapshot."""
+    def has_file(name):
+        path = folder / name
+        return path.is_file() and path.stat().st_size > 0
+
+    try:
+        if not has_file("config.json"):
+            return False
+        if has_file("model.safetensors"):
+            return True
+        index = json.loads((folder / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        shards = index.get("weight_map") if isinstance(index, dict) else None
+        if not isinstance(shards, dict) or not shards or not all(isinstance(v, str) for v in shards.values()):
+            return False
+        return all(Path(name).name == name and name.endswith(".safetensors") and has_file(name)
+                   for name in set(shards.values()))
+    except (OSError, ValueError):
+        return False
+
+
 def _acestep_planner(model):
     """The planner beside an ACE-Step checkpoint, after refusing a checkpoint missing what it loads."""
     missing = [name for name in ACESTEP_SIBLINGS if not (model.parent / name / "config.json").is_file()]
@@ -270,8 +291,8 @@ def _acestep_planner(model):
     if missing:
         raise MusicError("model_unreadable", "The ACE-Step checkpoint is missing {0}.".format(", ".join(missing)),
                          "Keep the DiT folder beside vae and Qwen3-Embedding-0.6B in the ACE-Step checkpoints folder.")
-    planners = sorted(path.name for path in model.parent.glob("acestep-5Hz-lm-*") if (path / "config.json").is_file())
-    return ACESTEP_PLANNER if ACESTEP_PLANNER in planners else (planners[0] if planners else None)
+    planners = sorted(path.name for path in model.parent.glob("acestep-5Hz-lm-*") if _planner_present(path))
+    return next((name for name in ACESTEP_PLANNERS if name in planners), planners[0] if planners else None)
 
 
 def plan_music(model_path, caption, lyrics, out, duration=15.0, steps=30, seed=42, bpm=None, time_signature=None,
@@ -402,7 +423,7 @@ def run_music(plan, manifests=None, root=None, timeout=DEFAULT_TIMEOUT_SECONDS, 
                                            "guidance", "task", "source", "cover_strength", "repaint_start",
                                            "repaint_end", "tracks") if key in plan}
     # What the ACE-Step planner conditioned the take on: its caption, tempo, key, length, meter and language.
-    planned = {"planned": result["planned"]} if isinstance(result.get("planned"), dict) else {}
+    planned = {k: result[k] for k in ("planned", "fidelity") if isinstance(result.get(k), dict)}
     return dict({"schema": "music/1", "backend": plan["backend"], "model": plan["model"],
                  "duration": plan["duration"], "steps": plan["steps"], "seed": plan["seed"]},
                 **settings, **{key: result.get(key) for key in keys}, **planned)

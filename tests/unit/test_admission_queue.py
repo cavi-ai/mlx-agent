@@ -999,10 +999,11 @@ class FrontDoorHeadersAndRetiringTests(unittest.TestCase):
 
         # CR/LF in X-MLX-Agent-Id is rejected with 400 invalid_header before connecting upstream
         handler = FrontDoorHandler.__new__(FrontDoorHandler)
+        handler.server = front
         handler.headers = {"Authorization": "Bearer " + AUTH_PROBE, "X-MLX-Agent-Id": "evil\r\nX-Injected: 1"}
         handler.path = "/v1/chat/completions"
         with self.assertRaises(GatewayError) as ctx:
-            handler._forward("Chat-7B", b'{"model":"Chat-7B"}')
+            handler._forwarded_headers()
         self.assertEqual(ctx.exception.status, 400)
         self.assertEqual(ctx.exception.code, "invalid_header")
 
@@ -1036,14 +1037,15 @@ class FrontDoorHeadersAndRetiringTests(unittest.TestCase):
         handler2.server = mock.MagicMock(relay_limits=mock.MagicMock())
         handler2.wfile = mock.MagicMock()
         handler2._client_gone = lambda: False
-        handler2._connect = lambda model: mock.MagicMock()
+        handler2._connect_port = lambda port: mock.MagicMock()
         handler2.send_response = mock.MagicMock()
         handler2.send_header = lambda k, v: sent_headers.append((k, v))
         handler2.end_headers = mock.MagicMock()
         fake_reply = mock.MagicMock()
         fake_reply.getresponse.return_value = FakeResponse()
         with mock.patch("mlx_agent.front_door.Reply", return_value=fake_reply):
-            handler2._forward("Chat-7B", b'{"model":"Chat-7B"}')
+            payload = b'{"model":"Chat-7B"}'
+            handler2._forward_route(services[0], payload, {"model": "Chat-7B"}, payload)
         header_dict = dict(sent_headers)
         self.assertEqual(header_dict.get("X-MLX-Estimated-Wait-Ms"), "500")
         self.assertNotIn("X-MLX-Queue-Position", header_dict)
@@ -1141,6 +1143,13 @@ class JitServeQueueTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def _wait_for_depth(self, depth):
+        queue = self.server.controller.admission_queue
+        deadline = time.monotonic() + 5
+        while queue.depth != depth and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(queue.depth, depth)
+
     def test_queue_headers_429_sse_keepalive_and_status_exposure(self):
         # Warm the worker first so timings are deterministic
         status, headers, raw = self._post({"messages": [{"role": "user", "content": "warm"}]})
@@ -1150,19 +1159,19 @@ class JitServeQueueTests(unittest.TestCase):
         self.assertIn("x-mlx-estimated-wait-ms", lower_headers)
         self.assertIn("x-mlx-active-requests", lower_headers)
 
-        # Send 4 concurrent requests against max_active=1, max_queued=2:
-        # 1 active + 2 queued (one streaming!) + 1 rejected with 429 + Retry-After.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            f_active = pool.submit(self._post, {"messages": [{"role": "user", "content": "1"}]}, {"X-MLX-Agent-Id": "a1"})
-            time.sleep(0.06)
-            f_stream = pool.submit(self._post, {"messages": [{"role": "user", "content": "2"}], "stream": True}, {"X-MLX-Agent-Id": "a2"})
-            time.sleep(0.04)
-            f_queued = pool.submit(self._post, {"messages": [{"role": "user", "content": "3"}]}, {"X-MLX-Agent-Id": "a3"})
-            time.sleep(0.04)
-            f_reject = pool.submit(self._post, {"messages": [{"role": "user", "content": "4"}]}, {"X-MLX-Agent-Id": "a4"})
-
-            r_reject = f_reject.result()
-            r_active = f_active.result()
+        # Keep admission full until the gateway responds to the excess request.
+        queue = self.server.controller.admission_queue
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            hold = queue.enqueue("hold-for-full-queue")
+            try:
+                hold.wait(timeout=5)
+                f_stream = pool.submit(self._post, {"messages": [{"role": "user", "content": "2"}], "stream": True}, {"X-MLX-Agent-Id": "a2"})
+                self._wait_for_depth(1)
+                f_queued = pool.submit(self._post, {"messages": [{"role": "user", "content": "3"}]}, {"X-MLX-Agent-Id": "a3"})
+                self._wait_for_depth(2)
+                r_reject = self._post({"messages": [{"role": "user", "content": "4"}]}, {"X-MLX-Agent-Id": "a4"})
+            finally:
+                hold.release()
             r_stream = f_stream.result()
             r_queued = f_queued.result()
 
@@ -1171,7 +1180,6 @@ class JitServeQueueTests(unittest.TestCase):
         self.assertIn("retry-after", rej_headers)
         self.assertEqual(json.loads(r_reject[2])["error"]["code"], "queue_full")
 
-        self.assertEqual(r_active[0], 200)
         self.assertEqual(r_stream[0], 200)
         self.assertIn(b": mlx-queue pos=", r_stream[2])
         self.assertIn(b"eta_ms=", r_stream[2])
@@ -1182,21 +1190,18 @@ class JitServeQueueTests(unittest.TestCase):
         self.assertGreaterEqual(int(q_headers["x-mlx-queue-position"]), 1)
 
         # Queued client disconnecting immediately cancels its slot
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            f_hold = pool.submit(self._post, {"messages": [{"role": "user", "content": "hold"}]}, {"X-MLX-Agent-Id": "h"})
-            time.sleep(0.06)
+        hold = queue.enqueue("hold-for-disconnect")
+        try:
+            hold.wait(timeout=5)
             raw_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-            raw_conn.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": "drop"}]}), {"X-MLX-Agent-Id": "drop"})
-            deadline = time.monotonic() + 2
-            while self.server.controller.admission_queue.depth < 1 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertGreaterEqual(self.server.controller.admission_queue.depth, 1)
-            raw_conn.close()
-            deadline = time.monotonic() + 2
-            while self.server.controller.admission_queue.depth > 0 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertEqual(self.server.controller.admission_queue.depth, 0)
-            self.assertEqual(f_hold.result()[0], 200)
+            try:
+                raw_conn.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": "drop"}]}), {"X-MLX-Agent-Id": "drop"})
+                self._wait_for_depth(1)
+            finally:
+                raw_conn.close()
+            self._wait_for_depth(0)
+        finally:
+            hold.release()
 
         # Hold a slot until two queue events arrive. Their interval is a lower
         # bound on queue time, independent of worker speed or thread scheduling.

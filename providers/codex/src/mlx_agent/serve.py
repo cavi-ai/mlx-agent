@@ -1160,8 +1160,11 @@ def _read_bounded_json_dict(path):
     return value if isinstance(value, dict) else None
 
 
-def _recovered_jit_receipt(root, port_text, *, pid_alive=_pid_alive, pid_command=_pid_command):
+def _recovered_jit_receipt(root, port_text, *, pid_alive=None, pid_command=None, pid_start=None):
     """Reconstruct a verified read-only receipt when `<port>.json` is absent but JIT config/state point to a live gateway."""
+    pid_alive = _pid_alive if pid_alive is None else pid_alive
+    pid_command = _pid_command if pid_command is None else pid_command
+    pid_start = _pid_start if pid_start is None else pid_start
     if not re.fullmatch(r"[0-9]{1,5}", port_text):
         return None
     port = int(port_text)
@@ -1206,6 +1209,9 @@ def _recovered_jit_receipt(root, port_text, *, pid_alive=_pid_alive, pid_command
         receipt["task_kinds"] = jit_cfg["task_kinds"]
     if not _argv_matches(receipt, command):
         return None
+    started = pid_start(pid)
+    if started:
+        receipt["process_started_at"] = started
     return receipt
 
 

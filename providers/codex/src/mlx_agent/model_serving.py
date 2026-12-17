@@ -405,12 +405,31 @@ class Claim:
             _write_claims(self.root, self.key, [item for item in rows if item is not row])
 
 
+def _service_receipt(item):
+    """Read an explicit receipt, recovering only missing JIT receipts from verified live state."""
+    from .serve import _read_receipt, _recovered_jit_receipt, receipts_root
+    path = Path(item['receipt'])
+    receipt = _read_receipt(path)
+    if receipt is not None:
+        return receipt
+    if os.path.lexists(path):
+        return None
+    port = item.get('port')
+    receipts_dir = item.get('receipts_dir')
+    if type(port) is not int or not 1 <= port <= 65535 or not isinstance(receipts_dir, str) or not receipts_dir:
+        return None
+    root = receipts_root(receipts_dir)
+    if path.parent.resolve() != root.resolve() or path.name != f'{port}.json':
+        return None
+    return _recovered_jit_receipt(root, str(port))
+
+
 def _legacy_owners(services):
     """Resolve receipts once. A stopped JIT gateway only blocks its own model."""
-    from .serve import _read_receipt, _jit_config, receipts_root
+    from .serve import _jit_config, receipts_root
     owners = {}
     for item in services:
-        receipt = _read_receipt(Path(item['receipt']))
+        receipt = _service_receipt(item)
         if receipt is None:
             raise _unknown()
         if (receipt.get('pid') != item.get('pid') or receipt.get('port') != item.get('port')
@@ -531,8 +550,8 @@ def _matching_claim(key, receipt, path):
 def _receipt_source(item):
     """Return a legacy descriptor or a matching claim that still needs live verification."""
     import hashlib
-    from .serve import _read_receipt, _jit_config, receipts_root
-    receipt = _read_receipt(Path(item['receipt']))
+    from .serve import _jit_config, receipts_root
+    receipt = _service_receipt(item)
     if (not receipt or not item.get('alive') or not item.get('argv_match')
             or not receipt.get('process_started_at')
             or item.get('pid') != receipt.get('pid') or item.get('port') != receipt.get('port')

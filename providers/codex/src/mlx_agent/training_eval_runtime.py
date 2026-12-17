@@ -3,13 +3,27 @@ import json
 from pathlib import Path
 import sys
 
+def _format_prompt(tokenizer, text, plan):
+    """Apply chat template for completion/chat datasets when the tokenizer supports one."""
+    train_format = ((plan.get("dataset") or {}).get("formats") or {}).get("train.jsonl")
+    apply_template = getattr(tokenizer, "apply_chat_template", None)
+    if train_format not in ("completion", "chat") or not callable(apply_template) or not getattr(tokenizer, "chat_template", None):
+        return text
+    messages = [{"role": "user", "content": text}]
+    try:
+        return apply_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    except TypeError:
+        return apply_template(messages, tokenize=False, add_generation_prompt=True)
+
+
 def _run_prompts(model, tokenizer, plan, generate, make_sampler, seed):
     prompts = plan["prompt_suite"]["prompts"] if "prompt_suite" in plan else [
         {"id": "prompt", "text": plan["prompt"], "max_tokens": plan["max_tokens"]}]
     samples = []
     for entry in prompts:
         seed(plan["seed"])
-        text = generate(model, tokenizer, prompt=entry["text"], max_tokens=entry["max_tokens"],
+        prompt = _format_prompt(tokenizer, entry["text"], plan)
+        text = generate(model, tokenizer, prompt=prompt, max_tokens=entry["max_tokens"],
                         sampler=make_sampler(temp=plan["temperature"]), verbose=False)
         samples.append({"id": entry["id"], "text": text})
     return samples

@@ -1,4 +1,4 @@
-"""Authenticated loopback front door that routes requests to discovered model routes by name."""
+"""Loopback front door that routes requests to verified model endpoints."""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
+import subprocess
 import threading
 import time
 
@@ -29,7 +31,9 @@ REFRESH_RETRY_SECONDS = 1
 MAX_STALE_SECONDS = 30
 MAX_FALLBACK_KEYS = 64
 MAX_TASK_ROUTES = 512
-_TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+TASK_LOOKUP_SECONDS = 10
+MAX_FLEET_BYTES = 1024 * 1024
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 OPERATION = "serve-front-door"
 FORWARDED_RESPONSE_HEADERS = {
     "x-mlx-queue-position": "X-MLX-Queue-Position",
@@ -155,15 +159,21 @@ def _load_role_aliases(fleet_path):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             meta = os.fstat(stream.fileno())
-            if meta.st_size > 1024 * 1024:
+            if not stat.S_ISREG(meta.st_mode) or meta.st_size > MAX_FLEET_BYTES:
                 return roles
-            raw = json.loads(stream.read(1024 * 1024 + 1))
-    except (OSError, ValueError, json.JSONDecodeError):
+            data = stream.read(MAX_FLEET_BYTES + 1)
+            if len(data) > MAX_FLEET_BYTES:
+                return roles
+            raw = json.loads(data)
+    except (OSError, ValueError):
         return roles
     fleet = raw[-1] if isinstance(raw, list) and raw else raw
     if not isinstance(fleet, dict):
         return roles
-    for slot in fleet.get("slots") or []:
+    slots = fleet.get("slots")
+    if not isinstance(slots, list):
+        return roles
+    for slot in slots:
         if not isinstance(slot, dict) or slot.get("enabled") is not True:
             continue
         role = slot.get("role")
@@ -244,21 +254,24 @@ class FrontDoorServer(ThreadingHTTPServer):
         self.task_lock = threading.Lock()
         self.task_routes = OrderedDict()
 
-    def remember_task_route(self, task_id, port):
-        if not isinstance(task_id, str) or not _TASK_ID_RE.match(task_id):
+    def remember_task_route(self, task_id, route):
+        if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
+            return
+        identity = _task_route_identity(route)
+        if identity is None:
             return
         with self.task_lock:
-            self.task_routes[task_id] = port
+            self.task_routes[task_id] = identity
             self.task_routes.move_to_end(task_id)
             while len(self.task_routes) > MAX_TASK_ROUTES:
                 self.task_routes.popitem(last=False)
 
-    def cached_task_port(self, task_id):
+    def cached_task_route(self, task_id):
         with self.task_lock:
-            port = self.task_routes.get(task_id)
-            if port is not None:
+            identity = self.task_routes.get(task_id)
+            if identity is not None:
                 self.task_routes.move_to_end(task_id)
-            return port
+            return identity
 
     def role_aliases(self):
         return _load_role_aliases(self.fleet_file)
@@ -323,6 +336,13 @@ class FrontDoorServer(ThreadingHTTPServer):
             self.slots.release()
 
 
+def _task_route_identity(route):
+    pid, birth = route.get("pid"), route.get("process_started_at")
+    if type(pid) is int and pid > 0 and isinstance(birth, str) and birth:
+        return route["port"], pid, birth
+    return None
+
+
 class FrontDoorHandler(GatewayHandler):
     server_version = "MLX-Front-Door"
 
@@ -330,35 +350,52 @@ class FrontDoorHandler(GatewayHandler):
         path = self.path.split("?", 1)[0]
         parts = path.split("/")
         # /v1/tasks/<id> -> ['', 'v1', 'tasks', '<id>']
-        if len(parts) >= 4 and parts[1] == "v1" and parts[2] == "tasks" and _TASK_ID_RE.match(parts[3]) and parts[3] not in (".", ".."):
+        if len(parts) >= 4 and parts[1:3] == ["v1", "tasks"] and _TASK_ID_RE.fullmatch(parts[3]) and parts[3] not in (".", ".."):
             return parts[3], parts[4:]
         return None, None
 
     def _resolve_task_port(self, task_id):
-        cached = self.server.cached_task_port(task_id)
-        if cached is not None:
-            return cached
+        from .serve import verify_routing_receipts
+
         table = self.server.routes(wait=True)
-        headers = {"Host": self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"}
-        for header_name in ("Authorization", "x-api-key"):
-            val = self.headers.get(header_name)
-            if val is not None and "\r" not in val and "\n" not in val and "\x00" not in val:
-                headers[header_name] = val
-        for route in table.values():
-            if route is None or route.get("runtime") != "tasks":
-                continue
+        deadline = time.monotonic() + TASK_LOOKUP_SECONDS
+        candidates = {
+            identity: route for route in table.values()
+            if route is not None and route.get("runtime") == "tasks"
+            and (identity := _task_route_identity(route)) is not None
+        }
+        try:
+            verified = verify_routing_receipts(candidates.values(), deadline)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise GatewayError(503, "route_discovery_unavailable", "Task route discovery is unavailable.") from error
+        cached = self.server.cached_task_route(task_id)
+        headers = self._forwarded_headers()
+        for route in verified:
             port = route["port"]
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            if _task_route_identity(route) == cached:
+                return port
+        for route in verified:
+            remaining = min(5, deadline - time.monotonic())
+            if remaining <= 0:
+                raise GatewayError(504, "route_timeout", "Task lookup timed out.")
+            port = route["port"]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=remaining)
+            reply = None
             try:
-                conn.request("GET", f"/v1/tasks/{task_id}", headers={"Host": f"127.0.0.1:{port}", **{k: v for k, v in headers.items() if k != "Host"}})
-                resp = conn.getresponse()
-                resp.read(4096)
-                if 200 <= resp.status < 300:
-                    self.server.remember_task_route(task_id, port)
+                conn.request("GET", f"/v1/tasks/{task_id}", headers=headers)
+                relay = Reply(conn, self.server.relay_limits, client=self.connection)
+                relay.drain(max(0, min(remaining, deadline - time.monotonic())))
+                reply = relay.getresponse()
+                if 200 <= reply.status < 300:
+                    self.server.remember_task_route(task_id, route)
                     return port
+            except ClientDisconnected:
+                return None
             except (OSError, http.client.HTTPException):
                 pass
             finally:
+                if reply is not None:
+                    reply.close()
                 conn.close()
         return None
 
@@ -387,7 +424,7 @@ class FrontDoorHandler(GatewayHandler):
                     port = self._resolve_task_port(task_id)
                     if port is None:
                         raise GatewayError(404, "task_not_found", "Unknown task ID.")
-                    self._relay_direct("GET", port, self.path)
+                    self._relay_direct("GET", port, self.path.split("?", 1)[0])
                 else:
                     raise GatewayError(404, "not_found", "Unknown endpoint.")
         except GatewayError as error:
@@ -417,11 +454,11 @@ class FrontDoorHandler(GatewayHandler):
                 port = self._resolve_task_port(task_id)
                 if port is None:
                     raise GatewayError(404, "task_not_found", "Unknown task ID.")
-                self._relay_direct("POST", port, self.path, payload)
+                self._relay_direct("POST", port, self.path.split("?", 1)[0], payload)
                 return
-            canonical_name, route, forward_payload = self._route_request(parsed, payload)
+            _, route, forward_payload = self._route_request(parsed, payload)
             remember_task = self.path == TASKS_PATH
-            self._forward_route(route, forward_payload, remember_task=remember_task)
+            self._forward_route(route, forward_payload, parsed, payload, remember_task=remember_task)
         except GatewayError as error:
             if not self._client_gone():
                 self._error(error)
@@ -446,6 +483,8 @@ class FrontDoorHandler(GatewayHandler):
         role_aliases = self.server.role_aliases()
         raw_model = parsed.get("model")
         raw_role = parsed.get("role")
+        if raw_model is not None and not isinstance(raw_model, str):
+            raise GatewayError(400, "invalid_body", "Model must be a string.")
         selector = None
         if isinstance(raw_model, str) and raw_model.strip() and raw_model.strip() not in ("auto", "default"):
             selector = raw_model.strip()
@@ -462,7 +501,7 @@ class FrontDoorHandler(GatewayHandler):
             table = self.server.routes(wait=True)
             canonical_name, route, exact_canonical = self._lookup_alias(table, role_aliases, selector) if selector else (None, None, False)
 
-        if canonical_name is None and self.path == TASKS_PATH and isinstance(task_kind_hint, str) and task_kind_hint.strip():
+        if selector is None and canonical_name is None and self.path == TASKS_PATH and isinstance(task_kind_hint, str) and task_kind_hint.strip():
             hint = task_kind_hint.strip()
             kind_matches = [
                 (name, item) for name, item in table.items()
@@ -494,31 +533,24 @@ class FrontDoorHandler(GatewayHandler):
         rewritten["model"] = route.get("path") or route.get("repo") or canonical_name
         return canonical_name, route, json.dumps(rewritten).encode()
 
-    def _connect_port(self, port, *, selector_parsed=None):
-        for attempt in range(2):
-            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            try:
-                connection.connect()
-                return connection
-            except OSError:
-                connection.close()
-                if attempt == 0 and selector_parsed is not None and not self._client_gone():
-                    _, refreshed_route, _ = self._route_request(selector_parsed, b"{}", refresh=True)
-                    next_port = refreshed_route["port"]
-                    if next_port != port:
-                        port = next_port
-                        continue
-                break
-        raise GatewayError(503, "route_unavailable", "The model route is unavailable.")
+    def _connect_port(self, port):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            connection.connect()
+            return connection
+        except OSError:
+            connection.close()
+            raise GatewayError(503, "route_unavailable", "The model route is unavailable.") from None
 
     def _forwarded_headers(self):
         headers = {"Content-Type": "application/json"}
-        for name in ("Authorization", "x-api-key"):
-            value = self.headers.get(name)
-            if value is not None:
-                if "\r" in value or "\n" in value or "\x00" in value:
-                    raise GatewayError(400, "invalid_header", "Request header contains invalid control characters.")
-                headers[name] = value
+        if self.server.digest is not None:
+            for name in ("Authorization", "x-api-key"):
+                value = self.headers.get(name)
+                if value is not None:
+                    if "\r" in value or "\n" in value or "\x00" in value:
+                        raise GatewayError(400, "invalid_header", "Request header contains invalid control characters.")
+                    headers[name] = value
         agent_values = (self.headers.get_all("X-MLX-Agent-Id")
                         if hasattr(self.headers, "get_all") else
                         ([self.headers["X-MLX-Agent-Id"]] if self.headers.get("X-MLX-Agent-Id") is not None else None))
@@ -568,31 +600,36 @@ class FrontDoorHandler(GatewayHandler):
             if connection is not None:
                 connection.close()
 
-    def _forward_route(self, route, payload, *, remember_task=False):
-        # Forward authenticated/open headers verbatim; the route enforces its own key digest.
+    def _forward_route(self, route, payload, parsed, raw_payload, *, remember_task=False):
         headers = self._forwarded_headers()
         connection = None
         response = None
         started = False
-        port = route["port"]
         try:
-            parsed_for_retry = json.loads(payload) if remember_task or isinstance(payload, bytes) else None
-        except (ValueError, UnicodeError):
-            parsed_for_retry = None
-        try:
-            connection = self._connect_port(port, selector_parsed=parsed_for_retry)
+            try:
+                connection = self._connect_port(route["port"])
+            except GatewayError:
+                if self._client_gone():
+                    return
+                _, refreshed_route, payload = self._route_request(parsed, raw_payload, refresh=True)
+                if refreshed_route["port"] == route["port"]:
+                    raise
+                route = refreshed_route
+                connection = self._connect_port(route["port"])
             if self._client_gone():
                 return
             connection.request("POST", self.path, payload, headers)
             response = Reply(connection, self.server.relay_limits, client=self.connection).getresponse()
             buffered_body = None
             if remember_task and 200 <= response.status < 300:
-                buffered_body = response.read(MAX_BODY)
+                buffered_body = response.read(MAX_BODY + 1)
+                if len(buffered_body) > MAX_BODY:
+                    raise GatewayError(502, "task_response_limit", "The task receipt exceeded the response limit.")
                 try:
                     submitted = json.loads(buffered_body)
                     task_id = submitted.get("id") or submitted.get("task_id") if isinstance(submitted, dict) else None
                     if task_id:
-                        self.server.remember_task_route(task_id, port)
+                        self.server.remember_task_route(task_id, route)
                 except (ValueError, UnicodeError):
                     pass
             self.send_response(response.status)

@@ -65,6 +65,35 @@ class PlanFuseTests(unittest.TestCase):
             plan_fuse("bad", str(self.adapter))
         self.assertEqual(caught.exception.code, "invalid_repo")
 
+    def test_dequantize_flag_changes_argv_and_preview_hash(self):
+        quantized = plan_fuse("pub/model", str(self.adapter))
+        dequantized = plan_fuse("pub/model", str(self.adapter), dequantize=True)
+        self.assertFalse(quantized["dequantize"])
+        self.assertNotIn("--dequantize", quantized["argv"])
+        self.assertTrue(dequantized["dequantize"])
+        self.assertIn("--dequantize", dequantized["argv"])
+        self.assertNotEqual(quantized["preview_hash"], dequantized["preview_hash"])
+
+    def test_cli_fuse_start_preview_supports_dequantize(self):
+        import contextlib
+        import io
+        from mlx_agent.cli import main
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = main([
+                "fuse", "start",
+                "--repo", "pub/model",
+                "--adapter", str(self.adapter),
+                "--dequantize",
+                "--json",
+            ])
+        self.assertEqual(code, 2)
+        payload = json.loads(buf.getvalue())
+        plan = payload["data"]["plan"]
+        self.assertTrue(plan["dequantize"])
+        self.assertIn("--dequantize", plan["argv"])
+
 
 class StartFuseTests(unittest.TestCase):
     def setUp(self):
@@ -125,6 +154,25 @@ class StartFuseTests(unittest.TestCase):
         self.assertEqual(outcome["receipt"]["kind"], "fuse")
         receipts = list((self.root / ".mlx-agent-receipts" / "fuse").glob("*.json"))
         self.assertEqual(len(receipts), 1)
+
+    def test_dequantize_writes_flag_to_receipt_argv(self):
+        deq_plan = plan_fuse(
+            "pub/model",
+            str(self.adapter),
+            out=str(self.root / "fused-bf16"),
+            dequantize=True,
+        )
+        outcome = start_fuse(
+            deq_plan,
+            receipts_dir=str(self.root),
+            confirm=True,
+            preview_hash=deq_plan["preview_hash"],
+            which=lambda executable: "/usr/local/bin/" + executable,
+            model_present=lambda repo: True,
+            spawn=lambda argv, log_path: 9999,
+            now=lambda: "2026-07-27T00:00:00+00:00",
+        )
+        self.assertIn("--dequantize", outcome["receipt"]["argv"])
 
     def test_running_job_blocks_second_start(self):
         self._start(pid_alive=lambda pid: True)

@@ -3060,6 +3060,7 @@ def _add_fuse_arguments(parser):
     start.add_argument("--repo", required=True, help="publisher/model base present in the local Hugging Face cache")
     start.add_argument("--adapter", required=True, help="completed lora adapter directory")
     start.add_argument("--out", default=None, help="fused output directory (default <model>-fused)")
+    start.add_argument("--dequantize", action="store_true", help="dequantize fused weights instead of re-quantizing")
     start.add_argument("--confirm", action="store_true", help="authorize this reviewed fuse")
     start.add_argument("--preview-hash", help="hash returned by the separately reviewed fuse preview")
     start.add_argument("--receipts-dir", default=None)
@@ -3082,7 +3083,13 @@ def _run_fuse(arguments):
                 ResultEnvelope.ok(operation, {"jobs": entries}), arguments.json,
                 human=_fuse_status_human(entries),
             )
-        plan = plan_fuse(arguments.repo, arguments.adapter, out=arguments.out, hf_cache=arguments.hf_cache)
+        plan = plan_fuse(
+            arguments.repo,
+            arguments.adapter,
+            out=arguments.out,
+            hf_cache=arguments.hf_cache,
+            dequantize=arguments.dequantize,
+        )
         if not arguments.confirm:
             result = ResultEnvelope.ok(
                 operation, {"plan": plan, "requires_confirmation": True}

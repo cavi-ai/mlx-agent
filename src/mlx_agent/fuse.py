@@ -127,7 +127,7 @@ def fused_model_identity(output):
         return None
 
 
-def plan_fuse(repo, adapter, out=None, hf_cache=None):
+def plan_fuse(repo, adapter, out=None, hf_cache=None, dequantize=False):
     """Validate inputs and render the exact fuse plan; side-effect free."""
     if not isinstance(repo, str) or not _MODEL.fullmatch(repo):
         raise FuseError(
@@ -139,22 +139,27 @@ def plan_fuse(repo, adapter, out=None, hf_cache=None):
     from .lora import adapter_identity
     from .convert import cached_snapshot
 
+    dequantize = bool(dequantize)
     snapshot = cached_snapshot(repo, hf_cache)
     base = _fuse_base_identity(snapshot) if snapshot else None
     if out is None:
         out = "{0}-fused".format(repo.split("/", 1)[1])
+    argv = [
+        EXECUTABLE,
+        "--model", repo,
+        "--adapter-path", str(adapter),
+        "--save-path", str(out),
+    ]
+    if dequantize:
+        argv.append("--dequantize")
     plan = {
         "repo": repo,
         "base_identity": base,
         "adapter": str(adapter),
         "adapter_identity": adapter_identity(adapter),
         "out": str(out),
-        "argv": [
-            EXECUTABLE,
-            "--model", repo,
-            "--adapter-path", str(adapter),
-            "--save-path", str(out),
-        ],
+        "dequantize": dequantize,
+        "argv": argv,
     }
     canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"))
     plan["preview_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()

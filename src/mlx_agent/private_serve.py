@@ -15,6 +15,7 @@ import socket
 import sys
 import tempfile
 import threading
+import weakref
 from http.server import ThreadingHTTPServer
 from socketserver import BaseServer
 
@@ -277,6 +278,75 @@ def runtime_python(executable):
     raise ValueError("The MLX entrypoint does not identify its virtual environment interpreter.")
 
 
+def _install_private_fast_paths(server):
+    """Install reversible fast paths for private-worker BPE detokenizing and thinking-off tokenization."""
+    orig_bpe_init = None
+    bpe_cls = None
+    try:
+        from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer
+    except ImportError:
+        BPEStreamingDetokenizer = None
+
+    if BPEStreamingDetokenizer is not None and callable(getattr(BPEStreamingDetokenizer, "__init__", None)):
+        bpe_cls = BPEStreamingDetokenizer
+        orig_bpe_init = bpe_cls.__init__
+        tokenmap_cache = weakref.WeakKeyDictionary()
+
+        def fast_bpe_init(self, tokenizer):
+            entry = None
+            try:
+                entry = tokenmap_cache.get(tokenizer)
+            except TypeError:
+                entry = None
+            if entry is None:
+                orig_bpe_init(self, tokenizer)
+                try:
+                    tokenmap_cache[tokenizer] = (self.clean_spaces, self.tokenmap)
+                except TypeError:
+                    pass
+                return
+            self.clean_spaces, self.tokenmap = entry
+            self.reset()
+            self.make_byte_decoder()
+
+        bpe_cls.__init__ = fast_bpe_init
+
+    rg_cls = getattr(server, "ResponseGenerator", None)
+    orig_tokenize = getattr(rg_cls, "_tokenize", None)
+    if rg_cls is not None and callable(orig_tokenize):
+        def fast_tokenize(self, tokenizer, request, args):
+            prompt, segments, types, initial_state = orig_tokenize(self, tokenizer, request, args)
+            if (
+                getattr(request, "request_type", None) == "chat"
+                and len(segments) >= 2
+                and types[-2] == "user"
+                and types[-1] == "assistant"
+            ):
+                cli_ct = (
+                    getattr(getattr(getattr(self, "model_provider", None), "cli_args", None), "chat_template_args", None)
+                    or {}
+                )
+                req_ct = getattr(args, "chat_template_kwargs", None) or {}
+                merged = dict(cli_ct)
+                merged.update(req_ct)
+                if merged.get("enable_thinking") is False:
+                    segments = list(segments[:-2]) + [segments[-2] + segments[-1]]
+                    types = list(types[:-1])
+            return prompt, segments, types, initial_state
+
+        rg_cls._tokenize = fast_tokenize
+    else:
+        orig_tokenize = None
+
+    def restore():
+        if bpe_cls is not None and orig_bpe_init is not None:
+            bpe_cls.__init__ = orig_bpe_init
+        if rg_cls is not None and orig_tokenize is not None:
+            rg_cls._tokenize = orig_tokenize
+
+    return restore
+
+
 def run_runtime(model, descriptor, forwarded, shared_prefix_mib=None, shared_prefix_fingerprint=None):
     digest = os.environ.pop('MLX_AGENT_WORKER_KEY_SHA256', None)
     if digest is not None:
@@ -288,6 +358,7 @@ def run_runtime(model, descriptor, forwarded, shared_prefix_mib=None, shared_pre
     # Adopt the listener before importing a runtime that could load weights.
     server_class = private_server_class(descriptor)
     restore = lambda: None
+    restore_fast = lambda: None
     try:
         os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
         if shared_prefix_mib is not None:
@@ -300,6 +371,7 @@ def run_runtime(model, descriptor, forwarded, shared_prefix_mib=None, shared_pre
         if shared_prefix_mib is not None:
             from mlx_agent.shared_prefix_cache import install
             restore = install(server, shared_prefix_mib * (1 << 20))
+        restore_fast = _install_private_fast_paths(server)
         original_run = server.run
         absent = object()
         original_factory = getattr(server, "_run_http_server", absent)
@@ -366,7 +438,10 @@ def run_runtime(model, descriptor, forwarded, shared_prefix_mib=None, shared_pre
             sys.argv = previous
     finally:
         try:
-            restore()
+            try:
+                restore_fast()
+            finally:
+                restore()
         finally:
             close_listener = getattr(server_class, "close_adopted_listener", None)
             if callable(close_listener):

@@ -439,6 +439,7 @@ class NuanceAndConditioningTests(unittest.TestCase):
         for sibling in ("vae", "Qwen3-Embedding-0.6B", "acestep-5Hz-lm-1.7B"):
             (checkpoints / sibling).mkdir(exist_ok=True)
             (checkpoints / sibling / "config.json").write_text("{}")
+        (checkpoints / "acestep-5Hz-lm-1.7B" / "model.safetensors").write_bytes(b"weights")
         return model
 
     def test_music_nuance_controls_validate_propagate_and_block_escapes(self):

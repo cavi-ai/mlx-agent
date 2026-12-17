@@ -2469,6 +2469,10 @@ def _add_convert_arguments(parser):
     music.add_argument("--time-signature", type=int, help="beats per bar for ACE-Step models: 2, 3, 4 or 6")
     music.add_argument("--reference", help="absolute audio file whose style ACE-Step models follow")
     music.add_argument("--key", help='musical key for ACE-Step models, such as "F# minor"')
+    music.add_argument("--planner-mode", choices=("auto", "off"), help="ACE-Step planning, prefer a local 4B or skip")
+    music.add_argument("--planner-temp", type=float, help="ACE-Step planner sampling temperature (0..2)")
+    music.add_argument("--guidance", type=float, help="ACE-Step diffusion guidance scale (0..20)")
+    music.add_argument("--shift", type=float, help="ACE-Step diffusion timestep shift (0.1..10)")
     music.add_argument("--keep-caption", action="store_true",
                        help="send the caption to ACE-Step as written instead of the planner's rewrite")
     music.add_argument("--task", choices=("text2music", "cover", "repaint", "complete"), default="text2music",
@@ -2663,7 +2667,8 @@ def _run_convert(arguments):
                               key=arguments.key, keep_caption=arguments.keep_caption, task=arguments.task,
                               source=arguments.source, cover_strength=arguments.cover_strength,
                               repaint_start=arguments.repaint_start, repaint_end=arguments.repaint_end,
-                              tracks=arguments.track)
+                              tracks=arguments.track, guidance=arguments.guidance, shift=arguments.shift,
+                              planner_mode=arguments.planner_mode, planner_temp=arguments.planner_temp)
             if arguments.task != "text2music":
                 # Served endpoints take text2music jobs only, so a cover, repaint or complete runs in its own process.
                 result = admitted_run("music", run_music, plan, timeout=arguments.timeout)

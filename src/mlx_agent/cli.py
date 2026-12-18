@@ -3404,7 +3404,7 @@ def _run_installer(arguments):
         return _installer_result(operation, {}, arguments.json, "error", (
             "plugin_files_unavailable",
             "Provider installation copies the mlx-agent plugin files, which the Python package does not include.",
-            "Run this command from a clone of https://git.cavi-ai.xyz/cavi-ai/mlx-agent, or install through the host's plugin marketplace.",
+            "Run this command from a clone of https://github.com/cavi-ai/mlx-agent, or install through the host's plugin marketplace.",
         ))
     try:
         installer = Installer(_installer_registry(), project_root=arguments.project)

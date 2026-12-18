@@ -278,7 +278,7 @@ def runtime_python(executable):
     raise ValueError("The MLX entrypoint does not identify its virtual environment interpreter.")
 
 
-def _install_private_fast_paths(server):
+def _install_private_fast_paths(server, *, system_prefix_only=False):
     """Install reversible fast paths for private-worker BPE detokenizing and thinking-off tokenization."""
     orig_bpe_init = None
     bpe_cls = None
@@ -311,7 +311,9 @@ def _install_private_fast_paths(server):
 
         bpe_cls.__init__ = fast_bpe_init
 
-    rg_cls = getattr(server, "ResponseGenerator", None)
+    # MLX-LM saves reusable user-context state at the boundary before the
+    # assistant tail. Only the system-prefix cache discards those entries.
+    rg_cls = getattr(server, "ResponseGenerator", None) if system_prefix_only else None
     orig_tokenize = getattr(rg_cls, "_tokenize", None)
     if rg_cls is not None and callable(orig_tokenize):
         def fast_tokenize(self, tokenizer, request, args):
@@ -371,7 +373,9 @@ def run_runtime(model, descriptor, forwarded, shared_prefix_mib=None, shared_pre
         if shared_prefix_mib is not None:
             from mlx_agent.shared_prefix_cache import install
             restore = install(server, shared_prefix_mib * (1 << 20))
-        restore_fast = _install_private_fast_paths(server)
+        restore_fast = _install_private_fast_paths(
+            server, system_prefix_only=shared_prefix_mib is not None,
+        )
         original_run = server.run
         absent = object()
         original_factory = getattr(server, "_run_http_server", absent)

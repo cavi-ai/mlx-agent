@@ -308,7 +308,14 @@ class RuntimeHookTests(unittest.TestCase):
         pkg_mod.server = srv_mod
 
         with patch.dict(sys.modules, {'mlx_lm': pkg_mod, 'mlx_lm.tokenizer_utils': tok_mod, 'mlx_lm.server': srv_mod}):
-            restore = _install_private_fast_paths(srv_mod)
+            restore_standard = _install_private_fast_paths(srv_mod)
+            try:
+                self.assertIs(FakeResponseGenerator._tokenize, orig_tok)
+                self.assertIsNot(FakeBPEStreamingDetokenizer.__init__, orig_init)
+            finally:
+                restore_standard()
+
+            restore = _install_private_fast_paths(srv_mod, system_prefix_only=True)
             try:
                 tok_obj = FakeTokenizer({'a': 0, 'b': 1})
                 d1 = FakeBPEStreamingDetokenizer(tok_obj)

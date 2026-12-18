@@ -405,6 +405,14 @@ class Claim:
             _write_claims(self.root, self.key, [item for item in rows if item is not row])
 
 
+def _receipt_is_missing(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 def _service_receipt(item):
     """Read an explicit receipt, recovering only missing JIT receipts from verified live state."""
     from .serve import _read_receipt, _recovered_jit_receipt, receipts_root
@@ -412,7 +420,7 @@ def _service_receipt(item):
     receipt = _read_receipt(path)
     if receipt is not None:
         return receipt
-    if os.path.lexists(path):
+    if not _receipt_is_missing(path):
         return None
     port = item.get('port')
     receipts_dir = item.get('receipts_dir')
@@ -487,7 +495,7 @@ def _legacy_matches(model, services):
 def _verify_ready_service(row, *, identity=None, expected_receipt=None):
     import hashlib
     from .compute import process_birth_identity, process_identity
-    from .serve import _read_receipt, _pid_command, _argv_matches
+    from .serve import _read_receipt, _recovered_jit_receipt, _pid_command, _argv_matches
     birth = process_birth_identity(row['pid']) if identity is None else identity[0]
     if birth != row['birth']:
         raise _unknown()
@@ -495,13 +503,26 @@ def _verify_ready_service(row, *, identity=None, expected_receipt=None):
     if path:
         if not isinstance(path, str) or not Path(path).is_absolute():
             raise _unknown()
-        receipt = _read_receipt(Path(path))
+        path = Path(path)
+        port = row['service']['port']
+        receipt = _read_receipt(path)
+        command = _pid_command(row['pid']) if identity is None else identity[1]
+        if (receipt is None and expected_receipt and expected_receipt.get('receipt_missing') is True
+                and row.get('jit') is True and path.name == f'{port}.json' and _receipt_is_missing(path)):
+            receipt = _recovered_jit_receipt(
+                path.parent, str(port),
+                pid_alive=lambda pid: pid == row['pid'],
+                pid_command=lambda _: command,
+                pid_start=lambda _: birth,
+            )
+            if not _receipt_is_missing(path):
+                raise _unknown()
         if (not receipt or (expected_receipt is not None and receipt != expected_receipt)
-                or receipt.get('pid') != row['pid'] or receipt.get('port') != row['service']['port']
+                or receipt.get('pid') != row['pid'] or receipt.get('port') != port
                 or receipt.get('runtime') != row['service']['runtime']
                 or bool(receipt.get('api_key_sha256')) != row['service']['auth_required']
                 or receipt.get('process_started_at') != row['birth']
-                or not _argv_matches(receipt, _pid_command(row['pid']) if identity is None else identity[1])):
+                or not _argv_matches(receipt, command)):
             raise _unknown()
     else:
         command = process_identity(row['pid'])
@@ -576,7 +597,10 @@ def _receipt_source(item):
 def resolve_receipt_endpoint(item):
     """Describe a verified claim or legacy process generation without changing it."""
     endpoint, claim = _receipt_source(item)
-    return _service_info(claim.row) if claim else endpoint
+    if claim:
+        _verify_ready_service(claim.row, expected_receipt=claim.receipt)
+        return _service_info(claim.row, verify=False)
+    return endpoint
 
 
 def attach_receipt_endpoints(items, deadline, errors):

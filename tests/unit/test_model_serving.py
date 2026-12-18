@@ -705,3 +705,36 @@ class ModelServingTests(unittest.TestCase):
                         discover=lambda: {'services': [item], 'errors': []},
                     )
                 self.assertEqual(failure.exception.code, 'model_serving_state_unknown')
+
+    def test_recovered_jit_endpoint_rechecks_its_ready_claim(self):
+        import hashlib
+        import time
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            model, _, receipt_root, pid, command = self._setup_recovered_jit_dir(root)
+            birth = 'Thu Dec 17 03:22:31 2026'
+            claims = root / 'claims'
+            claims.mkdir(mode=0o700)
+            receipt_path = receipt_root / '8095.json'
+            key = hashlib.sha256(str(model).encode()).hexdigest()
+            row = {'generation': 'a' * 64, 'pid': pid, 'birth': birth,
+                   'state': 'active', 'kind': 'service', 'jit': True, 'ready': True,
+                   'service': {'port': 8095, 'runtime': 'mlx_lm', 'auth_required': False},
+                   'receipt_path': str(receipt_path)}
+            model_serving._write_claims(claims, key, [row])
+            item = {'receipt': str(receipt_path), 'receipts_dir': str(root),
+                    'pid': pid, 'port': 8095, 'runtime': 'mlx_lm', 'api_key_sha256': None,
+                    'alive': True, 'argv_match': True, 'process_started_at': birth}
+            with patch('mlx_agent.model_serving.state_root', return_value=claims), \
+                 patch('mlx_agent.serve._pid_command', return_value=command), \
+                 patch('mlx_agent.serve._pid_start', return_value=birth), \
+                 patch('mlx_agent.compute.process_birth_identity', return_value=birth), \
+                 patch('mlx_agent.serve.process_identities', return_value={pid: (birth, command)}) as snapshot:
+                self.assertEqual(model_serving.resolve_receipt_endpoint(item)['state'], 'ready')
+                model_serving.attach_receipt_endpoints([item], time.monotonic() + 5, [])
+                self.assertEqual(item['endpoint']['state'], 'ready')
+                snapshot.return_value = {pid: ('different process', command)}
+                model_serving.attach_receipt_endpoints([item], time.monotonic() + 5, [])
+                self.assertNotIn('endpoint', item)

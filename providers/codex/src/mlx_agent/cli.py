@@ -2765,6 +2765,12 @@ def _run_convert(arguments):
                     plan["source"]["kind"], plan["repo"], plan["out"], plan["q_bits"]
                 ))
                 print("  argv: {0}".format(" ".join(plan["argv"])))
+                if isinstance(plan.get("quantization_advisory"), dict):
+                    adv = plan["quantization_advisory"]
+                    if adv.get("message"):
+                        print("  warning: {0}".format(adv["message"]))
+                    if adv.get("recommendation"):
+                        print("  advice: {0}".format(adv["recommendation"]))
                 print("  preview_hash: {0}".format(plan["preview_hash"]))
                 print("Confirmation required: rerun with --confirm --preview-hash PREVIEW_HASH.")
             return 2

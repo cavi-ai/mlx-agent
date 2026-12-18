@@ -38,10 +38,11 @@ jobs:
         env:
           TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
           GIT_TERMINAL_PROMPT: '0'
+          UV_NO_GITHUB_FAST_PATH: '1'
           GIT_CONFIG_COUNT: '2'
           GIT_CONFIG_KEY_0: credential.helper
           GIT_CONFIG_VALUE_0: ''
-          GIT_CONFIG_VALUE_1: ${{ github.server_url }}/${{ github.repository_owner }}/
+          GIT_CONFIG_VALUE_1: https://github.com/${{ github.repository_owner }}/
         run: |
           export GIT_CONFIG_KEY_1="url.https://x-access-token:${TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY_OWNER}/.insteadOf"
           uv pip install -r requirements-dev.txt

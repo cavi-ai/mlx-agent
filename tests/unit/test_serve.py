@@ -795,6 +795,65 @@ class StatusAndStopTests(unittest.TestCase):
         self.assertEqual(outcome["status"], "stopped")
         self.assertEqual(outcome["pid"], 4343)
 
+    def test_max_tokens_accepts_up_to_one_million_and_rejects_above(self):
+        from mlx_agent.serve import MAX_TOKENS_MAX, load_recipes, plan_start
+        recipes = load_recipes()
+        model_dir = self.root / "converted"
+        model_dir.mkdir(exist_ok=True)
+        plan = plan_start(None, "mlx_lm", recipes, port=8080, path=str(model_dir), max_tokens=MAX_TOKENS_MAX)
+        self.assertEqual(plan["max_tokens"], 1_048_576)
+        with self.assertRaises(ServeError):
+            plan_start(None, "mlx_lm", recipes, port=8080, path=str(model_dir), max_tokens=1_048_577)
+
+    def test_stop_serve_kills_child_that_outlives_non_jit_server(self):
+        import os
+        import subprocess
+        import sys
+        import threading
+        import time
+        from mlx_agent.process_table import group
+
+        child_pid_file = self.root / "grandchild.pid"
+        script_path = self.root / "dummy_server.py"
+        script_path.write_text(
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "if '--child' in sys.argv:\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"    pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()))\n"
+            "else:\n"
+            "    subprocess.Popen([sys.executable, __file__, '--child'])\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        model_dir = str(self.root / "converted")
+        argv = [sys.executable, str(script_path), "--model", model_dir, "--port", "61755"]
+        proc = subprocess.Popen(argv, start_new_session=True)
+        threading.Thread(target=proc.wait, daemon=True).start()
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        deadline = time.monotonic() + 5.0
+        while not child_pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(child_pid_file.is_file())
+        grandchild_pid = int(child_pid_file.read_text())
+        receipts = self.root / ".mlx-agent-receipts" / "serve"
+        receipts.mkdir(parents=True, exist_ok=True)
+        (receipts / "61755.json").write_text(json.dumps({
+            "kind": "serve",
+            "runtime": "mlx-vlm",
+            "port": 61755,
+            "pid": proc.pid,
+            "repo": None,
+            "argv": argv,
+            "path": model_dir,
+        }), encoding="utf-8")
+        self.addCleanup(lambda: os.kill(grandchild_pid, signal.SIGKILL) if grandchild_pid in group(proc.pid) else None)
+        with unittest.mock.patch("mlx_agent.serve.STOP_DEADLINE_SECONDS", 1):
+            outcome = stop_serve(61755, str(self.root))
+        self.assertEqual(outcome["status"], "stopped")
+        self.assertTrue(outcome["forced"])
+        proc.wait(timeout=5)
+        self.assertEqual(group(proc.pid), [])
+
 
 class WiredPortClaimTests(unittest.TestCase):
     def test_claim_detects_other_runtime_on_port(self):

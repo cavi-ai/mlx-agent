@@ -30,6 +30,7 @@ from pathlib import Path
 
 from .identity_pass import recheck_bound_identity
 from .model_doctor import scan_wired_configs
+from .process_table import group as live_group
 from .serving_plan import preview_hash, receipt_fields
 from .transactions import _atomic_in_directory, _target_locks
 from .wiring import require_secret_free_config, validate_health_endpoint
@@ -37,7 +38,7 @@ from .wiring import require_secret_free_config, validate_health_endpoint
 
 SERVE_RECEIPT_SCHEMA_VERSION = "1.0"
 SERVE_RECEIPT_KIND = "serve"
-MAX_TOKENS_MIN, MAX_TOKENS_MAX, MAX_TOKENS_DEFAULT = 256, 65536, 8192
+MAX_TOKENS_MIN, MAX_TOKENS_MAX, MAX_TOKENS_DEFAULT = 256, 1_048_576, 8192
 SSD_MOE_EXPERT_MEMORY_GB_MIN, SSD_MOE_EXPERT_MEMORY_GB_MAX = 0.1, 4096.0
 PORT_MIN, PORT_MAX = 1, 65535
 READINESS_DEADLINE_DEFAULT = 60.0
@@ -306,6 +307,8 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
                reuse_existing=False, *, prefix_cache_gib=None, serial_prefix_scheduling=False,
                adaptive_prefix_scheduling=False, auto_prefix_scheduling=False, capacity_prefix_scheduling=False,
+               default_top_k=None, default_min_p=None, default_repetition_penalty=None,
+               default_presence_penalty=None, default_frequency_penalty=None, default_seed=None,
                manifests=None, registries=None):
     """Render the start plan and local file identities without side effects."""
     prefix_mode = None
@@ -355,7 +358,13 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
     if port is None and reuse_existing:
         port = _pick_ephemeral_port()
     if runtime == "tasks":
-        if adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None or strata_context_tokens is not None or thinking != "default" or system_prompt is not None or default_temperature is not None or default_top_p is not None:
+        if (adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache
+                or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None
+                or strata_context_tokens is not None or thinking != "default" or system_prompt is not None
+                or default_temperature is not None or default_top_p is not None
+                or default_top_k is not None or default_min_p is not None
+                or default_repetition_penalty is not None or default_presence_penalty is not None
+                or default_frequency_penalty is not None or default_seed is not None):
             raise ServeError("invalid_arguments", "Task endpoints accept local models and their memory policy.", "Remove chat, adapter and Strata options.")
         from .task_serving import plan_start as plan_task_endpoint
         plan = plan_task_endpoint(repo, path, port, receipts_dir, hf_cache, memory_policy,
@@ -363,7 +372,14 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
         return _authenticated_plan(plan, api_key_sha256, access)
     from . import inference_defaults
     try:
-        request_defaults = inference_defaults.validate(system_prompt, default_temperature, default_top_p)
+        request_defaults = inference_defaults.validate(
+            system_prompt, default_temperature, default_top_p,
+            top_k=default_top_k, min_p=default_min_p,
+            repetition_penalty=default_repetition_penalty,
+            presence_penalty=default_presence_penalty,
+            frequency_penalty=default_frequency_penalty,
+            seed=default_seed,
+        )
     except ValueError as error:
         raise ServeError('invalid_arguments', str(error), 'Review the request defaults.') from None
     if request_defaults and (not jit or runtime == 'tasks'):
@@ -1744,20 +1760,42 @@ def stop_serve(port, receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_c
                 return {"status": "stopped", "port": port, "pid": pid}
             sleep(0.2)
         raise ServeError("stop_failed", "The idle endpoint did not finish stopping.", "Refresh serving status before retrying.")
-    if (receipt.get("jit") or receipt.get("runtime") in ("strata", "splash")) and terminate is _terminate_pid and os.getpgid(pid) == receipt["pid"]:
-        terminate = lambda _pid, sig: os.killpg(receipt["pid"], sig)
-    terminate(pid, signal.SIGTERM)
+    process_group = None
+    if terminate is _terminate_pid:
+        try:
+            if os.getpgid(pid) == receipt["pid"]:
+                process_group = receipt["pid"]
+        except OSError:
+            pass
+
+    def stop(sig):
+        try:
+            if process_group is None:
+                terminate(pid, sig)
+            else:
+                os.killpg(process_group, sig)
+        except ProcessLookupError:
+            pass
+
+    def running():
+        return pid_alive(pid) if process_group is None else bool(live_group(process_group))
+
+    stop(signal.SIGTERM)
     # Splash gives its engine 15 seconds to stop before killing it.
     deadline = clock() + (SPLASH_STOP_DEADLINE_SECONDS if receipt.get("runtime") == "splash" else STOP_DEADLINE_SECONDS)
     while clock() < deadline:
-        if not pid_alive(pid):
+        if not running():
             from .model_serving import release_stopped_service
             release_stopped_service(receipt)
             receipt_path.unlink()
             return {"status": "stopped", "port": port, "pid": pid}
         sleep(0.2)
-    terminate(pid, signal.SIGKILL)
-    if pid_alive(pid):
+    stop(signal.SIGKILL)
+    if process_group is not None:
+        deadline = clock() + STOP_DEADLINE_SECONDS
+        while running() and clock() < deadline:
+            sleep(0.2)
+    if running():
         raise ServeError(
             "stop_failed",
             "The process did not exit after SIGTERM and SIGKILL.",

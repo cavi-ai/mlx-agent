@@ -305,7 +305,11 @@ class JITServingTests(unittest.TestCase):
         self.assertTrue(self.server.controller.closed)
 
     def test_request_defaults_reach_worker_and_status_keeps_prompt_private(self):
-        config = dict(self.config, request_defaults={'system_prompt': 'Be concise.', 'temperature': 0.6, 'top_p': 0.9})
+        config = dict(self.config, request_defaults={
+            'system_prompt': 'Be concise.', 'temperature': 0.6, 'top_p': 0.9,
+            'top_k': 40, 'min_p': 0.05, 'repetition_penalty': 1.1,
+            'presence_penalty': 0.1, 'frequency_penalty': -0.1, 'seed': 7,
+        })
         config['worker_argv'] = self.config['worker_argv'] + ['--usage']
         self.server = self.start_gateway(config)
         self.port = self.server.server_port
@@ -315,6 +319,12 @@ class JITServingTests(unittest.TestCase):
         self.assertEqual(reply['request']['messages'][0], {'role': 'system', 'content': 'Be concise.'})
         self.assertEqual(reply['request']['temperature'], 0)
         self.assertEqual(reply['request']['top_p'], 0.9)
+        self.assertEqual(reply['request']['top_k'], 40)
+        self.assertEqual(reply['request']['min_p'], 0.05)
+        self.assertEqual(reply['request']['repetition_penalty'], 1.1)
+        self.assertEqual(reply['request']['presence_penalty'], 0.1)
+        self.assertEqual(reply['request']['frequency_penalty'], -0.1)
+        self.assertEqual(reply['request']['seed'], 7)
         status, snapshot = self.request('GET', '/_mlx/status', headers={'Authorization': 'Bearer test-control-token'})
         self.assertEqual(status, 200)
         self.assertNotIn('Be concise.', json.dumps(snapshot))

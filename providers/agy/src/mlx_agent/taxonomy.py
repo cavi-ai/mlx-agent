@@ -81,10 +81,11 @@ _VISION_KEYS = ("vision_config", "vision_tower", "mm_vision_tower", "visual", "v
 _EMBEDDING_NAME = re.compile(r"(?<![a-z0-9])(embed|embedding|embeddings|bge|e5|gte)(?![a-z])")
 _VISION_NAME = re.compile(r"(?<![a-z0-9])(vl|vlm|vision|llava)(?![a-z])")
 _IMAGE_NAME = re.compile(r"(?<![a-z0-9])(sdxl|flux|stable-diffusion)(?![a-z])")
+_AUDIO_CODEC_NAME = re.compile(r"(?<![a-z0-9])(audio[-_]?codec|codec|encodec|dac|snac|mimi|vocoder)(?![a-z0-9])")
 
 
 def _has_token(haystack, token):
-    if len(token) <= 3:
+    if len(token) <= 3 or token in ("code", "coder", "coding"):
         pattern = r"(?<![a-z0-9]){0}(?![a-z0-9])".format(re.escape(token))
     else:
         pattern = r"(?<![a-z0-9]){0}".format(re.escape(token))
@@ -191,6 +192,8 @@ def _task_type(haystack, pipeline_tag, model_type, config_keys, gguf_architectur
     found = _type_from_name(haystack)
     if found:
         return found, "name", "likely"
+    if _AUDIO_CODEC_NAME.search(haystack):
+        return "other", "name", "likely"
     return ("text_llm" if local else "other"), "default", "likely"
 
 

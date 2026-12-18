@@ -543,6 +543,16 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(payload["verdict"], "unsupported")
         self.assertTrue(any("config.json" in warning for warning in payload["warnings"]))
 
+    def test_already_quantized_convertible_repo_emits_double_quantization_warning(self):
+        config = {"model_type": "qwen2", "quantization_config": {"quant_method": "awq", "bits": 4}}
+        client = FakeClient(
+            info=repo_info(pipeline_tag="text-generation"),
+            files={"config.json": json.dumps(config)},
+        )
+        payload = self.run_resolve(client, installed=("mlx-lm",))
+        self.assertEqual(payload["verdict"], "convertible")
+        self.assertTrue(any("already quantized in config.json" in w for w in payload["warnings"]))
+
 
 class IntakeCliTests(unittest.TestCase):
     def test_resolve_cli_emits_envelope(self):

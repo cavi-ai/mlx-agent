@@ -410,6 +410,10 @@ def resolve(text, revision=None, client=None, manifests=None, registries=None):
     # A recipe's weights come from its base repository and a pipeline's from component folders,
     # whose quantization the header estimate does not model: no estimate rather than a wrong one.
     packed_config = bool(config.get("quantization") or config.get("quantization_config"))
+    if verdict in ("convertible", "convertible_after_install") and packed_config:
+        payload["warnings"].append(
+            "This repository is already quantized in config.json; converting it again compounds quantization loss. Prefer full-precision (FP16/BF16) weights or a published MLX build."
+        )
     if verdict in ("convertible", "convertible_after_install") and not recipe and not pipeline and not packed_config:
         payload["estimated_output_bytes"] = estimate_output_bytes(
             client, source["repo"], source["revision"], files,

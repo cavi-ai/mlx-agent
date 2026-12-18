@@ -30,6 +30,7 @@ from pathlib import Path
 
 from .identity_pass import recheck_bound_identity
 from .model_doctor import scan_wired_configs
+from .process_table import group as live_group
 from .serving_plan import preview_hash, receipt_fields
 from .transactions import _atomic_in_directory, _target_locks
 from .wiring import require_secret_free_config, validate_health_endpoint
@@ -302,12 +303,12 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                strata_expert_memory_gb=None, strata_context_tokens=None, training_receipt=None, thinking="default",
                m5_prefill=False, prompt_lookup=False, vision_cache=False, api_key_file=None, api_key_sha256=None,
                system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
-               default_top_k=None, default_min_p=None, default_repetition_penalty=None,
-               default_presence_penalty=None, default_frequency_penalty=None, default_seed=None,
                splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
                splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
                reuse_existing=False, *, prefix_cache_gib=None, serial_prefix_scheduling=False,
                adaptive_prefix_scheduling=False, auto_prefix_scheduling=False, capacity_prefix_scheduling=False,
+               default_top_k=None, default_min_p=None, default_repetition_penalty=None,
+               default_presence_penalty=None, default_frequency_penalty=None, default_seed=None,
                manifests=None, registries=None):
     """Render the start plan and local file identities without side effects."""
     prefix_mode = None
@@ -1759,24 +1760,42 @@ def stop_serve(port, receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_c
                 return {"status": "stopped", "port": port, "pid": pid}
             sleep(0.2)
         raise ServeError("stop_failed", "The idle endpoint did not finish stopping.", "Refresh serving status before retrying.")
+    process_group = None
     if terminate is _terminate_pid:
         try:
             if os.getpgid(pid) == receipt["pid"]:
-                terminate = lambda _pid, sig: os.killpg(receipt["pid"], sig)
+                process_group = receipt["pid"]
         except OSError:
             pass
-    terminate(pid, signal.SIGTERM)
+
+    def stop(sig):
+        try:
+            if process_group is None:
+                terminate(pid, sig)
+            else:
+                os.killpg(process_group, sig)
+        except ProcessLookupError:
+            pass
+
+    def running():
+        return pid_alive(pid) if process_group is None else bool(live_group(process_group))
+
+    stop(signal.SIGTERM)
     # Splash gives its engine 15 seconds to stop before killing it.
     deadline = clock() + (SPLASH_STOP_DEADLINE_SECONDS if receipt.get("runtime") == "splash" else STOP_DEADLINE_SECONDS)
     while clock() < deadline:
-        if not pid_alive(pid):
+        if not running():
             from .model_serving import release_stopped_service
             release_stopped_service(receipt)
             receipt_path.unlink()
             return {"status": "stopped", "port": port, "pid": pid}
         sleep(0.2)
-    terminate(pid, signal.SIGKILL)
-    if pid_alive(pid):
+    stop(signal.SIGKILL)
+    if process_group is not None:
+        deadline = clock() + STOP_DEADLINE_SECONDS
+        while running() and clock() < deadline:
+            sleep(0.2)
+    if running():
         raise ServeError(
             "stop_failed",
             "The process did not exit after SIGTERM and SIGKILL.",

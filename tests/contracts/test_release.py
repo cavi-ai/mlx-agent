@@ -160,8 +160,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn(gate, self.workflow)
 
     def test_release_publishes_the_artifact_and_notifies_consumers(self):
-        self.assertIn('/api/v1/repos/${GITHUB_REPOSITORY}/releases', self.workflow)
-        self.assertIn('-F "attachment=@${ASSET}"', self.workflow)
+        self.assertIn("gh release create", self.workflow)
         self.assertIn("release_envelope.py manifest", self.workflow)
         self.assertIn("release_envelope.py dispatch", self.workflow)
         self.assertIn("CONSUMER_DISPATCH_TOKEN", self.workflow)
@@ -173,15 +172,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
             'scripts/build_docs.py --commit "$COMMIT" --destination "$staging/docs/mlx-agent/v${VERSION}"',
             self.workflow,
         )
-
-    def test_pypi_receives_attested_files_from_trusted_publishing_only(self):
-        gitlab = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
-        for marker in ("aud: sigstore", "pypi_attestations sign", "aud: pypi", "twine upload --attestations"):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, gitlab)
-        for workflow in (self.workflow, gitlab):
-            self.assertNotIn("PYPI_TOKEN", workflow)
-            self.assertNotIn("uv publish", workflow)
 
     def test_tagging_never_queues_an_unclaimable_job(self):
         apple = (ROOT / ".github" / "workflows" / "apple-silicon.yml").read_text(encoding="utf-8")

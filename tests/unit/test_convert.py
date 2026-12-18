@@ -680,7 +680,7 @@ class PlanGGUFConvertTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "unsupported_draft")
 
     def test_new_gguf_widths_require_observed_completion(self):
-        source = write_gguf(self.root / "small.gguf", name="Small")
+        source = write_gguf(self.root / "small-F32.gguf", name="Small", file_type=0)
         for bits in (2, 3, 16, 32):
             self.assertTrue(plan_gguf_convert(source, q_bits=bits, runner=self.runner)["require_completion"])
 
@@ -691,11 +691,77 @@ class PlanGGUFConvertTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "invalid_arguments")
 
     def test_gguf_requantizes_at_five_and_six_bits_but_its_ports_keep_four_and_eight(self):
-        source = write_gguf(self.root / "gamma-Q4_K_M.gguf", name="Gamma")
+        source = write_gguf(self.root / "gamma-F16.gguf", name="Gamma", file_type=1)
         plan = plan_gguf_convert(source, q_bits=6, runner=self.runner)
         self.assertEqual(plan["argv"][plan["argv"].index("--q-bits") + 1], "6")
-        self.assertEqual(plan["out"], "gamma-Q4_K_M-MLX-6bit")
-        self.assertEqual(plan_gguf_convert(self.write_qwen35(), q_bits=6, runner=self.runner)["q_bits"], 6)
+        self.assertEqual(plan["out"], "gamma-F16-MLX-6bit")
+        qwen_f16 = write_gguf(
+            self.root / "qwen-f16" / "Qwen3.8-27B-F16.gguf",
+            architecture="qwen35",
+            name="Qwen3.8 27B",
+            file_type=1,
+            block_count=65,
+            tensor_count=866,
+            extra=(_kv("qwen35.nextn_predict_layers", _UINT32, 1), _kv("qwen35.embedding_length", _UINT32, 5120)),
+        )
+        self.assertEqual(plan_gguf_convert(qwen_f16, q_bits=6, runner=self.runner)["q_bits"], 6)
+
+    def test_quantized_gguf_blocks_upscaling_and_warns_on_double_quantization(self):
+        q4_path = write_gguf(
+            self.root / "qwen3-8b-Q4_K_M.gguf",
+            name="Qwen3 8B",
+            file_type=15,
+            extra=(_kv("general.base_model.0.repo_url", _STRING, "https://huggingface.co/Qwen/Qwen3-8B"),),
+        )
+        for blocked_bits in (5, 6, 8, 16, 32):
+            with self.subTest(bits=blocked_bits):
+                with self.assertRaises(ConvertError) as caught:
+                    plan_gguf_convert(q4_path, q_bits=blocked_bits, runner=self.runner)
+                self.assertEqual(caught.exception.code, "precision_exceeds_source")
+                self.assertIn("Qwen/Qwen3-8B", caught.exception.remediation)
+        for allowed_bits in (3, 4):
+            with self.subTest(allowed_bits=allowed_bits):
+                plan = plan_gguf_convert(q4_path, q_bits=allowed_bits, runner=self.runner)
+                advisory = plan["quantization_advisory"]
+                self.assertEqual(advisory["code"], "double_quantization")
+                self.assertEqual(advisory["source_quantization"], "Q4_K_M")
+                self.assertEqual(advisory["source_bits"], 4)
+                self.assertEqual(advisory["target_bits"], allowed_bits)
+                self.assertFalse(advisory["already_mlx"])
+                self.assertEqual(advisory["base_model_repo"], "https://huggingface.co/Qwen/Qwen3-8B")
+                self.assertEqual(plan["source"]["base_model_repo"], "https://huggingface.co/Qwen/Qwen3-8B")
+                self.assertEqual(len(plan["warnings"]), 2)
+
+    def test_full_precision_gguf_emits_no_double_quantization_advisory(self):
+        for filename, file_type in (("model-F16.gguf", 1), ("model-BF16.gguf", 32)):
+            source = write_gguf(self.root / filename, name="Model", file_type=file_type)
+            for bits in (4, 8):
+                plan = plan_gguf_convert(source, q_bits=bits, runner=self.runner)
+                self.assertNotIn("quantization_advisory", plan)
+                self.assertNotIn("warnings", plan)
+
+    def test_local_hf_quantized_checkpoint_blocks_upscaling_and_warns(self):
+        mlx_dir = self.root / "mlx-4bit"
+        mlx_dir.mkdir()
+        (mlx_dir / "config.json").write_text(json.dumps({"model_type": "qwen2", "quantization": {"bits": 4, "group_size": 64}}))
+        with self.assertRaises(ConvertError) as caught:
+            plan_convert("pub/mlx-4bit", q_bits=8, source_path=str(mlx_dir))
+        self.assertEqual(caught.exception.code, "precision_exceeds_source")
+        plan_same = plan_convert("pub/mlx-4bit", q_bits=4, source_path=str(mlx_dir))
+        self.assertEqual(plan_same["quantization_advisory"]["code"], "already_mlx_quantized")
+        self.assertTrue(plan_same["quantization_advisory"]["already_mlx"])
+
+        fp8_dir = self.root / "fp8-model"
+        fp8_dir.mkdir()
+        (fp8_dir / "config.json").write_text(json.dumps({"model_type": "qwen2", "quantization_config": {"quant_method": "fp8"}}))
+        with self.assertRaises(ConvertError) as caught:
+            plan_convert("pub/fp8-model", q_bits=16, source_path=str(fp8_dir))
+        self.assertEqual(caught.exception.code, "precision_exceeds_source")
+        for bits in (4, 8):
+            plan = plan_convert("pub/fp8-model", q_bits=bits, source_path=str(fp8_dir))
+            self.assertEqual(plan["quantization_advisory"]["code"], "double_quantization")
+            self.assertEqual(plan["quantization_advisory"]["source_bits"], 8)
+            self.assertFalse(plan["quantization_advisory"]["already_mlx"])
 
 
 class StartGGUFConvertTests(unittest.TestCase):

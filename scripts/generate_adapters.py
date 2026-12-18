@@ -467,6 +467,8 @@ def _opencode_skill_markdown(manifest: Mapping[str, object], capability: str) ->
 name: {name}
 description: {description}
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX {title}
@@ -490,6 +492,29 @@ raw command text to bash.
         title=capability.title(), identifier=_capability_id(manifest, capability), capability=capability,
         note=capability_notes[capability],
     ), capability)
+
+
+def _opencode_overview_skill_markdown(manifest: Mapping[str, object]) -> str:
+    """Render the one advertised OpenCode skill; capability skills load only through their commands."""
+
+    rows = "\n".join(
+        "- `/mlx-{0}`: {1}".format(capability, manifest["capabilities"][capability]["description"])
+        for capability in CAPABILITIES
+    )
+    return """---
+name: "mlx-agent"
+description: "Use when a task involves local MLX models: finding, adopting, wiring, benchmarking, diagnosing, watching, routing or running local inference tasks."
+compatibility: opencode
+---
+
+# MLX Agent
+
+The MLX model lifecycle is available through these commands. Each runs as the
+`mlx-advisor` agent with its own capability skill. Suggest the matching command
+instead of running the CLI directly.
+
+{rows}
+""".format(rows=rows)
 
 
 def _opencode_advisor_markdown(manifest: Mapping[str, object]) -> str:
@@ -1019,7 +1044,8 @@ def _allowed_surface_paths(surface: Optional[Path]) -> set:
             allowed.update(skill / path for path in former_runtime)
         return allowed
     if surface == Path("providers/opencode"):
-        allowed = {Path("plugins/mlx-agent-command.ts"), Path("plugins/mlx-agent-provider.ts"), Path("agents/mlx-advisor.md")}
+        allowed = {Path("plugins/mlx-agent-command.ts"), Path("plugins/mlx-agent-provider.ts"), Path("agents/mlx-advisor.md"),
+                   Path("skills/mlx-agent/SKILL.md")}
         allowed.update(former_runtime)
         for capability in CAPABILITIES:
             skill = Path("skills/mlx-{0}".format(capability))
@@ -1113,6 +1139,7 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
         rendered[opencode_root / "plugins" / "mlx-agent-command.ts"] = _opencode_plugin()
         rendered[opencode_root / "plugins" / "mlx-agent-provider.ts"] = _opencode_provider_plugin()
         rendered[opencode_root / "agents" / "mlx-advisor.md"] = _opencode_advisor_markdown(manifest)
+        rendered[opencode_root / "skills" / "mlx-agent" / "SKILL.md"] = _opencode_overview_skill_markdown(manifest)
         for capability in CAPABILITIES:
             skill_root = opencode_root / "skills" / "mlx-{0}".format(capability)
             rendered[opencode_root / "commands" / "mlx-{0}.md".format(capability)] = _opencode_command_markdown(manifest, capability)

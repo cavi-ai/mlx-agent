@@ -250,3 +250,107 @@ class RuntimeHookTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         server_cls(('127.0.0.1', 0), BaseHTTPRequestHandler)
                 self.assertIsNone(server_cls._adopted_listener)
+
+    def test_install_private_fast_paths_caches_bpe_tokenmap_and_collapses_thinking_off_tail(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        from mlx_agent.private_serve import _install_private_fast_paths
+
+        class CountingVocab(dict):
+            def __init__(self, mapping):
+                super().__init__(mapping)
+                self.items_calls = 0
+
+            def items(self):
+                self.items_calls += 1
+                return super().items()
+
+        class FakeBPEStreamingDetokenizer:
+            def __init__(self, tokenizer):
+                self.clean_spaces = tokenizer.clean_up_tokenization_spaces
+                self.tokenmap = [None] * len(tokenizer.vocab)
+                for value, tokenid in tokenizer.vocab.items():
+                    self.tokenmap[tokenid] = value
+                self.reset()
+                self.make_byte_decoder()
+
+            def reset(self):
+                self.offset = 0
+                self.text = ''
+                self.tokens = []
+
+            def make_byte_decoder(self):
+                self.byte_decoder_ready = True
+
+        class FakeTokenizer:
+            def __init__(self, mapping):
+                self.clean_up_tokenization_spaces = True
+                self.vocab = CountingVocab(mapping)
+
+        class FakeResponseGenerator:
+            def __init__(self, cli_args):
+                self.model_provider = types.SimpleNamespace(cli_args=cli_args)
+
+            def _tokenize(self, tokenizer, request, args):
+                if request.messages[0]['role'] == 'system':
+                    return ([1, 2, 3, 4], [[1, 2], [3], [4]], ['system', 'user', 'assistant'], 'normal')
+                return ([3, 4], [[3], [4]], ['user', 'assistant'], 'normal')
+
+        orig_init = FakeBPEStreamingDetokenizer.__init__
+        orig_tok = FakeResponseGenerator._tokenize
+        tok_mod = types.ModuleType('mlx_lm.tokenizer_utils')
+        tok_mod.BPEStreamingDetokenizer = FakeBPEStreamingDetokenizer
+        srv_mod = types.ModuleType('mlx_lm.server')
+        srv_mod.ResponseGenerator = FakeResponseGenerator
+        pkg_mod = types.ModuleType('mlx_lm')
+        pkg_mod.tokenizer_utils = tok_mod
+        pkg_mod.server = srv_mod
+
+        with patch.dict(sys.modules, {'mlx_lm': pkg_mod, 'mlx_lm.tokenizer_utils': tok_mod, 'mlx_lm.server': srv_mod}):
+            restore_standard = _install_private_fast_paths(srv_mod)
+            try:
+                self.assertIs(FakeResponseGenerator._tokenize, orig_tok)
+                self.assertIsNot(FakeBPEStreamingDetokenizer.__init__, orig_init)
+            finally:
+                restore_standard()
+
+            restore = _install_private_fast_paths(srv_mod, system_prefix_only=True)
+            try:
+                tok_obj = FakeTokenizer({'a': 0, 'b': 1})
+                d1 = FakeBPEStreamingDetokenizer(tok_obj)
+                d2 = FakeBPEStreamingDetokenizer(tok_obj)
+                self.assertEqual(tok_obj.vocab.items_calls, 1)
+                d1.tokens.append(0)
+                d1.text = 'a'
+                d1.offset = 1
+                self.assertEqual((d2.tokens, d2.text, d2.offset), ([], '', 0))
+                self.assertEqual((d1.tokenmap, d2.tokenmap, d2.clean_spaces, d2.byte_decoder_ready), (['a', 'b'], ['a', 'b'], True, True))
+
+                rg_default = FakeResponseGenerator(types.SimpleNamespace(chat_template_args={}))
+                req_user = types.SimpleNamespace(request_type='chat', messages=[{'role': 'user', 'content': 'hi'}])
+                req_sys = types.SimpleNamespace(
+                    request_type='chat',
+                    messages=[{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'hi'}],
+                )
+                # enable_thinking=False via request args collapses user+assistant tail while keeping system separate
+                p_off = rg_default._tokenize(tok_obj, req_user, types.SimpleNamespace(chat_template_kwargs={'enable_thinking': False}))
+                self.assertEqual((p_off[1], p_off[2]), ([[3, 4]], ['user']))
+                p_sys = rg_default._tokenize(tok_obj, req_sys, types.SimpleNamespace(chat_template_kwargs={'enable_thinking': False}))
+                self.assertEqual((p_sys[1], p_sys[2]), ([[1, 2], [3, 4]], ['system', 'user']))
+                # cli_args default enable_thinking=False also collapses when request omits override
+                rg_cli = FakeResponseGenerator(types.SimpleNamespace(chat_template_args={'enable_thinking': False}))
+                p_cli = rg_cli._tokenize(tok_obj, req_user, types.SimpleNamespace(chat_template_kwargs=None))
+                self.assertEqual((p_cli[1], p_cli[2]), ([[3, 4]], ['user']))
+                # enable_thinking=True or omitted leaves assistant tail intact
+                p_on = rg_cli._tokenize(tok_obj, req_user, types.SimpleNamespace(chat_template_kwargs={'enable_thinking': True}))
+                self.assertEqual((p_on[1], p_on[2]), ([[3], [4]], ['user', 'assistant']))
+                p_omit = rg_default._tokenize(tok_obj, req_user, types.SimpleNamespace(chat_template_kwargs=None))
+                self.assertEqual((p_omit[1], p_omit[2]), ([[3], [4]], ['user', 'assistant']))
+            finally:
+                restore()
+
+        self.assertIs(FakeBPEStreamingDetokenizer.__init__, orig_init)
+        self.assertIs(FakeResponseGenerator._tokenize, orig_tok)
+        _ = FakeBPEStreamingDetokenizer(tok_obj)
+        self.assertEqual(tok_obj.vocab.items_calls, 2)

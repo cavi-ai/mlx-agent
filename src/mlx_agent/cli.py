@@ -997,6 +997,12 @@ def _add_serve_launch_arguments(subparser, *, max_tokens_default, include_launch
     subparser.add_argument('--system-prompt', help='default chat system prompt when the client supplies none (--jit)')
     subparser.add_argument('--default-temperature', type=float, help='temperature when the client omits it (--jit, 0–2)')
     subparser.add_argument('--default-top-p', type=float, help='top-p when the client omits it (--jit, 0–1)')
+    subparser.add_argument('--default-top-k', type=int, help='top-k when the client omits it (--jit, 0–200)')
+    subparser.add_argument('--default-min-p', type=float, help='min-p when the client omits it (--jit, 0–1)')
+    subparser.add_argument('--default-repetition-penalty', type=float, help='repetition penalty when the client omits it (--jit, 1–2)')
+    subparser.add_argument('--default-presence-penalty', type=float, help='presence penalty when the client omits it (--jit, -2–2)')
+    subparser.add_argument('--default-frequency-penalty', type=float, help='frequency penalty when the client omits it (--jit, -2–2)')
+    subparser.add_argument('--default-seed', type=int, help='seed when the client omits it (--jit, 0–2147483647)')
     subparser.add_argument("--m5-prefill", action="store_true",
                            help="opt-in M5 affine Q4 prompt kernel; unsupported hardware/models use native MLX")
     subparser.add_argument("--prompt-lookup", action="store_true",
@@ -1629,6 +1635,12 @@ def _run_serve(arguments):
             system_prompt=arguments.system_prompt,
             default_temperature=arguments.default_temperature,
             default_top_p=arguments.default_top_p,
+            default_top_k=arguments.default_top_k,
+            default_min_p=arguments.default_min_p,
+            default_repetition_penalty=arguments.default_repetition_penalty,
+            default_presence_penalty=arguments.default_presence_penalty,
+            default_frequency_penalty=arguments.default_frequency_penalty,
+            default_seed=arguments.default_seed,
             m5_prefill=arguments.m5_prefill,
             prompt_lookup=arguments.prompt_lookup,
             shared_prefix_cache_mib=arguments.shared_prefix_cache_mib,

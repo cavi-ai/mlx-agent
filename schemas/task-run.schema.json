@@ -72,7 +72,7 @@
       "properties": {
         "schema": {"enum": ["task-run/1", "task-run/2", "task-run/3"]},
         "id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
-        "kind": {"enum": ["classification", "music_generation", "transcribe", "speak", "image_generation", "image_understanding", "video_generation", "video_understanding", "mesh_generation", "embedding"]},
+        "kind": {"enum": ["classification", "music_generation", "transcribe", "source_separation", "speak", "image_generation", "image_understanding", "video_generation", "video_understanding", "mesh_generation", "embedding"]},
         "state": {"enum": ["starting", "running", "succeeded", "failed", "cancelled"]},
         "model_path": {"type": "string", "pattern": "^/"},
         "created_at": {"type": "string", "format": "date-time"},
@@ -92,11 +92,11 @@
       "allOf": [
         {"if": {"properties": {"schema": {"enum": ["task-run/1", "task-run/2"]}}}, "then": {"not": {"required": ["input_artifacts"]}}},
         {"if": {"properties": {"schema": {"const": "task-run/1"}}}, "then": {"properties": {"kind": {"enum": ["classification", "music_generation"]}}, "not": {"required": ["input_artifact"]}}},
-        {"if": {"properties": {"schema": {"const": "task-run/2"}}}, "then": {"required": ["input_artifact"], "properties": {"kind": {"enum": ["transcribe", "speak", "image_generation", "image_understanding", "video_generation", "video_understanding", "mesh_generation", "embedding"]}}}},
+        {"if": {"properties": {"schema": {"const": "task-run/2"}}}, "then": {"required": ["input_artifact"], "properties": {"kind": {"enum": ["transcribe", "source_separation", "speak", "image_generation", "image_understanding", "video_generation", "video_understanding", "mesh_generation", "embedding"]}}}},
         {"if": {"properties": {"schema": {"const": "task-run/3"}}}, "then": {"required": ["input_artifacts"], "not": {"required": ["input_artifact"]}, "properties": {"kind": {"enum": ["video_generation", "mesh_generation"]}}}},
         {"if": {"properties": {"schema": {"const": "task-run/3"}, "kind": {"const": "mesh_generation"}}}, "then": {"properties": {"input_artifacts": {"required": ["image_path"], "not": {"anyOf": [{"required": ["image"]}, {"required": ["audio"]}]}}}}},
         {"if": {"properties": {"schema": {"const": "task-run/3"}, "kind": {"const": "video_generation"}}}, "then": {"properties": {"input_artifacts": {"not": {"anyOf": [{"required": ["image_path"]}, {"required": ["views"]}, {"required": ["guide"]}]}}}}},
-        {"if": {"properties": {"schema": {"const": "task-run/2"}, "kind": {"enum": ["transcribe", "image_understanding", "video_understanding", "mesh_generation"]}}}, "then": {"properties": {"input_artifact": {"$ref": "#/$defs/artifactReference"}}}},
+        {"if": {"properties": {"schema": {"const": "task-run/2"}, "kind": {"enum": ["transcribe", "source_separation", "image_understanding", "video_understanding", "mesh_generation"]}}}, "then": {"properties": {"input_artifact": {"$ref": "#/$defs/artifactReference"}}}},
         {"if": {"properties": {"schema": {"const": "task-run/2"}, "kind": {"enum": ["speak", "image_generation", "video_generation"]}}}, "then": {"properties": {"input_artifact": {"type": "null"}}}},
         {"if": {"properties": {"state": {"enum": ["succeeded", "failed", "cancelled"]}}}, "then": {"properties": {"completed_at": {"type": "string"}}}, "else": {"properties": {"completed_at": {"type": "null"}}}},
         {"if": {"properties": {"state": {"const": "succeeded"}}}, "then": {"properties": {"started_at": {"type": "string"}, "result": {"$ref": "#/$defs/artifactReference"}, "error": {"type": "null"}, "supervisor": {"$ref": "#/$defs/processReference"}, "execution": {"$ref": "#/$defs/processReference"}, "execution_unresolved": {"const": false}}}},

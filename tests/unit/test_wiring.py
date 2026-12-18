@@ -212,7 +212,7 @@ class WireRenderingTests(unittest.TestCase):
                 self.assertTrue(contains_resolved_secrets(json.dumps(bypass_payload)))
 
     def test_mlx_vlm_uses_port_8083_and_openclaw_renders_provider_block(self):
-        vlm = json.loads(ConfigAdapter("mlx-vlm").render("mlx-community/Qwen2.5-VL-7B-4bit"))
+        vlm = json.loads(ConfigAdapter("mlx-vlm").render("mlx-community/Qwen3-VL-4B-Instruct-4bit"))
         self.assertEqual("http://127.0.0.1:8083/v1", vlm["mlx_agent_wire"]["provider"]["base_url"])
 
         adapter = ConfigAdapter.detect("openclaw.json")

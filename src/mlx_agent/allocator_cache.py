@@ -117,3 +117,20 @@ class AllocatorCache:
     def snapshot(self):
         return validate_state({'available': self._core() is not None, 'applied_policy': self.applied,
                                'last_reclaim': self.last_reclaim, 'error': self.error})
+
+
+def clear_loaded_cache():
+    """Clear MLX allocator free buffers if mlx.core is already loaded, without importing it."""
+    core = AllocatorCache._core(required=False)
+    if core is None:
+        return None
+    try:
+        core.synchronize()
+        before = core.get_cache_memory()
+        core.clear_cache()
+        after = core.get_cache_memory()
+        if type(before) is int and type(after) is int:
+            return max(0, before - after)
+        return 0
+    except (ValueError, RuntimeError, NotImplementedError, AttributeError):
+        return None

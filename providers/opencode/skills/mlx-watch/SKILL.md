@@ -2,6 +2,8 @@
 name: "mlx-watch"
 description: "Digest Hugging Face changes for owned models against a stored baseline."
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX Watch

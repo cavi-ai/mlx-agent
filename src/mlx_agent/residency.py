@@ -80,9 +80,19 @@ class MemoryRegistry:
         return not observed or observed == identity
 
     def _prune(self, rows):
-        for key, row in list(rows.items()):
+        mine = list(self.owner) if self.owner is not None else None
+        others = [(key, row) for key, row in rows.items() if row['owner'] != mine]
+        observed = {}
+        if len(others) > 1 and self.inspector is process_identity and self.alive is process_alive:
+            from .process_table import identities
+            try:
+                observed = identities({row['owner'][0] for _, row in others})
+            except (OSError, ValueError, SubprocessError):
+                pass
+        for key, row in others:
             owner = row['owner']
-            if self.owner is not None and owner == list(self.owner):
+            # Only a positive match can skip the individual owner and worker checks.
+            if observed.get(owner[0]) == owner[1]:
                 continue
             try:
                 if self._live(*owner):
@@ -246,6 +256,26 @@ class MemoryRegistry:
             row['reserved_bytes']=amount
             return dict(details,registry=self._summary(rows),allocation=dict(row))
 
+    def admit_resident(self, key, *, workspace_bytes=None):
+        """Check the shared budget before publishing a warm workspace reservation."""
+        if workspace_bytes is not None and not _bytes(workspace_bytes):
+            raise MemoryAdmissionError('memory_unknown', 'Invalid workspace estimate.')
+        with self._locked() as rows:
+            if workspace_bytes is not None:
+                row = self._own(rows, key)
+                if row['phase'] != 'resident' or 'execution_bytes' in row:
+                    raise MemoryAdmissionError('memory_owner_changed', 'The worker reservation changed.')
+                # One workspace per worker, including when several requests overlap.
+                # _locked publishes the proposed row only on successful exit.
+                row['reserved_bytes'] = workspace_bytes
+            budget = self._budget_status(rows)
+            if budget is not None and not budget.get('within_budget'):
+                raise MemoryAdmissionError('agent_memory_budget_exceeded',
+                    'The shared agent memory budget is unavailable or exhausted.',
+                    dict(budget.get('allocations', {}).get(key, {}), agent_budget=budget))
+            if workspace_bytes is not None:
+                return dict(registry=self._summary(rows), allocation=dict(row))
+
     def release(self,key):
         with self._locked() as rows:
             if key in rows:
@@ -321,8 +351,14 @@ class MemoryRegistry:
             if budget is not None:
                 current = budget['allocations'][key]
                 resident = current['resident_bytes']
-                minimum = max(minimum, resident + row['reserved_bytes'] + row['growth_bytes']
-                              if row['phase'] == 'resident' else current['pending_bytes'])
+                if row['phase'] == 'resident':
+                    base_resident = min(row['resident_bytes'], resident)
+                    minimum = max(
+                        base_resident + row['workspace_bytes'] + row['growth_bytes'],
+                        resident + row['reserved_bytes'] + row['growth_bytes'],
+                    )
+                else:
+                    minimum = max(minimum, current['pending_bytes'])
                 free = budget['admission_bytes'] - budget['accounted_bytes']
                 capacity = resident + current['pending_bytes'] + free
             else:
@@ -363,7 +399,10 @@ class MemoryRegistry:
                             'The minimum job memory does not fit available system headroom.', details)
             # A fitting shared budget can leave a partial controller margin.
             grant = max(minimum, capacity - overhead_bytes) if limit_bytes is None else capacity
-            amount = grant - resident if row['phase'] == 'resident' else grant
+            # A cap is the job's declared need. Without one the job reserves its estimate;
+            # the remaining capacity bounds its allocator without excluding jobs that fit beside it.
+            need = minimum if limit_bytes is None else grant
+            amount = need - resident if row['phase'] == 'resident' else need
             if probe is not None:
                 required = amount + other_reserved + headroom
                 details.update(required_available_bytes=required, headroom_bytes=headroom)
@@ -372,17 +411,13 @@ class MemoryRegistry:
                         'The job memory ceiling does not fit available system headroom.', details)
             details['controller_headroom_bytes'] = capacity - grant
             details['effective_grant_bytes'] = grant
+            details['reserved_execution_bytes'] = need
             if diagnostics is not None:
                 diagnostics.update(details)
-            row['execution_bytes'] = grant
+            # Observed growth consumes this reservation instead of adding to it.
+            row['execution_bytes'] = need
             row['reserved_bytes'] = amount
             return grant
-
-    def shared_execution_enabled(self):
-        """Sharing is opt-in through the existing host memory budget."""
-        from .memory_budget import read_policy
-        with self._locked():
-            return read_policy(self.root) is not None
 
     def inspect(self):
         """Inspect existing state without creating, pruning or rewriting it."""
@@ -443,15 +478,18 @@ class MemoryRegistry:
                 os.close(directory)
         return result
 
+    def _budget_status(self, rows):
+        try:
+            return self._agent_budget(rows)
+        except MemoryAdmissionError as error:
+            if error.code != 'memory_unknown':
+                raise
+            return {'status': 'unavailable', 'error': str(error), 'within_budget': False}
+
     def snapshot(self):
         with self._locked() as rows:
             result = self._summary(rows)
-            try:
-                budget = self._agent_budget(rows)
-            except MemoryAdmissionError as error:
-                if error.code != 'memory_unknown':
-                    raise
-                budget = {'status': 'unavailable', 'error': str(error), 'within_budget': False}
+            budget = self._budget_status(rows)
             if budget is not None:
                 result['agent_budget'] = budget
             return result

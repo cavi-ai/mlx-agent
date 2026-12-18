@@ -14,6 +14,8 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
+import weakref
 from http.server import ThreadingHTTPServer
 from socketserver import BaseServer
 
@@ -57,7 +59,7 @@ class PrivateEndpoint:
         try:
             self.listener.bind(self.path)
             os.chmod(self.path, 0o600)
-            self.listener.listen(16)
+            self.listener.listen(64)
         except BaseException:
             self.close()
             raise
@@ -126,7 +128,28 @@ def private_server_class(descriptor):
     return PrivateServer
 
 
-def guarded_handler(upstream, model, max_tokens=8192, aliases=()):
+def _reclaim_idle_cache():
+    """Clear idle MLX Metal allocator free buffers when mlx.core is already loaded."""
+    core = sys.modules.get("mlx.core")
+    if core is None:
+        return False
+    clear = getattr(core, "clear_cache", None)
+    if not callable(clear):
+        return False
+    sync = getattr(core, "synchronize", None)
+    try:
+        if callable(sync):
+            sync()
+        clear()
+        return True
+    except (RuntimeError, ValueError, OSError, NotImplementedError):
+        return False
+
+
+def guarded_handler(upstream, model, max_tokens=8192, aliases=(), *, clear_cache_on_idle=True):
+    idle_lock = threading.Lock()
+    active_requests = [0]
+
     class PrivateHandler(upstream):
         def setup(self):
             self.request.settimeout(120)
@@ -222,10 +245,17 @@ def guarded_handler(upstream, model, max_tokens=8192, aliases=()):
             self.rfile = io.BytesIO(encoded)
             del self.headers["Content-Length"]
             self.headers["Content-Length"] = str(len(encoded))
+            with idle_lock:
+                active_requests[0] += 1
             try:
                 super().do_POST()
             finally:
                 self.rfile = original
+                with idle_lock:
+                    active_requests[0] -= 1
+                    if (active_requests[0] == 0 and clear_cache_on_idle
+                            and os.environ.get("MLX_AGENT_IDLE_CLEAR_CACHE", "1") != "0"):
+                        _reclaim_idle_cache()
 
     return PrivateHandler
 
@@ -248,6 +278,77 @@ def runtime_python(executable):
     raise ValueError("The MLX entrypoint does not identify its virtual environment interpreter.")
 
 
+def _install_private_fast_paths(server, *, system_prefix_only=False):
+    """Install reversible fast paths for private-worker BPE detokenizing and thinking-off tokenization."""
+    orig_bpe_init = None
+    bpe_cls = None
+    try:
+        from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer
+    except ImportError:
+        BPEStreamingDetokenizer = None
+
+    if BPEStreamingDetokenizer is not None and callable(getattr(BPEStreamingDetokenizer, "__init__", None)):
+        bpe_cls = BPEStreamingDetokenizer
+        orig_bpe_init = bpe_cls.__init__
+        tokenmap_cache = weakref.WeakKeyDictionary()
+
+        def fast_bpe_init(self, tokenizer):
+            entry = None
+            try:
+                entry = tokenmap_cache.get(tokenizer)
+            except TypeError:
+                entry = None
+            if entry is None:
+                orig_bpe_init(self, tokenizer)
+                try:
+                    tokenmap_cache[tokenizer] = (self.clean_spaces, self.tokenmap)
+                except TypeError:
+                    pass
+                return
+            self.clean_spaces, self.tokenmap = entry
+            self.reset()
+            self.make_byte_decoder()
+
+        bpe_cls.__init__ = fast_bpe_init
+
+    # MLX-LM saves reusable user-context state at the boundary before the
+    # assistant tail. Only the system-prefix cache discards those entries.
+    rg_cls = getattr(server, "ResponseGenerator", None) if system_prefix_only else None
+    orig_tokenize = getattr(rg_cls, "_tokenize", None)
+    if rg_cls is not None and callable(orig_tokenize):
+        def fast_tokenize(self, tokenizer, request, args):
+            prompt, segments, types, initial_state = orig_tokenize(self, tokenizer, request, args)
+            if (
+                getattr(request, "request_type", None) == "chat"
+                and len(segments) >= 2
+                and types[-2] == "user"
+                and types[-1] == "assistant"
+            ):
+                cli_ct = (
+                    getattr(getattr(getattr(self, "model_provider", None), "cli_args", None), "chat_template_args", None)
+                    or {}
+                )
+                req_ct = getattr(args, "chat_template_kwargs", None) or {}
+                merged = dict(cli_ct)
+                merged.update(req_ct)
+                if merged.get("enable_thinking") is False:
+                    segments = list(segments[:-2]) + [segments[-2] + segments[-1]]
+                    types = list(types[:-1])
+            return prompt, segments, types, initial_state
+
+        rg_cls._tokenize = fast_tokenize
+    else:
+        orig_tokenize = None
+
+    def restore():
+        if bpe_cls is not None and orig_bpe_init is not None:
+            bpe_cls.__init__ = orig_bpe_init
+        if rg_cls is not None and orig_tokenize is not None:
+            rg_cls._tokenize = orig_tokenize
+
+    return restore
+
+
 def run_runtime(model, descriptor, forwarded, shared_prefix_mib=None, shared_prefix_fingerprint=None):
     digest = os.environ.pop('MLX_AGENT_WORKER_KEY_SHA256', None)
     if digest is not None:
@@ -259,6 +360,7 @@ def run_runtime(model, descriptor, forwarded, shared_prefix_mib=None, shared_pre
     # Adopt the listener before importing a runtime that could load weights.
     server_class = private_server_class(descriptor)
     restore = lambda: None
+    restore_fast = lambda: None
     try:
         os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
         if shared_prefix_mib is not None:
@@ -271,6 +373,9 @@ def run_runtime(model, descriptor, forwarded, shared_prefix_mib=None, shared_pre
         if shared_prefix_mib is not None:
             from mlx_agent.shared_prefix_cache import install
             restore = install(server, shared_prefix_mib * (1 << 20))
+        restore_fast = _install_private_fast_paths(
+            server, system_prefix_only=shared_prefix_mib is not None,
+        )
         original_run = server.run
         absent = object()
         original_factory = getattr(server, "_run_http_server", absent)
@@ -337,7 +442,10 @@ def run_runtime(model, descriptor, forwarded, shared_prefix_mib=None, shared_pre
             sys.argv = previous
     finally:
         try:
-            restore()
+            try:
+                restore_fast()
+            finally:
+                restore()
         finally:
             close_listener = getattr(server_class, "close_adopted_listener", None)
             if callable(close_listener):

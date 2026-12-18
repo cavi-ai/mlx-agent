@@ -376,6 +376,24 @@ class StartServeTests(unittest.TestCase):
         self.assertEqual(receipt["path"], str(model_dir))
         self.assertIn(str(model_dir), receipt["argv"])
 
+    def test_local_mlx_lm_starts_without_a_hub_model_list(self):
+        model_dir = self.root / "converted"
+        model_dir.mkdir()
+        plan = _plan(repo=None, path=str(model_dir))
+        health = "http://127.0.0.1:8080/health"
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value.status = 200
+
+        def open_health(request, timeout):
+            self.assertEqual(request.full_url, health)
+            return response
+
+        with unittest.mock.patch("mlx_agent.inference_auth.loopback_opener") as opener:
+            opener.return_value.open.side_effect = open_health
+            receipt = self._start(plan, readiness=None)["receipt"]
+        self.assertEqual(receipt["path"], str(model_dir))
+        self.assertEqual(receipt["readiness"], health)
+
     def test_port_gate(self):
         with self.assertRaises(ServeError) as caught:
             self._start(_plan(), port_free=lambda port: False)
@@ -460,6 +478,40 @@ class StartServeTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "readiness_timeout")
         self.assertEqual(terminated, [4242])
 
+    def test_default_launch_reaps_its_child_when_identity_or_receipt_publication_fails(self):
+        recipes = load_recipes()
+        recipes["mlx_lm"] = dict(
+            recipes["mlx_lm"], executable=sys.executable,
+            argv=[sys.executable, "-c", "import time; time.sleep(30)", "--model", "{repo}", "--port", "{port}"],
+        )
+        plan = plan_start("pub/model", "mlx_lm", recipes)
+        children = []
+        launch = subprocess.Popen
+
+        def capture(argv, *args, **kwargs):
+            process = launch(argv, *args, **kwargs)
+            if argv == plan["argv"]:
+                children.append(process)
+            return process
+
+        for stage in ("mlx_agent.compute.process_birth_identity", "mlx_agent.serve._atomic_in_directory",
+                      "mlx_agent.serve.threading.Thread.start"):
+            with self.subTest(stage=stage), unittest.mock.patch.dict(os.environ, XDG_STATE_HOME=str(self.root)), \
+                 unittest.mock.patch("subprocess.Popen", side_effect=capture), \
+                 unittest.mock.patch(stage, side_effect=OSError("launch interrupted")):
+                children.clear()
+                try:
+                    with self.assertRaisesRegex(OSError, "launch interrupted"):
+                        self._start(plan, spawn=None)
+                    self.assertEqual(len(children), 1)
+                    self.assertIsNotNone(children[0].poll(), "failed start left an untracked process")
+                    self.assertFalse((self.root / ".mlx-agent-receipts/serve/8080.json").exists())
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            child.terminate()
+                            child.wait(timeout=5)
+
     def test_success_writes_receipt(self):
         outcome = self._start(_plan())
         self.assertEqual(outcome["status"], "started")
@@ -479,6 +531,65 @@ class StartServeTests(unittest.TestCase):
 
 
 class StatusAndStopTests(unittest.TestCase):
+    def test_status_batches_live_identities_and_keeps_exact_start_times(self):
+        self._start_one()
+        root = self.root / ".mlx-agent-receipts/serve"
+        first = json.loads((root / "8080.json").read_text())
+        for port, pid in ((8081, 4243), (8082, 4244)):
+            (root / f"{port}.json").write_text(json.dumps(dict(first, port=port, pid=pid)))
+        birth = "Thu Dec  3 01:02:03 2026"
+        rows = {4242: birth + " " + self._COMMAND, 4243: birth + " another process"}
+        with unittest.mock.patch("mlx_agent.process_table.identities", return_value=rows) as read, \
+             unittest.mock.patch("mlx_agent.serve.subprocess.run", side_effect=AssertionError("unexpected per-PID ps")):
+            services = status_serve(str(self.root), pid_alive=lambda pid: pid != 4244)
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[0], {4242, 4243})
+        self.assertEqual(read.call_args.kwargs["env"]["LC_ALL"], "C")
+        self.assertEqual([s["process_started_at"] for s in services], [birth, birth, None])
+        self.assertEqual([s["argv_match"] for s in services], [True, False, False])
+
+    def test_status_retries_only_the_missing_identity(self):
+        self._start_one()
+        root = self.root / ".mlx-agent-receipts/serve"
+        first = json.loads((root / "8080.json").read_text())
+        (root / "8081.json").write_text(json.dumps(dict(first, port=8081, pid=4243)))
+        rows = {4242: "Fri Dec 11 01:02:03 2026 " + self._COMMAND}
+        with unittest.mock.patch("mlx_agent.process_table.identities", return_value=rows), \
+             unittest.mock.patch("mlx_agent.serve.subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as ps:
+            services = status_serve(str(self.root), pid_alive=lambda _: True)
+        self.assertEqual([s["argv_match"] for s in services], [True, False])
+        self.assertIsNone(services[1]["process_started_at"])
+        self.assertEqual([call.args[0][2] for call in ps.call_args_list], ["4243", "4243"])
+
+    def test_status_bounds_missing_identity_retries_by_deadline(self):
+        self._start_one()
+        current = 10
+        errors = []
+
+        def ps(command, **kwargs):
+            nonlocal current
+            current += 0.25
+            return subprocess.CompletedProcess(command, 1)
+
+        with unittest.mock.patch("mlx_agent.serve.time.monotonic", side_effect=lambda: current), \
+             unittest.mock.patch("mlx_agent.process_table.identities", return_value={}), \
+             unittest.mock.patch("mlx_agent.serve.subprocess.run", side_effect=ps) as read:
+            services = status_serve(str(self.root), pid_alive=lambda _: True, deadline=10.5, errors=errors)
+        self.assertEqual([call.kwargs["timeout"] for call in read.call_args_list], [0.5, 0.25])
+        self.assertFalse(services[0]["argv_match"])
+        self.assertEqual(len(errors), 1)
+
+    def test_status_does_not_start_more_lookups_after_batch_timeout(self):
+        self._start_one()
+        errors = []
+        with unittest.mock.patch("mlx_agent.serve.time.monotonic", side_effect=[1, 2, 4]), \
+             unittest.mock.patch("mlx_agent.process_table.identities", side_effect=subprocess.TimeoutExpired("ps", 1)) as read, \
+             unittest.mock.patch("mlx_agent.serve.subprocess.run", side_effect=AssertionError("deadline exceeded")):
+            services = status_serve(str(self.root), pid_alive=lambda _: True, deadline=3, errors=errors)
+        self.assertEqual(read.call_args.kwargs["timeout"], 1)
+        self.assertEqual(services, [])
+        self.assertEqual(len(errors), 1)
+
     def test_isolated_worker_matches_framework_python_by_its_bootstrap(self):
         from mlx_agent import owned_worker
         from mlx_agent.serve import _argv_matches
@@ -683,6 +794,65 @@ class StatusAndStopTests(unittest.TestCase):
         )
         self.assertEqual(outcome["status"], "stopped")
         self.assertEqual(outcome["pid"], 4343)
+
+    def test_max_tokens_accepts_up_to_one_million_and_rejects_above(self):
+        from mlx_agent.serve import MAX_TOKENS_MAX, load_recipes, plan_start
+        recipes = load_recipes()
+        model_dir = self.root / "converted"
+        model_dir.mkdir(exist_ok=True)
+        plan = plan_start(None, "mlx_lm", recipes, port=8080, path=str(model_dir), max_tokens=MAX_TOKENS_MAX)
+        self.assertEqual(plan["max_tokens"], 1_048_576)
+        with self.assertRaises(ServeError):
+            plan_start(None, "mlx_lm", recipes, port=8080, path=str(model_dir), max_tokens=1_048_577)
+
+    def test_stop_serve_kills_child_that_outlives_non_jit_server(self):
+        import os
+        import subprocess
+        import sys
+        import threading
+        import time
+        from mlx_agent.process_table import group
+
+        child_pid_file = self.root / "grandchild.pid"
+        script_path = self.root / "dummy_server.py"
+        script_path.write_text(
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "if '--child' in sys.argv:\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"    pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()))\n"
+            "else:\n"
+            "    subprocess.Popen([sys.executable, __file__, '--child'])\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        model_dir = str(self.root / "converted")
+        argv = [sys.executable, str(script_path), "--model", model_dir, "--port", "61755"]
+        proc = subprocess.Popen(argv, start_new_session=True)
+        threading.Thread(target=proc.wait, daemon=True).start()
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        deadline = time.monotonic() + 5.0
+        while not child_pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(child_pid_file.is_file())
+        grandchild_pid = int(child_pid_file.read_text())
+        receipts = self.root / ".mlx-agent-receipts" / "serve"
+        receipts.mkdir(parents=True, exist_ok=True)
+        (receipts / "61755.json").write_text(json.dumps({
+            "kind": "serve",
+            "runtime": "mlx-vlm",
+            "port": 61755,
+            "pid": proc.pid,
+            "repo": None,
+            "argv": argv,
+            "path": model_dir,
+        }), encoding="utf-8")
+        self.addCleanup(lambda: os.kill(grandchild_pid, signal.SIGKILL) if grandchild_pid in group(proc.pid) else None)
+        with unittest.mock.patch("mlx_agent.serve.STOP_DEADLINE_SECONDS", 1):
+            outcome = stop_serve(61755, str(self.root))
+        self.assertEqual(outcome["status"], "stopped")
+        self.assertTrue(outcome["forced"])
+        proc.wait(timeout=5)
+        self.assertEqual(group(proc.pid), [])
 
 
 class WiredPortClaimTests(unittest.TestCase):

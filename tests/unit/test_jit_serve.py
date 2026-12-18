@@ -30,8 +30,11 @@ p.add_argument('--stream-release')
 p.add_argument('--usage', action='store_true')
 p.add_argument('--reported-context', type=int)
 p.add_argument('--vlm-preload', action='store_true')
+p.add_argument('--env-out')
 a = p.parse_args()
 with open(a.trace, 'a') as f: f.write('start\\n')
+if a.env_out:
+    Path(a.env_out).write_text(json.dumps({k: v for k, v in os.environ.items() if k.startswith('APC_')}))
 if a.mutate_adapter:
     from pathlib import Path
     (Path(a.adapter_path) / 'adapter_config.json').write_text('{"changed":true}')
@@ -185,6 +188,7 @@ class JITServingTests(unittest.TestCase):
         controller.memory_probe = lambda: 100_000_000_000
         self.assertEqual(self.request('POST', '/v1/chat/completions', {'messages': []})[0], 200)
         worker = controller.process
+        controller.execution_capped = True  # The active job was admitted under a route cap.
         allocation = {'resident_bytes': 30, 'pending_bytes': 4, 'observed_bytes': 40, 'execution_bytes': 20}
         budget = {'within_budget': False, 'limit_bytes': 100, 'admission_bytes': 80,
                   'accounted_bytes': 90, 'external_bytes': 3, 'overhead_bytes': 2,
@@ -301,7 +305,11 @@ class JITServingTests(unittest.TestCase):
         self.assertTrue(self.server.controller.closed)
 
     def test_request_defaults_reach_worker_and_status_keeps_prompt_private(self):
-        config = dict(self.config, request_defaults={'system_prompt': 'Be concise.', 'temperature': 0.6, 'top_p': 0.9})
+        config = dict(self.config, request_defaults={
+            'system_prompt': 'Be concise.', 'temperature': 0.6, 'top_p': 0.9,
+            'top_k': 40, 'min_p': 0.05, 'repetition_penalty': 1.1,
+            'presence_penalty': 0.1, 'frequency_penalty': -0.1, 'seed': 7,
+        })
         config['worker_argv'] = self.config['worker_argv'] + ['--usage']
         self.server = self.start_gateway(config)
         self.port = self.server.server_port
@@ -311,6 +319,12 @@ class JITServingTests(unittest.TestCase):
         self.assertEqual(reply['request']['messages'][0], {'role': 'system', 'content': 'Be concise.'})
         self.assertEqual(reply['request']['temperature'], 0)
         self.assertEqual(reply['request']['top_p'], 0.9)
+        self.assertEqual(reply['request']['top_k'], 40)
+        self.assertEqual(reply['request']['min_p'], 0.05)
+        self.assertEqual(reply['request']['repetition_penalty'], 1.1)
+        self.assertEqual(reply['request']['presence_penalty'], 0.1)
+        self.assertEqual(reply['request']['frequency_penalty'], -0.1)
+        self.assertEqual(reply['request']['seed'], 7)
         status, snapshot = self.request('GET', '/_mlx/status', headers={'Authorization': 'Bearer test-control-token'})
         self.assertEqual(status, 200)
         self.assertNotIn('Be concise.', json.dumps(snapshot))
@@ -350,6 +364,22 @@ class JITServingTests(unittest.TestCase):
         with self.assertRaises(ServeError): plan_start(**dict(arguments, jit=False))
         with self.assertRaises(ServeError): plan_start(**dict(arguments, runtime='tasks'))
         with self.assertRaises(ServeError): plan_start(**dict(arguments, default_top_p=2))
+
+    def test_prefix_cache_budget_is_reviewed_and_reserved(self):
+        from mlx_agent.memory_policy import reservation, validate
+        from mlx_agent.serving_plan import worker_config
+        arguments = dict(repo=None, runtime='mlx-vlm', recipes=load_recipes(), path=str(self.model),
+                         jit=True, receipts_dir=str(self.root), prefix_cache_gib=8)
+        plan = plan_start(**arguments)
+        self.assertEqual(plan['prefix_cache'], {'gib': 8})
+        config = worker_config(plan, control_token='token', state_path=str(self.root / 'state.json'))
+        self.assertEqual(config['prefix_cache'], {'gib': 8})
+        base = reservation(validate(None), {'runtime': 'mlx-vlm', 'local_path': '/unused'}, weight_bytes=1000000)
+        cached = reservation(validate(None), {'runtime': 'mlx-vlm', 'local_path': '/unused', 'prefix_cache': {'gib': 8}},
+                             weight_bytes=1000000)
+        self.assertEqual(cached['size'] - base['size'], 8 << 30)
+        for change in ({'runtime': 'mlx_lm'}, {'jit': False}, {'prefix_cache_gib': 0}, {'prefix_cache_gib': 65}):
+            with self.assertRaises(ServeError): plan_start(**dict(arguments, **change))
 
     def test_busy_memory_registry_does_not_terminate_the_loaded_worker(self):
         import fcntl
@@ -721,12 +751,25 @@ class JITServingTests(unittest.TestCase):
         output = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages inactive: 20.\nPages speculative: 99.\n'
         with mock.patch('mlx_agent.jit_serve.sys.platform', 'darwin'), mock.patch('mlx_agent.jit_serve.subprocess.run') as run:
             run.return_value.stdout = output
-            self.assertEqual(available_memory_bytes(), 30 * 16384)
+            self.assertEqual(available_memory_bytes(), 129 * 16384)
+            self.assertEqual(available_memory_bytes(('free', 'inactive')), 30 * 16384)
             self.assertEqual(run.call_args.kwargs['timeout'], 2)
             run.side_effect = subprocess.TimeoutExpired('vm_stat', 2)
             self.assertIsNone(available_memory_bytes())
         with mock.patch('mlx_agent.jit_serve.sys.platform', 'linux'), mock.patch('mlx_agent.jit_serve.Path.read_text', return_value='MemAvailable: 123 kB\n'):
             self.assertEqual(available_memory_bytes(), 123 * 1024)
+
+    def test_endpoint_policy_selects_the_counted_page_classes(self):
+        output = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages inactive: 20.\nPages speculative: 99.\n'
+        with mock.patch('mlx_agent.jit_serve.sys.platform', 'darwin'), mock.patch('mlx_agent.jit_serve.subprocess.run') as run:
+            run.return_value.stdout = output
+            self.assertEqual(self.server.controller.memory_probe(), 129 * 16384)
+            self.assertEqual(self.configure({'minimum_headroom_gb': 2,
+                                             'available_pages': ['free', 'inactive']})[0], 200)
+            self.assertEqual(self.server.controller.memory_probe(), 30 * 16384)
+            self.assertEqual(self.configure({'minimum_headroom_gb': 2,
+                                             'available_pages': ['free', 'inactive', 'speculative']})[0], 200)
+            self.assertEqual(self.server.controller.memory_probe(), 129 * 16384)
 
     def test_idle_unload_keeps_endpoint_and_reloads_on_next_request(self):
         now = [100.0]
@@ -809,8 +852,16 @@ class JITServingTests(unittest.TestCase):
         controller.release()
         pending=controller.memory_registry.snapshot()['reserved_bytes']
         self.assertGreater(pending,controller.workspace_bytes)
-        self.assertEqual(self.request('POST','/v1/chat/completions',{'messages':[]})[0],200)
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request('POST', '/v1/chat/completions', json.dumps({'stream': True, 'messages': []}))
+        response = connection.getresponse()
+        self.assertEqual(response.readline(), b'data: {"choices":[]}\n')
         self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'],controller.workspace_bytes)
+        self.assertIn(b'[DONE]', response.read())
+        with controller.condition:
+            self.assertTrue(controller.condition.wait_for(lambda: controller.active_requests == 0, timeout=2))
+        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'], 0)
         controller.unload()
         self.assertEqual(controller.memory_registry.snapshot()['entries'],0)
 
@@ -819,8 +870,16 @@ class JITServingTests(unittest.TestCase):
         controller.configure({'minimum_headroom_gb':0,'context_tokens':2048})
         controller.memory_probe=lambda:8_000_000_000
         with mock.patch('mlx_agent.memory_policy._kv_cache_bytes',return_value=500_000_000):
-            self.assertEqual(self.request('POST','/v1/chat/completions',{'messages':[]})[0],200)
-        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'],2_000_000_000)
+            connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request('POST', '/v1/chat/completions', json.dumps({'stream': True, 'messages': []}))
+            response = connection.getresponse()
+            self.assertEqual(response.readline(), b'data: {"choices":[]}\n')
+            self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'],2_000_000_000)
+            self.assertIn(b'[DONE]', response.read())
+        with controller.condition:
+            self.assertTrue(controller.condition.wait_for(lambda: controller.active_requests == 0, timeout=2))
+        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'], 0)
 
     def test_agent_budget_charges_kv_growth_once_after_first_output(self):
         controller=self.server.controller
@@ -828,15 +887,25 @@ class JITServingTests(unittest.TestCase):
         controller.memory_probe=lambda:20_000_000_000
         controller.memory_registry.configure_budget(9_000_000_000,0)
         with mock.patch('mlx_agent.memory_policy._kv_cache_bytes',return_value=5_000_000_000):
-            self.assertEqual(self.request('POST','/v1/chat/completions',{'messages':[]})[0],200)
-        controller.guard_agent_budget()
-        self.assertEqual(controller.model_state,'loaded',controller.last_error)
-        budget=controller.memory_registry.snapshot()['agent_budget']
-        allocation=budget['allocations'][controller.memory_token]
-        # The measured worker consumes its 5 GB KV allowance, so the loaded model is
-        # charged exactly the cold reservation: 8 B weights, 1.5 GB workspace, 5 GB KV.
-        self.assertEqual(allocation['resident_bytes']+allocation['pending_bytes'],6_500_000_008)
-        self.assertTrue(budget['within_budget'])
+            connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request('POST', '/v1/chat/completions', json.dumps({'stream': True, 'messages': []}))
+            response = connection.getresponse()
+            self.assertEqual(response.readline(), b'data: {"choices":[]}\n')
+            controller.guard_agent_budget()
+            self.assertEqual(controller.model_state,'loaded',controller.last_error)
+            budget=controller.memory_registry.snapshot()['agent_budget']
+            allocation=budget['allocations'][controller.memory_token]
+            # The measured worker consumes its 5 GB KV allowance while active, so the loaded model is
+            # charged exactly the cold reservation: 8 B weights, 1.5 GB workspace, 5 GB KV.
+            self.assertEqual(allocation['resident_bytes']+allocation['pending_bytes'],6_500_000_008)
+            self.assertTrue(budget['within_budget'])
+            self.assertIn(b'[DONE]', response.read())
+        with controller.condition:
+            self.assertTrue(controller.condition.wait_for(lambda: controller.active_requests == 0, timeout=2))
+        idle_budget = controller.memory_registry.snapshot()['agent_budget']
+        self.assertEqual(idle_budget['allocations'][controller.memory_token]['pending_bytes'], 0)
+        self.assertTrue(idle_budget['within_budget'])
 
     def test_settlement_contention_retains_coding_reservation_until_retry(self):
         from mlx_agent.residency import MemoryAdmissionError
@@ -848,7 +917,7 @@ class JITServingTests(unittest.TestCase):
         self.assertIn('reservation',controller.last_error)
         self.assertEqual(self.request('POST','/v1/chat/completions',{'messages':[]})[0],200)
         self.assertIs(controller.process,process)
-        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'],controller.workspace_bytes)
+        self.assertEqual(controller.memory_registry.snapshot()['reserved_bytes'], 0)
         self.assertIsNone(controller.last_error)
 
     def test_policy_update_requires_auth_and_rejects_invalid_settings(self):
@@ -866,6 +935,17 @@ class JITServingTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.assertEqual(server.server_name, '127.0.0.1')
         self.assertEqual(server.server_port, server.socket.getsockname()[1])
+
+    def test_prefix_cache_reaches_the_worker_environment(self):
+        environment = self.root / 'worker-env.json'
+        config = dict(self.config, prefix_cache={'gib': 8},
+                      worker_argv=self.config['worker_argv'] + ['--env-out', str(environment)])
+        self.port = self.start_gateway(config).server_port
+        with mock.patch.dict(os.environ, {'APC_DISK_ENABLED': '1'}):
+            self.assertEqual(self.request('POST', '/v1/chat/completions', {'messages': []})[0], 200)
+        self.assertEqual(json.loads(environment.read_text()),
+                         {'APC_ENABLED': '1', 'APC_DISK_ENABLED': '0', 'APC_MEMORY_MAX_GB': '8',
+                          'APC_NUM_BLOCKS': '16384', 'APC_CHECKPOINT_ENTRIES': '8'})
 
     def test_endpoint_reachable_without_weights_then_reload_same_local_files(self):
         self.assertEqual(self.request('GET', '/v1/models')[0], 200)
@@ -949,29 +1029,36 @@ class JITServingTests(unittest.TestCase):
     def test_waiting_model_starts_after_execution_and_same_backend_batches(self):
         from mlx_agent.jit_serve import ModelWorker
         from mlx_agent.compute import ComputeLease, ComputeBusy
-        self.config['worker_argv'] += ['--reply-delay', '.6']
+        release_streams = self.root / 'release-stream'
+        self.config['worker_argv'] += ['--stream-release', str(release_streams)]
         second_trace = self.root / 'second.txt'
         second_config = dict(self.config, worker_argv=[sys.executable, str(self.worker), '--model', str(self.model),
-            '--port', '{worker_port}', '--trace', str(second_trace)], memory_policy={'execution_wait_seconds': 3})
+            '--port', '{worker_port}', '--trace', str(second_trace)], memory_policy={'execution_wait_seconds': 10})
         second = ModelWorker(second_config)
         self.addCleanup(second.close)
-        # This case exercises execution ordering, independently of host headroom.
+        # Shared jobs may overlap when they fit; an exclusive job must wait for the batch.
+        second.execution.shared = False
         self.server.controller.memory_probe = second.memory_probe = lambda: 8_000_000_000
+        request = {'stream': True, 'messages': []}
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            first = pool.submit(self.request, 'POST', '/v1/chat/completions', {'messages': []})
-            deadline = time.monotonic() + 5
-            while self.server.controller.execution.users != 1 and time.monotonic() < deadline:
-                time.sleep(.01)
-            batch = pool.submit(self.request, 'POST', '/v1/chat/completions', {'messages': []})
-            waiting = pool.submit(second.acquire)
-            deadline = time.monotonic() + .4
-            while self.server.controller.execution.users != 2 and time.monotonic() < deadline:
-                time.sleep(.01)
-            self.assertEqual(self.server.controller.execution.users, 2)
-            self.assertFalse(second_trace.exists())
-            with self.assertRaises(ComputeBusy):
-                with ComputeLease('third-model', self.root / 'compute'):
-                    pass
+            first = pool.submit(self.stream, '/v1/chat/completions', request)
+            batch = pool.submit(self.stream, '/v1/chat/completions', request)
+            try:
+                deadline = time.monotonic() + 5
+                while self.server.controller.execution.users != 2 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(self.server.controller.execution.users, 2)
+                waiting = pool.submit(second.acquire)
+                deadline = time.monotonic() + 2
+                while second.execution.waiting != 1 and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(second.execution.waiting, 1)
+                self.assertFalse(second_trace.exists())
+                with self.assertRaises(ComputeBusy):
+                    with ComputeLease('third-model', self.root / 'compute'):
+                        pass
+            finally:
+                release_streams.touch()
             self.assertEqual(first.result()[0], 200)
             self.assertEqual(batch.result()[0], 200)
             self.assertIsInstance(waiting.result(), int)
@@ -1139,7 +1226,8 @@ class JITServingTests(unittest.TestCase):
         self.use_adapter()
         base_bytes = (self.model / 'model.safetensors').stat().st_size
         adapter_bytes = self.config['adapter_identity']['adapters.safetensors']['bytes']
-        required = math.ceil((base_bytes + adapter_bytes) * 1.10 + 1.5e9)
+        from mlx_agent.memory_policy import WEIGHT_OVERHEAD_RATIO
+        required = math.ceil((base_bytes + adapter_bytes) * (1 + WEIGHT_OVERHEAD_RATIO) + 1.5e9)
         self.server.controller.memory_probe = lambda: required - 1
         self.assertEqual(self.configure({'minimum_headroom_gb': 0})[0], 200)
         status, body = self.request('POST', '/v1/chat/completions', {'messages': []})
@@ -1158,7 +1246,8 @@ class JITServingTests(unittest.TestCase):
         import math
         self.write_architecture()
         weights = (self.model / 'model.safetensors').stat().st_size
-        required = math.ceil(weights * 1.10 + 128 * 32768 + 1.5e9)
+        from mlx_agent.memory_policy import WEIGHT_OVERHEAD_RATIO
+        required = math.ceil(weights * (1 + WEIGHT_OVERHEAD_RATIO) + 128 * 32768 + 1.5e9)
         self.server.controller.memory_probe = lambda: required - 1
         self.assertEqual(self.configure({'minimum_headroom_gb': 0, 'context_tokens': 32768})[0], 200)
         status, body = self.request('POST', '/v1/chat/completions', {'messages': []})
@@ -1180,8 +1269,9 @@ class JITServingTests(unittest.TestCase):
         self.write_architecture(nested=True)
         self.assertEqual(self.request('POST', '/v1/chat/completions', {'messages': []})[0], 200)
         weights = (self.model / 'model.safetensors').stat().st_size
+        from mlx_agent.memory_policy import WEIGHT_OVERHEAD_RATIO
         self.assertEqual(self.server.controller.status()['memory_check']['required_available_bytes'],
-                         math.ceil(weights * 1.10 + 128 * 4096 + 1.5e9))
+                         math.ceil(weights * (1 + WEIGHT_OVERHEAD_RATIO) + 128 * 4096 + 1.5e9))
 
     def test_policy_context_is_optional_validated_and_cleared(self):
         self.assertNotIn('context_tokens', self.server.controller.status()['memory_policy'])
@@ -1376,3 +1466,178 @@ class JITServingTests(unittest.TestCase):
             self.assertEqual(self.request('GET', '/v1/models')[0], 200)
         finally:
             self.port = previous
+
+
+class HttpFramingAndRelayTests(unittest.TestCase):
+    @staticmethod
+    def _raw_post(port, path, header_lines, body=b'', half_close=False):
+        import socket
+        with socket.create_connection(('127.0.0.1', port), timeout=5) as sock:
+            lines = [
+                f'POST {path} HTTP/1.1'.encode('latin-1'),
+                f'Host: 127.0.0.1:{port}'.encode('latin-1'),
+                *header_lines,
+                b'Connection: close',
+                b'',
+                b'',
+            ]
+            sock.sendall(b'\r\n'.join(lines) + body)
+            if half_close:
+                sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while chunk := sock.recv(4096):
+                chunks.append(chunk)
+        raw = b''.join(chunks)
+        if not raw:
+            return None, None
+        head, _, payload = raw.partition(b'\r\n\r\n')
+        status = int(head.split(b' ', 2)[1])
+        return status, json.loads(payload) if payload else None
+
+    def test_client_closed_returns_false_on_blocking_io_error(self):
+        import socket
+        from mlx_agent.http_relay import client_closed
+
+        server_sock, peer_sock = socket.socketpair()
+        self.addCleanup(server_sock.close)
+        self.addCleanup(peer_sock.close)
+        server_sock.setblocking(False)
+        # Open idle peer raises BlockingIOError on non-blocking MSG_PEEK; must not report closed.
+        self.assertFalse(client_closed(server_sock))
+        peer_sock.sendall(b'x')
+        self.assertFalse(client_closed(server_sock))
+        peer_sock.close()
+        server_sock.recv(1)
+        self.assertTrue(client_closed(server_sock))
+
+        class _ResetSocket:
+            def recv(self, *_args):
+                raise ConnectionResetError('peer reset')
+
+        self.assertTrue(client_closed(_ResetSocket()))
+
+    def test_content_length_accepts_http_optional_whitespace(self):
+        from http.client import parse_headers
+        from io import BytesIO
+        from mlx_agent.http_relay import read_bounded_body
+
+        headers = parse_headers(BytesIO(b"Content-Length: 2 \t\r\n\r\n"))
+        body = BytesIO(b"{}next")
+        self.assertEqual(read_bounded_body(headers, body, 2), b"{}")
+        self.assertEqual(body.read(), b"next")
+
+    def test_read_bounded_body_enforces_strict_rfc9112_rules(self):
+        import email.message
+        import io
+        from mlx_agent.http_relay import BodyFramingError, BodyTooLargeError, read_bounded_body
+
+        def headers(*pairs):
+            msg = email.message.Message()
+            for name, value in pairs:
+                msg.add_header(name, value)
+            return msg
+
+        self.assertEqual(read_bounded_body(headers(), io.BytesIO(b''), 64), b'')
+        self.assertEqual(read_bounded_body(headers(('Content-Length', '0')), io.BytesIO(b''), 64), b'')
+        self.assertEqual(read_bounded_body(headers(('Content-Length', '2')), io.BytesIO(b'{}'), 64), b'{}')
+
+        bad_headers = [
+            ('empty_te', [('Transfer-Encoding', ''), ('Content-Length', '2')]),
+            ('chunked_te', [('Transfer-Encoding', 'chunked')]),
+            ('duplicate_same_cl', [('Content-Length', '2'), ('Content-Length', '2')]),
+            ('duplicate_diff_cl', [('Content-Length', '2'), ('Content-Length', '5')]),
+            ('empty_cl', [('Content-Length', '')]),
+            ('internal_space', [('Content-Length', '1 0')]),
+            ('vertical_tab', [('Content-Length', '2\v')]),
+            ('plus_cl', [('Content-Length', '+2')]),
+            ('negative_cl', [('Content-Length', '-1')]),
+            ('underscore_cl', [('Content-Length', '1_0')]),
+            ('arabic_indic_digit_cl', [('Content-Length', '\u0665')]),
+            ('superscript_digit_cl', [('Content-Length', '\u00b2')]),
+            ('comma_list_cl', [('Content-Length', '2, 2')]),
+        ]
+        for label, pairs in bad_headers:
+            with self.subTest(case=label):
+                with self.assertRaises(BodyFramingError) as exc:
+                    read_bounded_body(headers(*pairs), io.BytesIO(b'0123456789'), 64)
+                self.assertEqual((exc.exception.status, exc.exception.code), (400, 'invalid_body'))
+
+        with self.assertRaises(BodyTooLargeError) as exc:
+            read_bounded_body(headers(('Content-Length', '65')), io.BytesIO(b'x' * 65), 64)
+        self.assertEqual((exc.exception.status, exc.exception.code), (413, 'body_too_large'))
+
+        with self.assertRaises(BodyTooLargeError) as exc:
+            read_bounded_body(headers(('Content-Length', '9' * 5000)), io.BytesIO(b''), 64)
+        self.assertEqual((exc.exception.status, exc.exception.code), (413, 'body_too_large'))
+
+        with self.assertRaises(BodyFramingError) as exc:
+            read_bounded_body(headers(('Content-Length', '10')), io.BytesIO(b'12345'), 64)
+        self.assertEqual((exc.exception.status, exc.exception.code), (400, 'invalid_body'))
+
+    def test_gateway_and_task_handlers_enforce_strict_http_body_framing(self):
+        from mlx_agent.task_serve import TaskServer
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        model = root / 'model'
+        model.mkdir()
+        (model / 'config.json').write_text('{}')
+        (model / 'model.safetensors').write_bytes(b'x')
+        common = {
+            'memory_state_dir': str(root / 'memory'),
+            'compute_state_dir': str(root / 'compute'),
+            'model': str(model),
+            'local_path': str(model),
+            'fingerprint': model_fingerprint(model),
+            'control_token': 'test-control-token',
+            'worker_argv': [sys.executable, '-c', 'pass'],
+            'max_tokens': 128,
+        }
+        jit_server = make_server(dict(common), port=0)
+        jit_thread = threading.Thread(target=jit_server.serve_forever, daemon=True)
+        jit_thread.start()
+        self.addCleanup(jit_thread.join, 2)
+        self.addCleanup(jit_server.server_close)
+        self.addCleanup(jit_server.controller.close)
+        self.addCleanup(jit_server.shutdown)
+
+        task_config = dict(common, runtime='tasks', jit=True, port=0, task_kinds=['embedding'],
+                           task_state_dir=str(root / 'tasks'), state_path=str(root / 'task-state.json'))
+        task_server = TaskServer(('127.0.0.1', 0), task_config)
+        task_thread = threading.Thread(target=task_server.serve_forever, daemon=True)
+        task_thread.start()
+        self.addCleanup(task_thread.join, 2)
+        self.addCleanup(task_server.server_close)
+        self.addCleanup(task_server.controller.close)
+        self.addCleanup(task_server.shutdown)
+
+        control = b'Authorization: Bearer test-control-token'
+        bad_cases = [
+            ('duplicate_same_cl', [control, b'Content-Length: 2', b'Content-Length: 2'], b'{}'),
+            ('duplicate_diff_cl', [control, b'Content-Length: 2', b'Content-Length: 5'], b'{}'),
+            ('empty_te', [control, b'Transfer-Encoding:', b'Content-Length: 2'], b'{}'),
+            ('plus_cl', [control, b'Content-Length: +2'], b'{}'),
+            ('negative_cl', [control, b'Content-Length: -1'], b''),
+            ('underscore_cl', [control, b'Content-Length: 1_0'], b'0123456789'),
+            ('empty_cl', [control, b'Content-Length: '], b''),
+            ('non_ascii_cl', [control, b'Content-Length: \xb2'], b'{}'),
+        ]
+        for name, server in (('jit', jit_server), ('task', task_server)):
+            port = server.server_port
+            for label, headers, body in bad_cases:
+                with self.subTest(gateway=name, case=label):
+                    status, parsed = self._raw_post(port, '/_mlx/unload', headers, body)
+                    self.assertEqual((status, parsed['error']['code']), (400, 'invalid_body'), (name, label, status, parsed))
+            with self.subTest(gateway=name, case='oversized'):
+                status, parsed = self._raw_post(port, '/_mlx/unload', [control, b'Content-Length: 99999999'], b'')
+                self.assertEqual((status, parsed['error']['code']), (413, 'body_too_large'))
+            with self.subTest(gateway=name, case='truncated_short_read'):
+                with mock.patch.object(server.controller, 'unload', wraps=server.controller.unload) as spy:
+                    status, parsed = self._raw_post(port, '/_mlx/unload', [control, b'Content-Length: 20'], b'{}', half_close=True)
+                    spy.assert_not_called()
+                    if name == 'task':
+                        self.assertEqual((status, parsed['error']['code']), (400, 'invalid_body'))
+            with self.subTest(gateway=name, case='omitted_cl_still_defaults_to_zero'):
+                status, parsed = self._raw_post(port, '/_mlx/unload', [control], b'')
+                self.assertEqual(status, 200, (name, status, parsed))

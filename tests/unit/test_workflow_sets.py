@@ -1,6 +1,7 @@
 """Workflow definitions are private, bounded and previewed without activation."""
 import copy
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,6 +9,65 @@ from unittest.mock import patch
 
 from mlx_agent import workflow_sets as workflows
 from mlx_agent.residency import MemoryRegistry
+
+
+class PreviewOwnershipTests(unittest.TestCase):
+    def test_unclaimed_members_share_one_scan_and_next_preview_sees_new_ownership(self):
+        from mlx_agent import model_serving, serve, serve_profiles
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, XDG_STATE_HOME=folder), \
+             patch('mlx_agent.service_registry.live_receipt_roots', return_value=[]) as scan:
+            root = Path(folder).resolve()
+            serve_profiles.save_profile('small', {'min_headroom_gb': 2, 'idle_timeout': 0,
+                                                   'keep_loaded': True, 'unload_under_pressure': False}, root)
+            members = {}
+            for i, role in enumerate(('first', 'second', 'third')):
+                model = root / role
+                model.mkdir()
+                (model / 'config.json').write_text('{"model_type":"qwen2"}')
+                (model / 'model.safetensors').write_bytes(b'fixture')
+                members[role] = {'path': str(model), 'port': 8100 + i, 'runtime': 'mlx_lm', 'profile': 'small'}
+            definition = {'schema': workflows.SCHEMA, 'name': 'demo', 'members': members}
+
+            def actions():
+                result = workflows.preview_workflow(definition, receipts_dir=root)
+                return [result['members'][role]['action'] for role in members]
+
+            self.assertEqual(actions(), ['start', 'start', 'start'])
+            self.assertEqual(scan.call_count, 1)
+            claim = model_serving.acquire(members['second']['path'])
+            try:
+                scan.reset_mock()
+                self.assertEqual(actions(), ['start', 'blocked', 'start'])
+                self.assertEqual(scan.call_count, 1)
+            finally:
+                claim.release()
+
+            # Newly discovered stopped JIT state is uncertain only for its own artifact.
+            other = root / 'legacy'
+            directory = other / '.mlx-agent-receipts/serve'
+            directory.mkdir(parents=True)
+            scan.return_value = [str(other)]
+            receipt = {'kind': 'serve', 'runtime': 'mlx_lm', 'pid': 12345, 'port': 8123, 'repo': None,
+                       'argv': ['server'], 'jit': True, 'path': members['third']['path']}
+            path = directory / '8123.json'
+            path.write_text(json.dumps(receipt))
+            config_path = directory / '8123.jit-config.json'
+            config_path.write_text(json.dumps({'local_path': receipt['path'], 'control_token': 'a' * 32}))
+            with patch('mlx_agent.serve.os.kill', side_effect=ProcessLookupError), \
+                 patch('mlx_agent.serve._jit_config', wraps=serve._jit_config) as config:
+                self.assertEqual(actions(), ['start', 'start', 'blocked'])
+                config.assert_called_once()
+                config_path.write_text('{}')
+                scan.reset_mock()
+                self.assertEqual(actions(), ['blocked', 'blocked', 'blocked'])
+                self.assertEqual(scan.call_count, 1)
+            path.write_text(json.dumps(dict(receipt, pid=-1)))
+            scan.reset_mock()
+            self.assertEqual(actions(), ['blocked', 'blocked', 'blocked'])
+            self.assertEqual(scan.call_count, 1)
+            scan.return_value = []
+            self.assertEqual(actions(), ['start', 'start', 'start'])
 
 
 class WorkflowTests(unittest.TestCase):
@@ -267,6 +327,64 @@ class WorkflowTests(unittest.TestCase):
         third = workflows._member_plan(member, self.root)['preview_hash']
         self.assertNotEqual(second, third)
 
+    def test_preview_inspects_installed_backends_once_and_notices_removal(self):
+        from mlx_agent import backends, serve_profiles
+
+        serve_profiles.save_profile('small', {'min_headroom_gb': 2, 'idle_timeout': 0,
+                                               'keep_loaded': True, 'unload_under_pressure': False}, self.root)
+        for role, model_type in [('classifier', 'laya'), ('coder', 'qwen2')]:
+            model = self.root / role
+            model.mkdir()
+            (model / 'config.json').write_text(json.dumps({'model_type': model_type}))
+            (model / 'model.safetensors').write_bytes(b'fixture')
+            self.definition['members'][role]['path'] = str(model)
+
+        manifest = backends.load_manifests()['mlx-embeddings']
+        with patch.dict(os.environ, XDG_DATA_HOME=str(self.root)):
+            target = backends.backend_target(manifest)
+            (target / 'bin').mkdir(parents=True)
+            (target / 'bin/python').touch()
+            marker = target / backends.INSTALL_MARKER
+            marker.write_text(json.dumps({'id': manifest['id'], 'version': manifest['version']}))
+            with patch.object(backends, 'package_dir', wraps=backends.package_dir) as probe:
+                first = workflows.preview_workflow(self.definition, receipts_dir=self.root)['members']
+            self.assertEqual(first['classifier']['task_kinds'], ['classification'])
+            self.assertEqual(first['coder']['runtime'], 'mlx_lm')
+            self.assertEqual(sum(call.args[0]['id'] == manifest['id'] for call in probe.call_args_list), 1)
+            marker.unlink()
+            second = workflows.preview_workflow(self.definition, receipts_dir=self.root)['members']
+            self.assertEqual(second['classifier']['action'], 'blocked')
+            self.assertIn('not installed', second['classifier']['reason'])
+            self.assertEqual(second['coder'], first['coder'])
+
+    def test_mixed_preview_keeps_explicit_roles_isolated_from_failed_discovery(self):
+        from mlx_agent import backends, serve_profiles
+
+        serve_profiles.save_profile('small', {'min_headroom_gb': 2, 'idle_timeout': 0,
+                                               'keep_loaded': True, 'unload_under_pressure': False}, self.root)
+        members = self.definition['members']
+        for role, member in members.items():
+            model = self.root / role
+            model.mkdir()
+            (model / 'config.json').write_text('{"model_type":"qwen2"}')
+            (model / 'model.safetensors').write_bytes(b'fixture')
+            member['path'] = str(model)
+
+        def installed(manifest, *args):
+            if manifest['id'] == 'mlx-vlm':
+                raise PermissionError('unreadable vision backend')
+            return False
+
+        for explicit, automatic in [('classifier', 'coder'), ('coder', 'classifier')]:
+            members[explicit]['runtime'] = 'mlx_lm'
+            members[automatic]['runtime'] = 'auto'
+            with self.subTest(explicit=explicit), patch.object(backends, 'is_installed', side_effect=installed) as probe:
+                result = workflows.preview_workflow(self.definition, receipts_dir=self.root)['members']
+                self.assertEqual(result[explicit]['action'], 'start')
+                self.assertEqual(result[automatic]['action'], 'blocked')
+                self.assertIn('unreadable vision backend', result[automatic]['reason'])
+                self.assertEqual(sum(call.args[0]['id'] == 'mlx-lm' for call in probe.call_args_list), 1)
+
     def test_reuse_binds_reviewed_identity_without_exposing_control_token(self):
         root = self.root / 'receipts'
         root.mkdir(mode=0o700)
@@ -339,6 +457,31 @@ class WorkflowTests(unittest.TestCase):
             with redirect_stdout(output):
                 code = main(['serve', 'workflow', *args, '--receipts-dir', str(self.root), '--json'])
             self.assertEqual(code, 0, output.getvalue())
+
+    def test_ssd_moe_profile_passes_budget_to_plan_start_and_requires_mlx_lm(self):
+        from mlx_agent.serve_profiles import save_profile
+        model = self.root / 'moe-model'
+        model.mkdir()
+        (model / 'config.json').write_text('{"model_type":"qwen3_moe"}')
+        profile = {'min_headroom_gb': 2, 'idle_timeout': 300, 'keep_loaded': False,
+                   'unload_under_pressure': False, 'ssd_moe_expert_memory_gb': 12.5}
+        save_profile('moe-tiered', profile, self.root)
+        member = {'path': str(model), 'runtime': 'mlx_lm', 'port': 8086, 'profile': 'moe-tiered'}
+        captured = {}
+        def fake_plan_start(*args, **kwargs):
+            captured.update(kwargs)
+            return {'preview_hash': 'c' * 64, 'runtime': args[1], 'port': kwargs['port']}
+        with patch('mlx_agent.workflow_sets.resolve_serve_runtime', return_value=('mlx_lm', '/usr/bin/mlx_lm')), \
+             patch('mlx_agent.workflow_sets.plan_start', side_effect=fake_plan_start):
+            plan = workflows._member_plan(member, self.root)
+        self.assertEqual(plan['preview_hash'], 'c' * 64)
+        self.assertEqual(captured.get('ssd_moe_expert_memory_gb'), 12.5)
+        for bad_runtime in ('tasks', 'splash', 'strata', 'mlx-vlm'):
+            bad_member = {'path': str(model), 'runtime': bad_runtime, 'port': 8087, 'profile': 'moe-tiered'}
+            with self.subTest(runtime=bad_runtime), \
+                 patch('mlx_agent.workflow_sets.resolve_serve_runtime', return_value=(bad_runtime, '/usr/bin/rt')), \
+                 self.assertRaises(ValueError):
+                workflows._member_plan(bad_member, self.root)
 
     def test_missing_repo_is_blocked_offline(self):
         value = copy.deepcopy(self.definition)

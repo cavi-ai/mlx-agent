@@ -39,11 +39,11 @@ def _hf_cache_repo(parts):
     return None
 
 
-def _lmstudio_repo(location, kind, roots):
+def _lmstudio_repo(location, kind, root_parts):
     """LM Studio keeps ``<root>/<publisher>/<repository>``: a folder at that depth, or a GGUF file inside one."""
-    for root in roots:
-        if location.is_relative_to(root):
-            parts = location.relative_to(root).parts
+    for root in root_parts:
+        if (root or not location.is_absolute()) and location.parts[:len(root)] == root:
+            parts = location.parts[len(root):]
             if (kind == "folder" and len(parts) == 2) or (kind == "gguf" and len(parts) == 3):
                 return "/".join(parts[:2]), True
             return None, True
@@ -52,7 +52,7 @@ def _lmstudio_repo(location, kind, roots):
 
 def local_models(report):
     """One record per local model in an annotated inventory report."""
-    lmstudio = gguf.lmstudio_roots()
+    lmstudio = [Path(root).parts for root in gguf.lmstudio_roots()]
     sources = {**{item["path"]: item for item in report.get("models", [])},
                **{item["path"]: item for item in report.get("outputs", [])},
                **{item["path"]: item for item in report.get("ollama", [])}}

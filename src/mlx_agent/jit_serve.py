@@ -18,6 +18,7 @@ import selectors
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -30,35 +31,55 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mlx_agent import chat_completions, responses_api
-from mlx_agent.http_relay import ClientDisconnected, RelayLimits, Reply, client_closed
+from mlx_agent.http_relay import BodyFramingError, ClientDisconnected, RelayLimits, Reply, client_closed, read_bounded_body
 from mlx_agent.messages_api import (MessagesRequestError, StreamTranslator, WorkerResponseError, error_body,
                                     from_chat_response, to_chat_request)
 from mlx_agent.transactions import _atomic_in_directory
 from mlx_agent.residency import MemoryRegistry, MemoryAdmissionError
 from mlx_agent import allocator_cache
+from mlx_agent.admission_queue import (
+    FairAdmissionQueue, QueueCancelledError, QueueClosedError, QueueFullError, caller_key,
+)
 from mlx_agent.inference_telemetry import InferenceTelemetry
+from mlx_agent.contextfit import kv_bytes_per_token
 from mlx_agent import inference_defaults
 from mlx_agent.compute import ComputeBusy, ComputeLease, ExecutionAdmission, group_members, process_identity, process_birth_identity
 from mlx_agent.process_table import identities
 from mlx_agent.identity_pass import listed_paths, recheck_bound_identity
-from mlx_agent.memory_policy import (PolicyRejected, enforce_configure, execution_wait_seconds, reject_cache_outside_tasks,
-                                     release_reason, releases_after_request, reservation, validate as validate_memory_policy)
+from mlx_agent.memory_policy import (DEFAULT_AVAILABLE_PAGES, RUNTIME_ALLOWANCE_GB, PolicyRejected, enforce_configure,
+                                     execution_wait_seconds, model_architecture, reject_cache_outside_tasks, release_reason,
+                                     releases_after_request, reservation, validate as validate_memory_policy)
 
 MAX_BODY = 16 * 1024 * 1024
 MAX_REQUESTS = 32
+DEFAULT_MAX_ACTIVE = 4
+DEFAULT_MAX_QUEUED = 64
+DEFAULT_QUEUE_KEEPALIVE_SECONDS = 1.0
 STORED_RESPONSES = 64
 DRAIN_TIMEOUT_SECONDS = 30
 
 
-def available_memory_bytes():
-    """Fresh OS headroom, or unknown. Runs on the worker-loading thread."""
+def available_memory_bytes(pages=None):
+    """Fresh OS headroom, or unknown. Runs on the worker-loading thread.
+
+    On macOS ``pages`` names the vm_stat page classes counted as available
+    (defaulting missing optional labels to 0); Linux reports MemAvailable.
+    """
     try:
         if sys.platform == "darwin":
             output = subprocess.run(["/usr/bin/vm_stat"], capture_output=True, text=True, timeout=2, check=True).stdout
             page_size = int(re.search(r"page size of (\d+) bytes", output)[1])
-            pages = [int(re.search(r"^Pages {}:\s+(\d+)".format(name), output, re.M)[1])
-                     for name in ("free", "inactive")]
-            return sum(pages) * page_size
+            selected = DEFAULT_AVAILABLE_PAGES if pages is None else pages
+            total_pages = 0
+            matched = False
+            for name in selected:
+                found = re.search(r"^Pages {}:\s+(\d+)".format(re.escape(name)), output, re.M)
+                if found is not None:
+                    total_pages += int(found[1])
+                    matched = True
+            if not matched:
+                return None
+            return total_pages * page_size
         if sys.platform.startswith("linux"):
             return int(re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)[1]) * 1024
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
@@ -67,9 +88,10 @@ def available_memory_bytes():
 
 
 class GatewayError(RuntimeError):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, headers=None):
         super().__init__(message)
         self.status, self.code = status, code
+        self.headers = dict(headers) if headers else None
 
 
 def public_model_name(local_path):
@@ -104,6 +126,30 @@ def model_fingerprint(path):
     return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
 
 
+def _prefix_hint(body):
+    """Hint for queue ordering only. The worker still verifies the exact token boundary."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            return None
+        if message.get("role") == "system":
+            if not isinstance(message.get("content"), str):
+                return None
+            continue
+        if not index or message.get("role") != "user":
+            return None
+        # Preserve the order in which templates may render tool definitions.
+        prefix = (messages[:index], body.get("tools"), body.get("chat_template_kwargs"))
+        try:
+            encoded = json.dumps(prefix, separators=(",", ":"), allow_nan=False).encode()
+            return hashlib.sha256(encoded).digest(), len(encoded)
+        except (ValueError, TypeError, RecursionError):
+            return None
+    return None
+
+
 class ModelWorker:
     def __init__(self, config):
         self.config = config
@@ -116,12 +162,46 @@ class ModelWorker:
         self.splash_context_tokens = None
         self.active_requests = 0
         self.inference_telemetry = InferenceTelemetry()
+        max_active = config.get("max_active_requests", DEFAULT_MAX_ACTIVE)
+        prefix = config.get("shared_prefix_cache") or {}
+        self.prefix_scheduling = prefix.get("scheduling") if config.get("runtime") == "mlx_lm" else None
+        if self.prefix_scheduling == "serial":
+            max_active = 1
+        prefix_budget = 0
+        if self.prefix_scheduling == "capacity":
+            per_token = kv_bytes_per_token(model_architecture(config["local_path"]))
+            if per_token:
+                # Approximate serialized bytes at four bytes per token. This is only
+                # a scheduling hint. The worker checks actual tokens and KV sizes.
+                prefix_budget = 4 * (prefix["mib"] * 2**20 // per_token)
+        max_queued = config.get("max_queued_requests", DEFAULT_MAX_QUEUED)
+        self.queue_keepalive_seconds = float(config.get("queue_keepalive_seconds", DEFAULT_QUEUE_KEEPALIVE_SECONDS))
+        self.admission_queue = FairAdmissionQueue(
+            max_active=DEFAULT_MAX_ACTIVE if max_active is None else max_active,
+            max_queued=DEFAULT_MAX_QUEUED if max_queued is None else max_queued,
+            adaptive_prefix=self.prefix_scheduling == "adaptive",
+            auto_prefix=self.prefix_scheduling in ("auto", "capacity"),
+            prefix_budget=prefix_budget,
+            estimator=self._estimate_queue_wait_ms,
+        )
         defaults = config.get('request_defaults', {})
-        if not isinstance(defaults, dict) or set(defaults) - {'system_prompt', 'temperature', 'top_p'}:
+        allowed_defaults = {
+            'system_prompt', 'temperature', 'top_p', 'top_k', 'min_p',
+            'repetition_penalty', 'presence_penalty', 'frequency_penalty', 'seed',
+        }
+        if not isinstance(defaults, dict) or set(defaults) - allowed_defaults:
             raise ValueError('Invalid request defaults.')
-        self.request_defaults = inference_defaults.validate(defaults.get('system_prompt'), defaults.get('temperature'), defaults.get('top_p'))
+        self.request_defaults = inference_defaults.validate(
+            defaults.get('system_prompt'), defaults.get('temperature'), defaults.get('top_p'),
+            top_k=defaults.get('top_k'), min_p=defaults.get('min_p'),
+            repetition_penalty=defaults.get('repetition_penalty'),
+            presence_penalty=defaults.get('presence_penalty'),
+            frequency_penalty=defaults.get('frequency_penalty'),
+            seed=defaults.get('seed'),
+        )
+        # Cold and resident memory admission decide whether this model runs beside others.
         self.execution = ExecutionAdmission("serve:" + config.get("model", config["local_path"]), config.get("compute_state_dir"),
-            shared=lambda: self.memory_registry.shared_execution_enabled())
+            shared=True)
         self.worker_group = None
         self.worker_identity = None
         self.worker_birth_identity = None
@@ -143,22 +223,25 @@ class ModelWorker:
         self.load_blocked_reason = None
         self.last_unload_reason = None
         self.last_activity = None
+        self.last_activity_at = None
         self.activity_revision = 0
         self.policy_revision = 0
         self.memory_budget_pending = False
         self.strata_children = {}
         self.owned_session = None
         self.clock = time.monotonic
-        self.memory_probe = available_memory_bytes
+        self.memory_probe = lambda: available_memory_bytes(self.memory_policy.get("available_pages"))
         self.memory_registry = MemoryRegistry(config.get('memory_state_dir'))
         self.memory_token = secrets.token_hex(16)
         self.memory_reservation = None
         self.worker_memory = None
         self.cache_control_active = False
-        self.workspace_bytes = 1_500_000_000
+        self.workspace_bytes = math.ceil(RUNTIME_ALLOWANCE_GB * 1e9)
         self.growth_bytes = 0
         self.memory_materialized = False
         self.memory_transition_blocked = False
+        # Only a job admitted under a route cap is stopped for exceeding its own reservation.
+        self.execution_capped = False
 
     def _persist(self):
         state_path = self.config.get("state_path")
@@ -248,6 +331,8 @@ class ModelWorker:
             result = {"model_state": self.model_state, "active_requests": self.active_requests,
                     "worker_pid": self.process.pid if self.process and self.process.poll() is None else None,
                     "inference_telemetry": self.inference_telemetry.snapshot(),
+                    "queue": self.admission_queue.snapshot(),
+                    "ewma": self.inference_telemetry.ewma_snapshot(),
                     "request_defaults": inference_defaults.summary(self.request_defaults),
                     "worker_port": self.worker_port if self.model_state == "loaded" else None,
                     "last_error": self.last_error, "memory_policy": dict(self.memory_policy),
@@ -258,7 +343,10 @@ class ModelWorker:
                     "resident_memory_check": self.resident_memory_check,
                     "request_blocked_reason": self.request_blocked_reason,
                     "last_unload_reason": self.last_unload_reason,
+                    "last_activity_at": self.last_activity_at,
                     "api_key_sha256": self.config.get("api_key_sha256", self.config.get("access_key_sha256"))}
+            if self.prefix_scheduling in ("serial", "adaptive", "auto", "capacity"):
+                result["queue"]["prefix_scheduling"] = self.prefix_scheduling
             if self.config.get("runtime") == "splash":
                 result["splash_configured_context_tokens"] = self.config.get("splash_max_context_tokens")
                 result["splash_effective_context_tokens"] = self.splash_context_tokens if self.model_state == "loaded" else None
@@ -269,6 +357,22 @@ class ModelWorker:
                               strata_decoding=self.config.get("strata_decoding"),
                               memory_budget_pending=self.memory_budget_pending)
             return result
+
+    def enqueue_inference(self, headers, body, *, chat, request_bytes):
+        hint = None
+        if self.prefix_scheduling in ("serial", "adaptive", "auto", "capacity") and chat and request_bytes <= 256 * 1024:
+            hint = _prefix_hint(body)
+        key, size = hint or (None, 0)
+        return self.admission_queue.enqueue(caller_key(headers), prefix_key=key, prefix_size=size)
+
+    def _estimate_queue_wait_ms(self, *, position=0, active_requests=0, max_active=1):
+        cold = self.model_state != "loaded"
+        return self.inference_telemetry.estimate_wait_ms(
+            position=position,
+            active_requests=active_requests,
+            max_active=max_active,
+            cold_load=cold,
+        )
 
     def _allocator_cache_status(self):
         return {'supported': False, 'available': False, 'pending': False,
@@ -359,6 +463,156 @@ class ModelWorker:
         except ServeError as error:
             raise GatewayError(503, error.code, str(error)) from error
 
+    def _observed_worker_bytes(self):
+        process = self.process
+        if process is None or process.poll() is not None or sys.platform != "darwin":
+            return None
+        try:
+            from mlx_agent.memory_budget import _physical_bytes
+            pgid = self.worker_group if self.worker_group is not None else process.pid
+            pids = set(group_members(pgid)) | {process.pid}
+            total = 0
+            for pid in pids:
+                try:
+                    value = _physical_bytes(pid)
+                except ProcessLookupError:
+                    continue
+                if type(value) is not int or value < 0:
+                    return None
+                total += value
+            return total if total > 0 else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def _discover_evictable_siblings(self):
+        """Return [(port, control_token)] for idle, non-pinned sibling gateways, LRU-first."""
+        from mlx_agent.compute import compute_root
+        from mlx_agent.service_registry import discover_services
+
+        self_memory_dir = Path(self.memory_registry.root).resolve()
+        default_memory_dir = compute_root().resolve()
+        own_roots = []
+        for item in self.config.get("receipts_dirs") or ():
+            if isinstance(item, str) and item not in own_roots:
+                own_roots.append(item)
+        config_path = self.config.get("config_path")
+        self_config_resolved = None
+        if isinstance(config_path, str) and config_path:
+            cfg = Path(config_path)
+            try:
+                self_config_resolved = cfg.resolve()
+            except OSError:
+                self_config_resolved = cfg
+            if cfg.parent.name == "serve" and cfg.parent.parent.name == ".mlx-agent-receipts":
+                root_dir = str(cfg.parent.parent.parent)
+                if root_dir not in own_roots:
+                    own_roots.append(root_dir)
+        try:
+            if self_memory_dir == default_memory_dir:
+                discovered = discover_services(receipts_dirs=own_roots)
+            elif own_roots:
+                discovered = discover_services(
+                    receipts_dirs=own_roots,
+                    registry=self_memory_dir / "_isolated_no_service_registry",
+                    process_roots=[],
+                )
+            else:
+                return []
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            return []
+
+        self_port = self.config.get("port")
+        candidates = []
+        seen_ports = set()
+        for service in discovered.get("services") or ():
+            if (not isinstance(service, dict) or not service.get("jit")
+                    or not service.get("alive") or not service.get("argv_match")
+                    or service.get("model_state") != "loaded"):
+                continue
+            port = service.get("port")
+            if type(port) is not int or not 1 <= port <= 65535 or port in seen_ports:
+                continue
+            if self_port is not None and port == self_port:
+                continue
+            if self_port is None and service.get("pid") == os.getpid():
+                continue
+            if (service.get("active_requests") or 0) > 0:
+                continue
+            execution = service.get("execution") or {}
+            if (execution.get("active_requests") or 0) > 0 or (execution.get("waiting_requests") or 0) > 0:
+                continue
+            policy = service.get("memory_policy") or {}
+            if policy.get("keep_loaded") is True:
+                continue
+            receipt = service.get("receipt")
+            if not isinstance(receipt, str) or not receipt:
+                continue
+            peer_config_path = Path(receipt).with_name(f"{port}.jit-config.json")
+            try:
+                if self_config_resolved is not None and peer_config_path.resolve() == self_config_resolved:
+                    continue
+                fd = os.open(peer_config_path, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                            or info.st_mode & 0o077 or info.st_size > 65536):
+                        continue
+                    peer_config = json.loads(stream.read(65537))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(peer_config, dict):
+                continue
+            token = peer_config.get("control_token")
+            if not isinstance(token, str) or len(token) < 16:
+                continue
+            try:
+                peer_mem_raw = peer_config.get("memory_state_dir")
+                peer_memory_dir = Path(peer_mem_raw).resolve() if peer_mem_raw else default_memory_dir
+            except OSError:
+                continue
+            if peer_memory_dir != self_memory_dir:
+                continue
+            last_at = service.get("last_activity_at")
+            if not isinstance(last_at, (int, float)):
+                telemetry = service.get("inference_telemetry") or {}
+                last_at = telemetry.get("last_completed_at")
+            sort_time = float(last_at) if isinstance(last_at, (int, float)) else 0.0
+            seen_ports.add(port)
+            candidates.append((sort_time, port, token))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return [(port, token) for _, port, token in candidates]
+
+    @staticmethod
+    def _unload_sibling(port, token, timeout=5):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            body = b"{}"
+            connection.request(
+                "POST",
+                "/_mlx/unload",
+                body=body,
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Authorization": "Bearer " + token,
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body)),
+                    "Connection": "close",
+                },
+            )
+            response = connection.getresponse()
+            response.read(4096)
+            return response.status == 200
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            connection.close()
+
+    def _evict_one_idle_sibling(self):
+        for port, token in self._discover_evictable_siblings():
+            if self._unload_sibling(port, token):
+                return True
+        return False
+
     def _check_memory(self, *, weight_bytes=None):
         with self.condition:
             self.load_blocked_reason = None
@@ -373,13 +627,34 @@ class ModelWorker:
         self.growth_bytes = outcome["growth_bytes"]
         from mlx_agent.memory_policy import model_key
         registry_model_key = model_key(self.config)
-        try:
-            self.memory_reservation = self.memory_registry.reserve(self.memory_token, registry_model_key,
+
+        def reserve_once():
+            return self.memory_registry.reserve(
+                self.memory_token, registry_model_key,
                 outcome["reserve_bytes"], outcome["workspace_bytes"],
-                lambda: math.ceil((self.memory_policy["minimum_headroom_gb"] or 0) * 1e9), self.memory_probe,
-                growth_bytes=outcome["growth_bytes"])
+                lambda: math.ceil((self.memory_policy["minimum_headroom_gb"] or 0) * 1e9),
+                self.memory_probe,
+                growth_bytes=outcome["growth_bytes"],
+            )
+
+        try:
+            self.memory_reservation = reserve_once()
             self.memory_check = self.memory_reservation
-        except MemoryAdmissionError as error:
+            return
+        except MemoryAdmissionError as first_error:
+            error = first_error
+            if error.code in ("insufficient_headroom", "agent_memory_budget_exceeded"):
+                for peer_port, token in self._discover_evictable_siblings():
+                    if not self._unload_sibling(peer_port, token):
+                        continue
+                    try:
+                        self.memory_reservation = reserve_once()
+                        self.memory_check = self.memory_reservation
+                        return
+                    except MemoryAdmissionError as retry_error:
+                        error = retry_error
+                        if error.code not in ("insufficient_headroom", "agent_memory_budget_exceeded"):
+                            break
             self.memory_check = error.details
             self._record_memory_failure('cold_admission', error.code, dict(error.details,
                 workspace_bytes=outcome['workspace_bytes'], growth_bytes=outcome['growth_bytes']))
@@ -414,9 +689,15 @@ class ModelWorker:
         # Readiness alone does not prove that an asynchronous model loader has
         # allocated its weights. Keep cold allocations reserved until output.
         if self.memory_reservation is not None and not self.memory_materialized and not self.memory_transition_blocked:
+            observed = self._observed_worker_bytes()
+            existing = (self.memory_reservation.get("allocation") or {}).get("resident_bytes")
+            resident = observed if observed is not None and (existing is None or observed < existing) else None
             try:
-                self.memory_reservation = self.memory_registry.settle(self.memory_token,
-                    workspace_bytes=self.workspace_bytes + self.growth_bytes)
+                self.memory_reservation = self.memory_registry.settle(
+                    self.memory_token,
+                    resident_bytes=resident,
+                    workspace_bytes=self.workspace_bytes + self.growth_bytes,
+                )
             except MemoryAdmissionError as error:
                 if error.code != "memory_registry_busy":
                     raise GatewayError(503, error.code, str(error)) from error
@@ -425,6 +706,25 @@ class ModelWorker:
                 return
             self.memory_materialized = True
             self.last_error = None
+
+    def _settle_idle_memory(self, activity_revision):
+        """Release idle workspace reservation and refresh settled resident_bytes when active_requests == 0."""
+        if not self.memory_materialized:
+            return
+        allocation = (self.memory_reservation or {}).get("allocation") or {}
+        if allocation.get("reserved_bytes", 0) <= 0:
+            return
+        observed = self._observed_worker_bytes()
+        with self.condition:
+            if (self.activity_revision != activity_revision or self.active_requests
+                    or self.closed or self.model_state != "loaded"):
+                return
+            self.memory_reservation = self.memory_registry.settle(
+                self.memory_token,
+                resident_bytes=observed,
+                workspace_bytes=0,
+            )
+            self.condition.notify_all()
 
     def _reserve_workspace(self, extra_bytes=0):
         try:
@@ -451,16 +751,14 @@ class ModelWorker:
         return None
 
     def _check_resident_memory(self, policy):
+        workspace = self.workspace_bytes + self.growth_bytes if self.memory_materialized else None
         try:
-            budget = self.memory_registry.snapshot().get('agent_budget')
+            reservation = self.memory_registry.admit_resident(self.memory_token, workspace_bytes=workspace)
         except MemoryAdmissionError as error:
             self._record_memory_failure('resident_guard', error.code, error.details)
             raise GatewayError(503, error.code, str(error)) from error
-        if budget is not None and not budget.get('within_budget'):
-            self._record_memory_failure('resident_guard', 'agent_memory_budget_exceeded',
-                dict(budget.get('allocations', {}).get(self.memory_token, {}), agent_budget=budget))
-            raise GatewayError(503, 'agent_memory_budget_exceeded',
-                               'The shared agent memory budget is unavailable or exhausted.')
+        if reservation is not None:
+            self.memory_reservation = reservation
         if not policy.get("unload_under_pressure"):
             return
         # The admission already holds a request lease, so an idle reaper cannot
@@ -527,6 +825,7 @@ class ModelWorker:
             raise
 
     def _start(self):
+        load_started = time.monotonic()
         try:
             if self.strata_children:
                 from mlx_agent.process_tree import remaining
@@ -559,6 +858,12 @@ class ModelWorker:
                 argv = worker_command(argv, self.config["local_path"], descriptor, self.config.get("shared_prefix_cache"))
                 extra["pass_fds"] = (descriptor,)
             environment = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1")
+            if self.config.get("prefix_cache"):
+                # MLX-VLM prefix caching: resident only, bounded by the reviewed budget. Hybrid models
+                # resume from checkpoints; eight keep the last interval boundaries of a growing chat.
+                environment.update(APC_ENABLED="1", APC_DISK_ENABLED="0", APC_NUM_BLOCKS="16384",
+                                   APC_CHECKPOINT_ENTRIES="8",
+                                   APC_MEMORY_MAX_GB=str(self.config["prefix_cache"]["gib"]))
             splash = self.config.get("runtime") == "splash"
             if splash:
                 # Splash execs its server over this worker, so it watches the gateway itself.
@@ -675,11 +980,13 @@ class ModelWorker:
             if self.config.get("runtime") == "strata":
                 from mlx_agent.process_tree import descendants
                 self.strata_children.update(descendants(process.pid))
+            self.inference_telemetry.record_cold_load(time.monotonic() - load_started)
             with self.condition:
                 if self.closed:
                     raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.")
                 self.splash_context_tokens = splash_context_tokens
                 self.model_state = "loaded"
+                self.last_activity_at = time.time()
                 self._persist()
                 self.condition.notify_all()
         except BaseException as error:
@@ -731,14 +1038,25 @@ class ModelWorker:
         with self.condition:
             self.active_requests -= 1
             self.activity_revision += 1
-            if self.active_requests == 0:
+            activity_revision = self.activity_revision
+            became_idle = self.active_requests == 0
+            if became_idle:
                 self.last_activity = self.clock()
-            release = self.active_requests == 0 and self.model_state == "loaded" and releases_after_request(self.memory_policy)
+                self.last_activity_at = time.time()
+            idle_loaded = became_idle and self.model_state == "loaded"
+            queue_busy = self.admission_queue.queued_count > 0 or self.admission_queue.active_count > 0
+            release = idle_loaded and not queue_busy and releases_after_request(self.memory_policy)
+            settle_idle = idle_loaded and not release
             if release:
                 self.model_state = "unloading"
             self.condition.notify_all()
         if release:
             self._finish_unload("request_complete")
+        elif settle_idle:
+            try:
+                self._settle_idle_memory(activity_revision)
+            except MemoryAdmissionError:
+                pass
 
     def connection(self, timeout=120):
         if self.private_endpoint is not None:
@@ -839,15 +1157,20 @@ class ModelWorker:
         self._release_memory()
 
     def unload_if_idle(self):
+        return self._unload_if_idle(pressure_checked=False)
+
+    def _unload_if_idle(self, *, pressure_checked):
         with self.condition:
             self._refresh()
             policy = dict(self.memory_policy)
             budget_reload = self.memory_budget_pending
-            busy = self.closed or self.model_state != "loaded" or self.active_requests or self.cache_control_active
+            busy = (self.closed or self.model_state != "loaded" or self.active_requests
+                    or self.cache_control_active
+                    or self.admission_queue.active_count > 0 or self.admission_queue.queued_count > 0)
             idle_seconds = None if self.last_activity is None else self.clock() - self.last_activity
             reason = release_reason(policy, busy=busy, idle_seconds=idle_seconds,
                                      budget_reload=budget_reload)
-            if reason is None:
+            if reason is None or (reason == "probe" and pressure_checked):
                 return False
             if reason != "probe":
                 self.model_state = "unloading"
@@ -857,6 +1180,8 @@ class ModelWorker:
             available = self.memory_probe()
             with self.condition:
                 if (self.closed or self.model_state != "loaded" or self.active_requests
+                        or self.cache_control_active
+                        or self.admission_queue.active_count > 0 or self.admission_queue.queued_count > 0
                         or self.process is not worker or self.memory_policy != policy
                         or revisions != (self.activity_revision, self.policy_revision)):
                     return False
@@ -867,7 +1192,8 @@ class ModelWorker:
                     return False
                 self.model_state = "unloading"
         try:
-            with ComputeLease("idle-unload:" + self.config.get("model", self.config["local_path"]), self.config.get("compute_state_dir")):
+            with ComputeLease("idle-unload:" + self.config.get("model", self.config["local_path"]),
+                              self.config.get("compute_state_dir"), shared=True):
                 self._finish_unload(reason)
         except ComputeBusy:
             with self.condition:
@@ -892,7 +1218,7 @@ class ModelWorker:
         if budget is None:
             return
         allocation = budget.get('allocations', {}).get(self.memory_token, {})
-        ceiling = allocation.get('execution_bytes')
+        ceiling = allocation.get('execution_bytes') if self.execution_capped else None
         job_breach = ceiling is not None and allocation.get('observed_bytes', 0) > ceiling
         if budget.get('status') == 'unavailable' or not budget.get('within_budget', False) or job_breach:
             with self.condition:
@@ -928,7 +1254,9 @@ class ModelWorker:
             if (self.active_requests or self.cache_control_active or self.execution_unresolved
                     or self.memory_budget_pending or self.worker_launch_pending
                     or self.model_state in ("loading", "unloading")
-                    or self.execution.users or self.execution.waiting):
+                    or self.execution.users or self.execution.waiting
+                    or self.admission_queue.active_count > 0
+                    or self.admission_queue.queued_count > 0):
                 raise GatewayError(409, "model_busy", "Finish active requests before stopping.")
             self.closed = True
             self.shutdown_requested = True
@@ -938,7 +1266,9 @@ class ModelWorker:
         with self.condition:
             if self.closed:
                 raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.")
-            if self.active_requests or self.cache_control_active or self.model_state == "unloading":
+            if (self.active_requests or self.cache_control_active or self.model_state == "unloading"
+                    or self.admission_queue.active_count > 0
+                    or self.admission_queue.queued_count > 0):
                 raise GatewayError(409, "model_busy", "Finish active requests before unloading.")
             self.model_state = "unloading"
         self._finish_unload("manual")
@@ -964,6 +1294,7 @@ class ModelWorker:
     def close(self):
         with self.condition:
             self.shutdown_requested = True
+        self.admission_queue.close()
         self._halt()
         self.execution.close()
         with self.condition:
@@ -981,6 +1312,7 @@ class ModelWorker:
 class GatewayServer(ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
+    request_queue_size = 64
 
     def __init__(self, address, config):
         self.relay_limits = RelayLimits.from_environment()
@@ -989,7 +1321,8 @@ class GatewayServer(ThreadingHTTPServer):
             validate_digest(config["api_key_sha256"])
         self.controller = ModelWorker(config)
         self.config = config
-        self.slots = threading.BoundedSemaphore(MAX_REQUESTS + 4)
+        slot_budget = max(MAX_REQUESTS, self.controller.admission_queue.max_active + self.controller.admission_queue.max_queued) + 16
+        self.slots = threading.BoundedSemaphore(slot_budget)
         self.responses = collections.OrderedDict()
         self.responses_lock = threading.Lock()
         self.end_text = chat_completions.end_of_sequence(config["local_path"])
@@ -1089,25 +1422,29 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if not authorized_headers(self.headers, digest):
                 raise GatewayError(401, "access_denied", "Inference authorization required.")
 
-    def _json(self, status, value):
+    def _json(self, status, value, headers=None):
         encoded = json.dumps(value).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
+        if headers:
+            for header_name, header_value in headers.items():
+                self.send_header(header_name, str(header_value))
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
         self.wfile.write(encoded)
 
     def _error(self, error):
+        headers = getattr(error, "headers", None)
         if self.path == "/v1/messages":
-            self._json(error.status, error_body(error.status, str(error)))
+            self._json(error.status, error_body(error.status, str(error)), headers=headers)
         elif self.path.startswith("/v1/responses"):
-            self._json(error.status, responses_api.error_body(error.status, error.code, str(error)))
+            self._json(error.status, responses_api.error_body(error.status, error.code, str(error)), headers=headers)
         else:
-            self._json(error.status, {"error": {"code": error.code, "message": str(error)}})
+            self._json(error.status, {"error": {"code": error.code, "message": str(error)}}, headers=headers)
 
     @staticmethod
     def _worker_failure(response):
@@ -1143,7 +1480,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if isinstance(value,dict):
             controller._materialized_memory()
 
-    def _relay(self, response, translate):
+    def _relay(self, response, translate, extra_headers=None):
         """Answer a non-streamed request from the worker's translated chat completion."""
         if response.status != 200:
             raise self._worker_failure(response)
@@ -1160,20 +1497,29 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError, KeyError, IndexError, AttributeError):
             raise GatewayError(502, "invalid_worker_response", "Model worker returned an invalid response.")
         self.server.controller._materialized_memory()
-        self._json(200, value)
+        self._json(200, value, headers=extra_headers)
         self._inference_success = True
         return value
 
-    def _stream(self, response, translator):
+    def _stream(self, response, translator, extra_headers=None, headers_sent=False):
         """Translate the worker's chat-completion chunks into client events as they arrive."""
         if response.status != 200:
+            if headers_sent:
+                failure = self._worker_failure(response)
+                self.wfile.write(b"".join(translator.fail(str(failure))))
+                self.wfile.flush()
+                return
             raise self._worker_failure(response)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
+        if not headers_sent:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            if extra_headers:
+                for header_name, header_value in extra_headers.items():
+                    self.send_header(header_name, str(header_value))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
         self.wfile.write(b"".join(translator.start()))
         finished = False
         try:
@@ -1256,28 +1602,26 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._inference_success = False
         connection = None
         leased = False
+        ticket = None
         response_started = False
+        sse_headers_sent = False
         response = reply = None
         submitted = False
         reply_failed = False
         try:
             self._guard(control=self.path in ("/_mlx/unload", "/_mlx/policy", "/_mlx/cache", "/_mlx/idle-stop"))
-            if self.headers.get("Transfer-Encoding"):
-                raise GatewayError(400, "invalid_body", "Use a bounded Content-Length request.")
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                raise GatewayError(400, "invalid_body", "Invalid Content-Length.")
             limit = MAX_BODY
             if self.server.config.get("private_worker"):
                 from mlx_agent.private_serve import MAX_BODY as PRIVATE_MAX_BODY
                 limit = PRIVATE_MAX_BODY
-            if not 0 <= length <= limit:
-                raise GatewayError(413, "body_too_large", "Request exceeds {} bytes.".format(limit))
             try:
-                body = json.loads(self.rfile.read(length)) if length else {}
+                raw = read_bounded_body(self.headers, self.rfile, limit)
+            except BodyFramingError as error:
+                raise GatewayError(error.status, error.code, str(error)) from None
+            try:
+                body = json.loads(raw) if raw else {}
             except (ValueError, UnicodeError):
-                raise GatewayError(400, "invalid_body", "Expected a JSON object.")
+                raise GatewayError(400, "invalid_body", "Expected a JSON object.") from None
             if not isinstance(body, dict):
                 raise GatewayError(400, "invalid_body", "Expected a JSON object.")
             if self._dispatch_control(body):
@@ -1324,7 +1668,66 @@ class GatewayHandler(BaseHTTPRequestHandler):
             elif runtime == "mlx-vlm" and self.server.tool_parser and body.get("tools"):
                 body.setdefault("tool_parser", self.server.tool_parser)
             body = inference_defaults.apply(body, self.server.controller.request_defaults)
-            self._measurement = self.server.controller.inference_telemetry.begin()
+            queue = self.server.controller.admission_queue
+            try:
+                ticket = self.server.controller.enqueue_inference(
+                    self.headers, body, chat=translated or self.path == "/v1/chat/completions", request_bytes=len(raw))
+            except QueueFullError as error:
+                raise GatewayError(
+                    429,
+                    "queue_full",
+                    str(error),
+                    headers={
+                        "Retry-After": str(error.retry_after_seconds),
+                        "X-MLX-Queue-Position": str(error.depth),
+                        "X-MLX-Estimated-Wait-Ms": str(error.estimated_wait_ms),
+                        "X-MLX-Active-Requests": str(error.active),
+                    },
+                ) from None
+            except QueueClosedError:
+                raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.") from None
+            queue_headers = {
+                "X-MLX-Queue-Position": str(ticket.initial_position),
+                "X-MLX-Estimated-Wait-Ms": str(ticket.initial_estimated_wait_ms),
+                "X-MLX-Active-Requests": str(queue.active_count),
+            }
+            if ticket.state == "queued":
+                if body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    for header_name, header_value in queue_headers.items():
+                        self.send_header(header_name, header_value)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    response_started = True
+                    sse_headers_sent = True
+
+                    def emit_keepalive(pos, _depth, eta_ms, _active):
+                        self.wfile.write(f": mlx-queue pos={pos} eta_ms={eta_ms}\n\n".encode("ascii"))
+                        self.wfile.flush()
+
+                    try:
+                        ticket.wait(
+                            poll_interval=0.05,
+                            cancelled=self._client_gone,
+                            on_wait=emit_keepalive,
+                            keepalive_interval=self.server.controller.queue_keepalive_seconds,
+                        )
+                    except QueueCancelledError:
+                        raise ClientDisconnected() from None
+                    except QueueClosedError:
+                        raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.") from None
+                else:
+                    try:
+                        ticket.wait(poll_interval=0.05, cancelled=self._client_gone)
+                    except QueueCancelledError:
+                        raise ClientDisconnected() from None
+                    except QueueClosedError:
+                        raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.") from None
+            queue_headers["X-MLX-Active-Requests"] = str(queue.active_count)
+            self._measurement = self.server.controller.inference_telemetry.begin(enqueued_at=ticket.enqueued_at)
             port = self.server.controller.acquire(cancelled=self._client_gone)
             self._measurement.mark_ready()
             leased = True
@@ -1342,7 +1745,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 from mlx_agent.private_serve import PRIVATE_PROTOCOL
                 if response.getheader("X-MLX-Agent-Transport") != PRIVATE_PROTOCOL:
                     raise GatewayError(503, "private_protocol_missing", "The private model worker protocol is unavailable.")
-            if translated and response.status != 200:
+            if translated and response.status != 200 and not sse_headers_sent:
                 raise self._worker_failure(response)
 
             def trimmed(value):
@@ -1351,28 +1754,36 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
             if self.path == "/v1/messages" and body.get("stream"):
                 response_started = True
-                self._stream(response, StreamTranslator(requested))
+                self._stream(response, StreamTranslator(requested), extra_headers=queue_headers, headers_sent=sse_headers_sent)
                 return
             if self.path == "/v1/messages":
-                self._relay(response, lambda value: from_chat_response(trimmed(value), requested))
+                self._relay(response, lambda value: from_chat_response(trimmed(value), requested), extra_headers=queue_headers)
                 return
             if self.path == "/v1/responses":
                 if body.get("stream"):
                     response_started = True
                     stream = responses_api.ResponseStream(requested, fields, aliases)
-                    self._stream(response, stream)
+                    self._stream(response, stream, extra_headers=queue_headers, headers_sent=sse_headers_sent)
                     result = stream.response
                 else:
-                    result = self._relay(response, lambda value: responses_api.from_chat_response(trimmed(value), requested, fields, aliases))
+                    result = self._relay(response, lambda value: responses_api.from_chat_response(trimmed(value), requested, fields, aliases), extra_headers=queue_headers)
                 if fields["store"]:
                     self.server.remember(result)
                 return
-            self.send_response(response.status)
-            self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            response_started = True
-            self.close_connection = True
+            if not sse_headers_sent:
+                self.send_response(response.status)
+                self.send_header("Content-Type", response.getheader("Content-Type", "application/json"))
+                for header_name, header_value in queue_headers.items():
+                    self.send_header(header_name, header_value)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                response_started = True
+                self.close_connection = True
+            elif response.status != 200:
+                failure = self._worker_failure(response)
+                self.wfile.write(b"data: " + json.dumps({"error": {"code": failure.code, "message": str(failure)}}).encode() + b"\n\n")
+                self.wfile.flush()
+                return
             if response.status == 200 and body.get("stream") and self.path == "/v1/chat/completions":
                 stream = chat_completions.ChunkStream()
                 finished = False
@@ -1399,7 +1810,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._inference_success = response.status == 200 and (not body.get('stream') or self._measurement.stream_done)
         except GatewayError as error:
             if not self._client_gone():
-                self._error(error)
+                if sse_headers_sent:
+                    try:
+                        self.wfile.write(b"data: " + json.dumps({"error": {"code": error.code, "message": str(error)}}).encode() + b"\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                elif not response_started:
+                    self._error(error)
         except ClientDisconnected:
             pass
         except TimeoutError:
@@ -1436,8 +1854,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     response.close()
                 if connection:
                     connection.close()
-                if leased:
-                    self.server.controller.release()
+                try:
+                    if ticket is not None:
+                        if ticket.state == "queued":
+                            ticket.cancel()
+                        else:
+                            ticket.release(successful=self._inference_success)
+                finally:
+                    if leased:
+                        self.server.controller.release()
 
 
 

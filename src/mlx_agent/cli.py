@@ -714,6 +714,7 @@ def _run_wire(arguments):
 
 
 _BENCH_RUNTIMES = ("ollama", "lmstudio", "mlx_lm", "mlx-vlm", "litellm", "strata", "splash")
+_MLX_LM_BENCH_REPO = "mlx-community/Qwen3-0.6B-4bit"
 
 
 _BENCH_ORIGINS = {"ollama": "http://127.0.0.1:11434", "lmstudio": "http://127.0.0.1:1234",
@@ -758,7 +759,8 @@ def _add_bench_arguments(parser):
         "run",
         help="measure a model already served by a local runtime (never downloads)",
     )
-    run.add_argument("--repo", required=True, help="model identifier exactly as the runtime serves it")
+    run.add_argument("--repo", help="served model ID (mlx_lm defaults to {0}, required for other runtimes)".format(
+        _MLX_LM_BENCH_REPO))
     run.add_argument("--runtime", required=True, choices=_BENCH_RUNTIMES)
     run.add_argument("--role", default="general", choices=DISCOVERY_ROLES)
     run.add_argument("--runs", type=int, default=RUNS_DEFAULT, help="timed runs after one warm-up (1-10)")
@@ -768,8 +770,12 @@ def _add_bench_arguments(parser):
     run.add_argument("--base-url", default=None, help="loopback origin of the runtime (default: its standard port)")
     run.add_argument("--workload", default="chat", choices=WORKLOADS,
                      help="chat, prefix (repeated 16k-token prefix), prefill (32k-token prompts), "
-                          "concurrent (parallel streams) or cold (first request to an unloaded JIT endpoint)")
-    run.add_argument("--concurrency", type=int, default=CONCURRENCY_DEFAULT, help="streams per run for --workload concurrent (2-8)")
+                          "concurrent (parallel streams), replay (multi-turn sessions) or cold (first request to an unloaded JIT endpoint)")
+    run.add_argument("--concurrency", type=int, default=CONCURRENCY_DEFAULT, help="concurrent streams (2-8) or replay sessions (1, 2, 4)")
+    run.add_argument("--seed", type=int, default=42, help="synthetic replay workload seed")
+    run.add_argument("--turns", type=int, default=3, help="conversation turns per replay session (1-8)")
+    run.add_argument("--ttft-budget-ms", type=float, help="required first-token target for replay")
+    run.add_argument("--latency-budget-ms", type=float, help="required total request target for replay")
     run.add_argument("--receipts-dir", default=None, help="serve receipts base of the JIT endpoint for --workload cold")
     run.add_argument("--json", action="store_true")
     aggregate = actions.add_parser(
@@ -828,6 +834,11 @@ def _run_bench(arguments):
                 ))
             return 0
         from .bench import validate_workload
+        repo = arguments.repo
+        if repo is None:
+            if arguments.runtime != "mlx_lm":
+                raise ValueError("--repo is required for {0}".format(arguments.runtime))
+            repo = _MLX_LM_BENCH_REPO
         validate_workload(arguments.workload, arguments.runs, arguments.concurrency)
         if arguments.export and arguments.workload != "chat":
             raise ValueError("--export records the chat workload only")
@@ -835,13 +846,15 @@ def _run_bench(arguments):
         if arguments.workload == "cold":
             _require_unloaded_jit(arguments.base_url or _BENCH_ORIGINS[arguments.runtime], arguments.receipts_dir)
         chip = None
+        ram = None
         try:
             host, _ = HostInventory.inspect(_http_json_get)
+            ram = host.ram_gb
             chip = host.chip
         except Exception:
             chip = None
         measurement = measure_runtime(
-            arguments.repo,
+            repo,
             client,
             runs=arguments.runs,
             gen_tokens=arguments.gen_tokens,
@@ -849,10 +862,14 @@ def _run_bench(arguments):
             chip=chip,
             workload=arguments.workload,
             concurrency=arguments.concurrency,
+            seed=arguments.seed, turns=arguments.turns, ttft_budget_ms=arguments.ttft_budget_ms,
+            latency_budget_ms=arguments.latency_budget_ms, host_ram_gib=ram,
         )
         # Runtime-measured evidence is the chat probe; other workloads are diagnostics.
         evidence = measurement.to_evidence(role=arguments.role).to_dict() if arguments.workload == "chat" else None
         data = {"measurement": measurement.to_dict(), "evidence": evidence}
+        if arguments.base_url:
+            data["base_url"] = arguments.base_url
         if arguments.export:
             from . import __version__
             from .bench import append_export, export_record
@@ -890,6 +907,8 @@ def _run_bench(arguments):
             print("  method:  {0}".format(measurement.measurement_method))
             if arguments.workload != "chat":
                 details = measurement.to_dict()
+                if arguments.workload == "replay":
+                    print("  replay: " + json.dumps(details["replay"], sort_keys=True))
                 for label, key, unit in (("first ttft", "first_ttft_ms", " ms"), ("cached", "cached_tokens", " tokens"),
                                          ("prompt", "prompt_tokens", " tokens"), ("aggregate", "aggregate_end_to_end_toks", " tok/s")):
                     if details.get(key) is not None:
@@ -897,6 +916,9 @@ def _run_bench(arguments):
 
         return 0
     except BenchError as error:
+        if arguments.bench_command == "run" and arguments.repo is None and error.code == "model_not_serving":
+            error = BenchError(error.code, "MLX-LM is not serving {0}.".format(_MLX_LM_BENCH_REPO),
+                               "Pass --repo with a model ID advertised by the runtime.")
         result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation)
     except (TypeError, ValueError) as error:
         result = ResultEnvelope.fail(
@@ -951,9 +973,120 @@ def _run_coding_bench(arguments):
     return 0 if data["quality_passed"] else 1
 
 
-def _add_serve_arguments(parser):
-    from .serve import MAX_TOKENS_DEFAULT
+def _add_serve_launch_arguments(subparser, *, max_tokens_default, include_launchd=True, include_reuse_flag=False):
+    subparser.add_argument("--repo", default=None, help="publisher/model present in the local Hugging Face cache")
+    subparser.add_argument("--path", default=None, help="local model directory to serve instead of a cache repo id")
+    subparser.add_argument("--profile", help="saved serving settings; explicit options override the profile")
+    subparser.add_argument("--runtime", required=True, choices=["auto", "mlx_lm", "mlx-vlm", "strata", "splash", "tasks"])
+    subparser.add_argument("--splash-draft-model", help="local DFlash2 draft directory (default: the family's draft in the Hugging Face cache)")
+    subparser.add_argument("--splash-max-memory-gb", type=float, help="Splash Metal memory ceiling in decimal GB (1–1024); it can only lower Splash's own plan")
+    subparser.add_argument("--splash-max-context", dest="splash_max_context_tokens", type=int, help="Splash context limit in tokens (512–1010000)")
+    _add_splash_tuning_arguments(subparser)
+    subparser.add_argument("--splash-chat-template", help="local Jinja chat template file that replaces the model's own")
+    decoding = subparser.add_mutually_exclusive_group()
+    decoding.add_argument("--strata-speculation", choices=["on", "off"], help="legacy Strata draft-and-verify switch (default: off)")
+    decoding.add_argument("--strata-decoding", choices=["plain", "lookup", "mtp"], help="Strata verified decoding mode; lookup needs no draft weights")
+    subparser.add_argument("--strata-expert-memory-gb", type=float, help="Strata resident expert budget in decimal GB (0.5–64); other experts remain on disk")
+    subparser.add_argument("--strata-context-tokens", type=int, help="Strata context capacity (512–131072 tokens)")
+    subparser.add_argument("--port", type=int, default=None, help="loopback port (defaults per runtime recipe; ephemeral when reusing)")
+    subparser.add_argument("--max-tokens", type=int, default=max_tokens_default)
+    subparser.add_argument("--adapter-path", default=None, help="LoRA adapter directory (mlx_lm only)")
+    subparser.add_argument("--training-receipt", default=None, help="completed LoRA receipt selecting its pinned base and adapter")
+    subparser.add_argument("--thinking", choices=["default", "off"], default="default",
+                           help="off asks the chat template to skip reasoning (mlx_lm, splash); other runtimes report unsupported")
+    subparser.add_argument('--system-prompt', help='default chat system prompt when the client supplies none (--jit)')
+    subparser.add_argument('--default-temperature', type=float, help='temperature when the client omits it (--jit, 0–2)')
+    subparser.add_argument('--default-top-p', type=float, help='top-p when the client omits it (--jit, 0–1)')
+    subparser.add_argument('--default-top-k', type=int, help='top-k when the client omits it (--jit, 0–200)')
+    subparser.add_argument('--default-min-p', type=float, help='min-p when the client omits it (--jit, 0–1)')
+    subparser.add_argument('--default-repetition-penalty', type=float, help='repetition penalty when the client omits it (--jit, 1–2)')
+    subparser.add_argument('--default-presence-penalty', type=float, help='presence penalty when the client omits it (--jit, -2–2)')
+    subparser.add_argument('--default-frequency-penalty', type=float, help='frequency penalty when the client omits it (--jit, -2–2)')
+    subparser.add_argument('--default-seed', type=int, help='seed when the client omits it (--jit, 0–2147483647)')
+    subparser.add_argument("--m5-prefill", action="store_true",
+                           help="opt-in M5 affine Q4 prompt kernel; unsupported hardware/models use native MLX")
+    subparser.add_argument("--prompt-lookup", action="store_true",
+                           help="opt-in code-edit decoding; plain greedy requests run one at a time")
+    subparser.add_argument("--shared-prefix-cache-mib", type=int, help="reuse instruction prefixes within a keyed project endpoint (16–2048 MiB)")
+    scheduling = subparser.add_mutually_exclusive_group()
+    scheduling.add_argument("--serial-prefix-scheduling", action="store_true",
+                            help="serve one request at a time and favor matching queued prefixes (requires --shared-prefix-cache-mib)")
+    scheduling.add_argument("--adaptive-prefix-scheduling", action="store_true",
+                            help="group likely prefix hits with one or two active requests (requires --shared-prefix-cache-mib)")
+    scheduling.add_argument("--auto-prefix-scheduling", action="store_true",
+                            help="wait briefly for repeated prefixes and keep normal parallelism for other prompts (requires --shared-prefix-cache-mib)")
+    scheduling.add_argument("--capacity-prefix-scheduling", action="store_true",
+                            help="group competing prefixes when the shared cache may be too small (requires --shared-prefix-cache-mib)")
+    subparser.add_argument("--prefix-cache-gib", type=int,
+                           help="reuse prompt prefixes across requests on a JIT MLX-VLM endpoint (1–64 GiB resident)")
+    subparser.add_argument("--vision-cache", action="store_true",
+                           help="opt-in bounded Qwen3-VL image feature reuse with MLX-VLM")
+    subparser.add_argument("--ssd-moe-expert-memory-gb", type=float, default=None,
+                           help="SSD-tiered MLX-LM MoE expert cache budget in GB (0.1–4096; requires --runtime mlx_lm and --jit)")
+    subparser.add_argument("--jit", action="store_true", help="keep endpoint reachable; load local weights on inference requests")
+    authentication = subparser.add_mutually_exclusive_group()
+    authentication.add_argument("--api-key-file", help="private API key file for a supervised inference endpoint")
+    authentication.add_argument("--api-key-sha256", help="verification digest for an API key held in a secure credential store")
+    _add_memory_arguments(subparser)
+    if include_reuse_flag:
+        subparser.add_argument(
+            "--reuse-existing",
+            action="store_true",
+            help="reuse a compatible live endpoint or wait for an in-flight launch instead of failing",
+        )
+    if include_launchd:
+        subparser.add_argument("--launchd", action="store_true", help="install a launchd agent plist instead of spawning now")
+        subparser.add_argument("--launchd-dir", default=None, help="launchd target directory (defaults to ~/Library/LaunchAgents)")
+    subparser.add_argument("--confirm", action="store_true", help="authorize this reviewed server launch")
+    subparser.add_argument("--preview-hash", help="hash returned by the separately reviewed serve start preview")
+    subparser.add_argument("--receipts-dir", default=None, help="receipt root (defaults to the current directory)")
+    subparser.add_argument("--hf-cache", default=None, help="Hugging Face cache root for the local-model gate")
+    subparser.add_argument("--json", action="store_true")
+
+
+def _add_serve_key_arguments(actions):
+    key = actions.add_parser("key", help="manage private API key files for model routes and the front door")
+    key_actions = key.add_subparsers(dest="key_command", required=True)
+    for name, help_text in (
+        ("create", "generate a new private key file"),
+        ("import", "save an existing key from piped standard input to a new file"),
+        ("inspect", "check the file and report its verification digest"),
+    ):
+        command = key_actions.add_parser(name, help=help_text)
+        command.add_argument("--api-key-file", required=True, help="path to the private serving key")
+        if name != "create":
+            command.add_argument("--expected-sha256", help="require a match with this existing key digest")
+        command.add_argument("--json", action="store_true")
+
+
+def _add_serve_status_arguments(actions):
+    status = actions.add_parser("status", help="cross-check serve receipts against live processes")
+    status.add_argument("--receipts-dir", default=None)
+    status.add_argument("--json", action="store_true")
+
+
+def _add_serve_discover_arguments(actions):
+    discover = actions.add_parser("discover", help="find engine services across registered and live receipt locations")
+    discover.add_argument("--receipts-dir", action="append", default=[])
+    discover.add_argument("--json", action="store_true")
+
+
+# These commands do not need launch options, runtime probes or the SSD MoE index.
+# Keep the full parser for help, unknown commands and callers inspecting the CLI.
+_SERVE_FOCUSED_PARSERS = {
+    "key": _add_serve_key_arguments,
+    "status": _add_serve_status_arguments,
+    "discover": _add_serve_discover_arguments,
+}
+
+
+def _add_serve_arguments(parser, selected=None):
     actions = parser.add_subparsers(dest="serve_command", required=True)
+    if selected in _SERVE_FOCUSED_PARSERS:
+        _SERVE_FOCUSED_PARSERS[selected](actions)
+        return
+
+    from .serve import MAX_TOKENS_DEFAULT
     tailnet = actions.add_parser("tailnet", help="share an authenticated managed endpoint over Tailscale")
     tailnet_actions = tailnet.add_subparsers(dest="tailnet_command", required=True)
     tailnet_start = tailnet_actions.add_parser("start", help="review and supervise one sharing session")
@@ -970,6 +1103,7 @@ def _add_serve_arguments(parser):
     tailnet_stop = tailnet_actions.add_parser("stop", help="stop the owned share")
     tailnet_stop.add_argument("--expected-share-id")
     tailnet_stop.add_argument("--json", action="store_true")
+    _add_serve_key_arguments(actions)
     service = actions.add_parser("protected-service", help="run an authenticated private-worker gateway in the foreground")
     service.add_argument("--describe", action="store_true")
     service.add_argument("--model")
@@ -977,12 +1111,14 @@ def _add_serve_arguments(parser):
     service.add_argument("--port", type=int)
     service.add_argument("--runtime-executable", default="mlx_lm.server")
     service.add_argument("--max-tokens", type=int, default=8192)
-    front = actions.add_parser("front-door", help="route one authenticated loopback port to discovered model routes by name")
+    front = actions.add_parser("front-door", help="route one loopback port to discovered model routes by name or role")
     front.add_argument("--port", type=int, required=True)
     front_key = front.add_mutually_exclusive_group(required=True)
     front_key.add_argument("--api-key-file")
     front_key.add_argument("--api-key-sha256")
+    front_key.add_argument("--open-loopback", action="store_true", help="allow unauthenticated loopback inference on 127.0.0.1")
     front.add_argument("--receipts-dir", action="append", default=[])
+    front.add_argument("--fleet-file", help="optional endpoint-fleet.json file mapping serving roles to models")
     front.add_argument("--watch-parent", action="store_true")
     front.add_argument("--json", action="store_true")
     private = actions.add_parser("private-worker", help="serve an existing model over a supervisor-owned Unix listener")
@@ -994,48 +1130,13 @@ def _add_serve_arguments(parser):
         "start",
         help="preview, then confirmation-gated launch of a local MLX server",
     )
-    start.add_argument("--repo", default=None, help="publisher/model present in the local Hugging Face cache")
-    start.add_argument("--path", default=None, help="local model directory to serve instead of a cache repo id")
-    start.add_argument("--profile", help="saved serving settings; explicit options override the profile")
-    start.add_argument("--runtime", required=True, choices=["auto", "mlx_lm", "mlx-vlm", "strata", "splash", "tasks"])
-    start.add_argument("--splash-draft-model", help="local DFlash2 draft directory (default: the family's draft in the Hugging Face cache)")
-    start.add_argument("--splash-max-memory-gb", type=float, help="Splash Metal memory ceiling in decimal GB (1–1024); it can only lower Splash's own plan")
-    start.add_argument("--splash-max-context", dest="splash_max_context_tokens", type=int, help="Splash context limit in tokens (512–1010000)")
-    _add_splash_tuning_arguments(start)
-    start.add_argument("--splash-chat-template", help="local Jinja chat template file that replaces the model's own")
-    decoding = start.add_mutually_exclusive_group()
-    decoding.add_argument("--strata-speculation", choices=["on", "off"], help="legacy Strata draft-and-verify switch (default: off)")
-    decoding.add_argument("--strata-decoding", choices=["plain", "lookup", "mtp"], help="Strata verified decoding mode; lookup needs no draft weights")
-    start.add_argument("--strata-expert-memory-gb", type=float, help="Strata resident expert budget in decimal GB (0.5–64); other experts remain on disk")
-    start.add_argument("--strata-context-tokens", type=int, help="Strata context capacity (512–131072 tokens)")
-    start.add_argument("--port", type=int, default=None, help="loopback port (defaults per runtime recipe)")
-    start.add_argument("--max-tokens", type=int, default=MAX_TOKENS_DEFAULT)
-    start.add_argument("--adapter-path", default=None, help="LoRA adapter directory (mlx_lm only)")
-    start.add_argument("--training-receipt", default=None, help="completed LoRA receipt selecting its pinned base and adapter")
-    start.add_argument("--thinking", choices=["default", "off"], default="default",
-                       help="off asks the chat template to skip reasoning (mlx_lm, splash); other runtimes report unsupported")
-    start.add_argument('--system-prompt', help='default chat system prompt when the client supplies none (--jit)')
-    start.add_argument('--default-temperature', type=float, help='temperature when the client omits it (--jit, 0–2)')
-    start.add_argument('--default-top-p', type=float, help='top-p when the client omits it (--jit, 0–1)')
-    start.add_argument("--m5-prefill", action="store_true",
-                       help="opt-in M5 affine Q4 prompt kernel; unsupported hardware/models use native MLX")
-    start.add_argument("--prompt-lookup", action="store_true",
-                       help="opt-in code-edit decoding; plain greedy requests run one at a time")
-    start.add_argument("--shared-prefix-cache-mib", type=int, help="reuse instruction prefixes within a keyed project endpoint (16–2048 MiB)")
-    start.add_argument("--vision-cache", action="store_true",
-                       help="opt-in bounded Qwen2.5-VL and Qwen3-VL image feature reuse with MLX-VLM")
-    start.add_argument("--jit", action="store_true", help="keep endpoint reachable; load local weights on inference requests")
-    authentication = start.add_mutually_exclusive_group()
-    authentication.add_argument("--api-key-file", help="private API key file for a supervised inference endpoint")
-    authentication.add_argument("--api-key-sha256", help="verification digest for an API key held in a secure credential store")
-    _add_memory_arguments(start)
-    start.add_argument("--launchd", action="store_true", help="install a launchd agent plist instead of spawning now")
-    start.add_argument("--launchd-dir", default=None, help="launchd target directory (defaults to ~/Library/LaunchAgents)")
-    start.add_argument("--confirm", action="store_true", help="authorize this reviewed server launch")
-    start.add_argument("--preview-hash", help="hash returned by the separately reviewed serve start preview")
-    start.add_argument("--receipts-dir", default=None, help="receipt root (defaults to the current directory)")
-    start.add_argument("--hf-cache", default=None, help="Hugging Face cache root for the local-model gate")
-    start.add_argument("--json", action="store_true")
+    _add_serve_launch_arguments(start, max_tokens_default=MAX_TOKENS_DEFAULT, include_launchd=True, include_reuse_flag=True)
+    ensure = actions.add_parser(
+        "ensure",
+        help="idempotently reuse a compatible live MLX server or launch one on a free port",
+    )
+    _add_serve_launch_arguments(ensure, max_tokens_default=MAX_TOKENS_DEFAULT, include_launchd=False, include_reuse_flag=False)
+    ensure.set_defaults(launchd=False, launchd_dir=None, reuse_existing=True)
     stop = actions.add_parser("stop", help="stop exactly the server a serve receipt owns")
     stop.add_argument("--port", type=int, required=True)
     stop.add_argument("--receipts-dir", default=None)
@@ -1062,9 +1163,7 @@ def _add_serve_arguments(parser):
     policy.add_argument("--receipts-dir", default=None)
     policy.add_argument("--json", action="store_true")
     _add_memory_arguments(policy, clear_budget=True)
-    status = actions.add_parser("status", help="cross-check serve receipts against live processes")
-    status.add_argument("--receipts-dir", default=None)
-    status.add_argument("--json", action="store_true")
+    _add_serve_status_arguments(actions)
     duplication = actions.add_parser("duplication-policy", help="inspect or update the host model duplication policy")
     selection = duplication.add_mutually_exclusive_group()
     selection.add_argument("--allow-model", action="append", metavar="MODEL")
@@ -1092,12 +1191,15 @@ def _add_serve_arguments(parser):
             action.add_argument("--splash-max-memory-gb", type=float, default=None)
             action.add_argument("--splash-max-context", dest="splash_max_context_tokens", type=int, default=None)
             _add_splash_tuning_arguments(action)
+            action.add_argument("--ssd-moe-expert-memory-gb", type=float, default=None,
+                                help="SSD-tiered MLX-LM MoE expert cache budget in GB (0.1–4096)")
             action.add_argument("--idle-timeout", type=int, default=300)
             action.add_argument("--keep-loaded", action="store_true")
             action.add_argument("--unload-under-pressure", action=argparse.BooleanOptionalAction, default=True)
             action.add_argument("--execution-wait", dest="execution_wait_seconds", type=int, default=None)
             action.add_argument("--release-after-request", action=argparse.BooleanOptionalAction, default=None)
             _add_allocator_cache_arguments(action)
+            _add_admission_arguments(action)
             action.add_argument("--replace", action="store_true")
     workflow = actions.add_parser("workflow", help="manage local serving workflows")
     workflow_actions = workflow.add_subparsers(dest="workflow_command", required=True)
@@ -1119,9 +1221,18 @@ def _add_serve_arguments(parser):
             action.add_argument("--preview-hash", required=True)
         action.add_argument("--receipts-dir", default=None)
         action.add_argument("--json", action="store_true")
-    discover = actions.add_parser("discover", help="find engine services across registered and live receipt locations")
-    discover.add_argument("--receipts-dir", action="append", default=[])
-    discover.add_argument("--json", action="store_true")
+    _add_serve_discover_arguments(actions)
+    from .ssd_moe_cli import add_inspect_ssd_moe_subcommand
+    add_inspect_ssd_moe_subcommand(actions)
+
+
+def _splash_memory_or_off(value):
+    if value == "off":
+        return "off"
+    try:
+        return float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected a decimal GB value or 'off'") from error
 
 
 def _add_splash_tuning_arguments(parser):
@@ -1142,6 +1253,14 @@ def _add_splash_tuning_arguments(parser):
     parser.add_argument("--splash-max-cache-disk-writes-gb", type=float, help="project cache write cap in decimal GB")
     parser.add_argument("--splash-max-cache-disk-gb", type=float,
                         help="SSD prompt cache quota in decimal GB (0 turns the cache off; default: Splash's own)")
+    parser.add_argument("--splash-expert-memory-gb", type=_splash_memory_or_off,
+                        help="RAM store for routed MoE experts in decimal GB (<=4096), or 'off' to load all experts (default: Splash's own)")
+    parser.add_argument("--splash-ple-memory-gb", type=_splash_memory_or_off,
+                        help="RAM row cache for PLE n-gram tables in decimal GB (<=4096), or 'off' to load the whole table (default: Splash's own)")
+    parser.add_argument("--splash-sparse-kv-memory-gb", type=float,
+                        help="RAM cache for SSD-backed block-sparse KV blocks in decimal GB (<=4096; default: Splash's own)")
+    parser.add_argument("--splash-weights", choices=["original", "auto"],
+                        help="how Splash loads model weights: original keeps file precision; auto loads BF16/F16 weights as Q8_0 (default: original)")
 
 
 def _splash_tuning(arguments):
@@ -1159,8 +1278,30 @@ def _add_allocator_cache_arguments(parser):
                         help='reclaim idle resident worker cache; pressure requires --min-headroom-gb')
 
 
+def _page_classes(value):
+    return [page.strip() for page in value.split(",") if page.strip()]
+
+
+def _add_admission_arguments(parser):
+    from .memory_policy import (ADMISSION_BASES, AVAILABLE_PAGES, DEFAULT_AVAILABLE_PAGES, RUNTIME_ALLOWANCE_GB,
+                                STRATA_RUNTIME_ALLOWANCE_GB, WEIGHT_OVERHEAD_RATIO)
+    parser.add_argument("--admission-basis", choices=ADMISSION_BASES, default=None,
+                        help="cold-load size when the runtime has a memory limit: the limit, or the weight "
+                             "estimate bounded by it (default: limit)")
+    parser.add_argument("--weight-overhead", dest="weight_overhead_ratio", type=float, default=None,
+                        help="fraction added to weight bytes in cold-load estimates (0-1; default {})".format(
+                            WEIGHT_OVERHEAD_RATIO))
+    parser.add_argument("--runtime-allowance-gb", type=float, default=None,
+                        help="GB of runtime workspace in cold-load estimates (default {}; Strata {})".format(
+                            RUNTIME_ALLOWANCE_GB, STRATA_RUNTIME_ALLOWANCE_GB))
+    parser.add_argument("--available-pages", type=_page_classes, default=None,
+                        help="macOS vm_stat page classes counted as available, comma-separated from {} "
+                             "(default: {})".format(", ".join(AVAILABLE_PAGES), ",".join(DEFAULT_AVAILABLE_PAGES)))
+
+
 def _add_memory_arguments(parser, clear_budget=False):
     _add_allocator_cache_arguments(parser)
+    _add_admission_arguments(parser)
     budgets = parser.add_mutually_exclusive_group()
     budgets.add_argument("--memory-budget-gb", type=float, default=None,
                         help="Strata model allowance or task job memory cap in GB; default reserve: 2 GB")
@@ -1245,16 +1386,51 @@ def _run_tailnet(arguments):
     return _emit_serve_result(result, arguments.json)
 
 
+def _run_serve_key(arguments):
+    from .inference_auth import validate_digest
+    from .serving_access import create_access_key, read_access_key
+
+    action = arguments.key_command
+    operation = "serve-key-" + action
+    try:
+        path = Path(arguments.api_key_file).absolute()
+        expected = getattr(arguments, "expected_sha256", None)
+        if expected is not None:
+            validate_digest(expected)
+        if action == "inspect":
+            _, digest = read_access_key(path, expected)
+        elif action == "import":
+            source = getattr(sys.stdin, "buffer", None)
+            if source is None:
+                raise ValueError("Pipe the serving key through standard input.")
+            digest = create_access_key(path, source=source, expected_digest=expected)
+        else:
+            digest = create_access_key(path)
+        result = ResultEnvelope.ok(operation, {"api_key_file": str(path), "api_key_sha256": digest})
+    except FileExistsError:
+        result = ResultEnvelope.fail(operation, "key_file_exists", "The key file already exists.",
+                                     "Inspect the existing key or select a new file for rotation.")
+    except OSError:
+        result = ResultEnvelope.fail(operation, "key_file_unavailable", "Cannot access the serving key file.",
+                                     "Check the parent directory, file type and permissions.")
+    except ValueError as error:
+        result = ResultEnvelope.fail(operation, "invalid_access_key", str(error),
+                                     "Check the key source and expected digest.")
+    return _emit_serve_result(result, arguments.json)
+
+
 def _run_serve(arguments):
+    if arguments.serve_command == "key":
+        return _run_serve_key(arguments)
     if arguments.serve_command == "tailnet":
         return _run_tailnet(arguments)
+    if arguments.serve_command == "inspect-ssd-moe":
+        from .ssd_moe_cli import run_inspect_ssd_moe
+        return run_inspect_ssd_moe(arguments)
     from .serve import (
-        ServeError, configure_serve_memory, reclaim_serve_cache, default_model_present, load_recipes, plan_start, resolve_serve_runtime,
-        start_serve, status_serve, stop_serve, unload_serve, wired_port_claim,
+        ServeError, configure_serve_memory, ensure_serve, reclaim_serve_cache, default_model_present, load_recipes, plan_start, resolve_serve_runtime,
+        load_serve_backends, start_serve, status_serve, stop_serve, unload_serve, wired_port_claim,
     )
-    from .model_serving import ModelServingError
-    from .inference_runner import InferenceError
-    from .task_contracts import TaskError
     operation = "serve-{0}".format(arguments.serve_command)
     try:
         if arguments.serve_command == "duplication-policy":
@@ -1290,7 +1466,7 @@ def _run_serve(arguments):
             command = arguments.profile_command
             if command == "save":
                 keys = ("memory_budget_gb", "min_headroom_gb", "strata_context_tokens", "strata_decoding",
-                        "splash_max_memory_gb", "splash_max_context_tokens",
+                        "splash_max_memory_gb", "splash_max_context_tokens", "ssd_moe_expert_memory_gb",
                         "idle_timeout", "keep_loaded", "unload_under_pressure")
                 settings = {key: getattr(arguments, key) for key in keys if getattr(arguments, key) is not None}
                 settings.update(_splash_tuning(arguments))
@@ -1298,7 +1474,9 @@ def _run_serve(arguments):
                 if strata:
                     settings.setdefault("strata_context_tokens", 16384)
                     settings.setdefault("strata_decoding", "plain")
-                for key in ("execution_wait_seconds", "release_after_request", "allocator_cache_limit_mib", "cache_reclaim"):
+                from .memory_policy import ADMISSION_FIELDS
+                for key in ("execution_wait_seconds", "release_after_request", "allocator_cache_limit_mib", "cache_reclaim",
+                            *ADMISSION_FIELDS):
                     if getattr(arguments, key) is not None:
                         settings[key] = getattr(arguments, key)
                 if arguments.clear_allocator_cache_limit:
@@ -1408,8 +1586,10 @@ def _run_serve(arguments):
             raise ServeError("invalid_arguments", "Receipt-bound adapter serving requires supervised startup.",
                              "Use serve start without --launchd.")
         selected_runtime = "mlx_lm" if arguments.training_receipt and arguments.runtime == "auto" else arguments.runtime
+        manifests, registries = load_serve_backends(selected_runtime)
         runtime, executable = resolve_serve_runtime(
-            arguments.repo, arguments.path, selected_runtime, recipes, hf_cache=arguments.hf_cache)
+            arguments.repo, arguments.path, selected_runtime, recipes, hf_cache=arguments.hf_cache,
+            manifests=manifests, registries=registries)
         if arguments.profile and any(key in settings for key in ("strata_context_tokens", "strata_decoding")) and runtime != "strata":
             raise ServeError("invalid_arguments", "Profiles with Strata settings require the Strata runtime.",
                              "Select a prepared Strata model or a profile containing only common settings.")
@@ -1417,8 +1597,18 @@ def _run_serve(arguments):
         if arguments.profile and SPLASH_FIELDS & set(settings) and runtime != "splash":
             raise ServeError("invalid_arguments", "Profiles with Splash settings require the Splash runtime.",
                              "Select the Splash runtime or a profile containing only common settings.")
+        if arguments.profile and "ssd_moe_expert_memory_gb" in settings and runtime != "mlx_lm":
+            raise ServeError("invalid_arguments", "Profiles with SSD-MoE settings require the MLX-LM runtime.",
+                             "Select the MLX-LM runtime or a profile containing only common settings.")
         if arguments.strata_speculation is not None and runtime != "strata":
             raise ServeError("invalid_arguments", "--strata-speculation requires the Strata runtime.", "Select a prepared local Strata profile.")
+        reuse_existing = arguments.serve_command == "ensure" or bool(getattr(arguments, "reuse_existing", False))
+        if arguments.launchd and reuse_existing:
+            raise ServeError(
+                "invalid_arguments",
+                "--reuse-existing cannot be combined with --launchd.",
+                "Use serve start --reuse-existing or serve ensure without --launchd.",
+            )
         plan = plan_start(
             arguments.repo,
             runtime,
@@ -1434,6 +1624,8 @@ def _run_serve(arguments):
             receipts_dir=arguments.receipts_dir,
             hf_cache=arguments.hf_cache,
             runtime_executable=executable,
+            manifests=manifests,
+            registries=registries,
             strata_speculation=arguments.strata_speculation == "on",
             strata_decoding=arguments.strata_decoding,
             strata_expert_memory_gb=arguments.strata_expert_memory_gb,
@@ -1443,15 +1635,28 @@ def _run_serve(arguments):
             system_prompt=arguments.system_prompt,
             default_temperature=arguments.default_temperature,
             default_top_p=arguments.default_top_p,
+            default_top_k=arguments.default_top_k,
+            default_min_p=arguments.default_min_p,
+            default_repetition_penalty=arguments.default_repetition_penalty,
+            default_presence_penalty=arguments.default_presence_penalty,
+            default_frequency_penalty=arguments.default_frequency_penalty,
+            default_seed=arguments.default_seed,
             m5_prefill=arguments.m5_prefill,
             prompt_lookup=arguments.prompt_lookup,
             shared_prefix_cache_mib=arguments.shared_prefix_cache_mib,
+            serial_prefix_scheduling=arguments.serial_prefix_scheduling,
+            adaptive_prefix_scheduling=arguments.adaptive_prefix_scheduling,
+            auto_prefix_scheduling=arguments.auto_prefix_scheduling,
+            capacity_prefix_scheduling=arguments.capacity_prefix_scheduling,
+            prefix_cache_gib=arguments.prefix_cache_gib,
             vision_cache=arguments.vision_cache,
             splash_draft_model=arguments.splash_draft_model,
             splash_max_memory_gb=arguments.splash_max_memory_gb,
             splash_max_context_tokens=arguments.splash_max_context_tokens,
             splash_tuning=_splash_tuning(arguments),
             splash_chat_template=arguments.splash_chat_template,
+            ssd_moe_expert_memory_gb=arguments.ssd_moe_expert_memory_gb,
+            reuse_existing=reuse_existing,
         )
         if arguments.launchd:
             if plan.get("jit"):
@@ -1459,6 +1664,22 @@ def _run_serve(arguments):
                                  "Use the app's endpoint supervisor instead of --launchd.")
             return _run_serve_launchd(arguments, plan, operation)
         if not arguments.confirm:
+            if reuse_existing:
+                outcome = ensure_serve(
+                    plan,
+                    receipts_dir=arguments.receipts_dir,
+                    confirm=False,
+                    hf_cache=arguments.hf_cache,
+                )
+                if outcome["status"] == "reused":
+                    receipt = outcome["receipt"]
+                    served_model = receipt["repo"] or receipt.get("path")
+                    return _emit_serve_result(
+                        ResultEnvelope.ok(operation, outcome), arguments.json,
+                        human="serve reused: {0} on 127.0.0.1:{1} (pid {2})\n  log: {3}".format(
+                            served_model, receipt["port"], receipt["pid"], receipt.get("log_path", "")
+                        ),
+                    )
             result = ResultEnvelope.ok(
                 operation, {"plan": plan, "requires_confirmation": True}
             )
@@ -1469,32 +1690,55 @@ def _run_serve(arguments):
                 print("  argv: {0}".format(" ".join(plan["argv"])))
                 print("  readiness: {0}".format(plan["readiness"]))
                 print("  preview_hash: {0}".format(plan["preview_hash"]))
-                print("Confirmation required: rerun with --confirm --preview-hash PREVIEW_HASH.")
+                if reuse_existing and arguments.port is None:
+                    print("Confirmation required: rerun with --port {0} --confirm --preview-hash PREVIEW_HASH.".format(plan["port"]))
+                else:
+                    print("Confirmation required: rerun with --confirm --preview-hash PREVIEW_HASH.")
             return 2
         wired_claims = wired_port_claim([
             arguments.receipts_dir or str(Path.cwd())
         ])
-        outcome = start_serve(
-            plan,
-            receipts_dir=arguments.receipts_dir,
-            confirm=True,
-            preview_hash=arguments.preview_hash,
-            model_present=default_model_present(arguments.hf_cache),
-            wired_claims=wired_claims,
-            hf_cache=arguments.hf_cache,
-        )
+        if arguments.serve_command == "ensure":
+            outcome = ensure_serve(
+                plan,
+                receipts_dir=arguments.receipts_dir,
+                confirm=True,
+                preview_hash=arguments.preview_hash,
+                model_present=default_model_present(arguments.hf_cache),
+                wired_claims=wired_claims,
+                hf_cache=arguments.hf_cache,
+            )
+        else:
+            outcome = start_serve(
+                plan,
+                receipts_dir=arguments.receipts_dir,
+                confirm=True,
+                preview_hash=arguments.preview_hash,
+                model_present=default_model_present(arguments.hf_cache),
+                wired_claims=wired_claims,
+                hf_cache=arguments.hf_cache,
+                reuse_existing=reuse_existing,
+            )
         receipt = outcome["receipt"]
         served_model = receipt["repo"] or receipt.get("path")
         return _emit_serve_result(
             ResultEnvelope.ok(operation, outcome), arguments.json,
-            human="serve started: {0} on 127.0.0.1:{1} (pid {2})\n  log: {3}".format(
-                served_model, receipt["port"], receipt["pid"], receipt["log_path"]
+            human="serve {0}: {1} on 127.0.0.1:{2} (pid {3})\n  log: {4}".format(
+                outcome["status"], served_model, receipt["port"], receipt["pid"], receipt.get("log_path", "")
             ),
         )
-    except (ServeError, ModelServingError) as error:
-        result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation, data=error.data)
-    except (InferenceError, TaskError) as error:
-        result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation)
+    except RuntimeError as error:
+        # Loading inference backends just to name their exceptions slows every status poll.
+        from .backends import BackendError
+        from .model_serving import ModelServingError
+        from .inference_runner import InferenceError
+        from .task_contracts import TaskError
+        if isinstance(error, (ServeError, ModelServingError)):
+            result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation, data=error.data)
+        elif isinstance(error, (BackendError, InferenceError, TaskError)):
+            result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation)
+        else:
+            raise
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
         result = ResultEnvelope.fail(
             operation,
@@ -2201,6 +2445,7 @@ def _add_convert_arguments(parser):
     separate.add_argument("--rest", default=None, help="new absolute .wav path for the mix minus the stem")
     separate.add_argument("--prompt", default=None,
                           help="the sound to separate, such as drums (text-prompted models such as SAM-Audio)")
+    separate.add_argument("--anchors", help='SAM-Audio time spans in seconds, e.g. [["+",0,0.5],["-",1,2]] (clips up to 10s)')
     separate.add_argument("--timeout", type=int, default=1800, help="seconds before the backend run is stopped")
     separate.add_argument("--json", action="store_true")
     decide = actions.add_parser(
@@ -2238,6 +2483,10 @@ def _add_convert_arguments(parser):
     music.add_argument("--time-signature", type=int, help="beats per bar for ACE-Step models: 2, 3, 4 or 6")
     music.add_argument("--reference", help="absolute audio file whose style ACE-Step models follow")
     music.add_argument("--key", help='musical key for ACE-Step models, such as "F# minor"')
+    music.add_argument("--planner-mode", choices=("auto", "off"), help="ACE-Step planning, prefer a local 4B or skip")
+    music.add_argument("--planner-temp", type=float, help="ACE-Step planner sampling temperature (0..2)")
+    music.add_argument("--guidance", type=float, help="ACE-Step diffusion guidance scale (0..20)")
+    music.add_argument("--shift", type=float, help="ACE-Step diffusion timestep shift (0.1..10)")
     music.add_argument("--keep-caption", action="store_true",
                        help="send the caption to ACE-Step as written instead of the planner's rewrite")
     music.add_argument("--task", choices=("text2music", "cover", "repaint", "complete"), default="text2music",
@@ -2343,7 +2592,7 @@ def _add_convert_arguments(parser):
 
 
 def _run_convert(arguments):
-    from .compute import ComputeBusy
+    from .compute import ComputeBusy, admitted_run
     from .convert import ConvertError, plan_convert, plan_gguf_convert, start_convert, status_convert
     from .decide import plan_decide, run_decide
     from .describe import plan_describe, run_describe
@@ -2358,6 +2607,7 @@ def _run_convert(arguments):
     from .transcribe import plan_transcribe, run_transcribe
     from .video import plan_video, run_video
     from .mesh import plan_mesh, run_mesh
+    from .residency import MemoryAdmissionError
     operation = "convert-{0}".format(arguments.convert_command)
 
     def served_or_local(verb, runner, plan, out):
@@ -2368,8 +2618,7 @@ def _run_convert(arguments):
         if service is not None:
             return served.run(service, kind, parameters, None if out is None else str(Path(out).expanduser()),
                               arguments.timeout)
-        from .compute import guarded_start
-        return guarded_start(verb, runner, plan, timeout=arguments.timeout)
+        return admitted_run(verb, runner, plan, timeout=arguments.timeout)
 
     try:
         if arguments.convert_command == "status":
@@ -2382,8 +2631,7 @@ def _run_convert(arguments):
             if not 1 <= arguments.timeout <= 3600:
                 raise ValueError("--timeout must be 1..3600 seconds")
             plan = plan_transcribe(arguments.path, arguments.audio, language=arguments.language, words=arguments.words)
-            from .compute import guarded_start
-            result = guarded_start("transcribe", run_transcribe, plan, timeout=arguments.timeout)
+            result = admitted_run("transcribe", run_transcribe, plan, timeout=arguments.timeout)
             human = result["text"]
             if arguments.words and not arguments.json:
                 lines = ["{start:.3f}s - {end:.3f}s  {word}".format(**word) for word in result["words"]]
@@ -2394,18 +2642,21 @@ def _run_convert(arguments):
         if arguments.convert_command == "separate":
             if not 1 <= arguments.timeout <= 7200:
                 raise ValueError("--timeout must be 1..7200 seconds")
+            anchors = None
+            if arguments.anchors is not None:
+                anchors = json.loads(arguments.anchors)
+                if anchors is None:
+                    raise ValueError("--anchors must be a JSON array of signed time spans.")
             plan = plan_separate(arguments.path, arguments.audio, arguments.out, rest=arguments.rest,
-                                 prompt=arguments.prompt)
-            from .compute import guarded_start
-            result = guarded_start("separate", run_separate, plan, timeout=arguments.timeout)
+                                 prompt=arguments.prompt, anchors=anchors)
+            result = admitted_run("separate", run_separate, plan, timeout=arguments.timeout)
             return _emit_serve_result(
                 ResultEnvelope.ok(operation, result), arguments.json, human=result["path"],
             )
         if arguments.convert_command == "decide":
             if not 1 <= arguments.timeout <= 3600:
                 raise ValueError("--timeout must be 1..3600 seconds")
-            from .compute import guarded_start
-            result = guarded_start("decide", run_decide, plan_decide(arguments.path, arguments.request), timeout=arguments.timeout)
+            result = admitted_run("decide", run_decide, plan_decide(arguments.path, arguments.request), timeout=arguments.timeout)
             return _emit_serve_result(
                 ResultEnvelope.ok(operation, result), arguments.json, human=json.dumps(result["answers"], indent=2),
             )
@@ -2417,8 +2668,7 @@ def _run_convert(arguments):
                                  images=arguments.image)
             if arguments.image:
                 # Served endpoints take no reference images, so a referenced render runs in its own process.
-                from .compute import guarded_start
-                result = guarded_start("generate", run_generate, plan, timeout=arguments.timeout)
+                result = admitted_run("generate", run_generate, plan, timeout=arguments.timeout)
             else:
                 result = served_or_local("generate", run_generate, plan, arguments.out)
             return _emit_serve_result(ResultEnvelope.ok(operation, result), arguments.json, human=result["path"])
@@ -2431,11 +2681,11 @@ def _run_convert(arguments):
                               key=arguments.key, keep_caption=arguments.keep_caption, task=arguments.task,
                               source=arguments.source, cover_strength=arguments.cover_strength,
                               repaint_start=arguments.repaint_start, repaint_end=arguments.repaint_end,
-                              tracks=arguments.track)
+                              tracks=arguments.track, guidance=arguments.guidance, shift=arguments.shift,
+                              planner_mode=arguments.planner_mode, planner_temp=arguments.planner_temp)
             if arguments.task != "text2music":
                 # Served endpoints take text2music jobs only, so a cover, repaint or complete runs in its own process.
-                from .compute import guarded_start
-                result = guarded_start("music", run_music, plan, timeout=arguments.timeout)
+                result = admitted_run("music", run_music, plan, timeout=arguments.timeout)
             else:
                 result = served_or_local("music", run_music, plan, arguments.out)
             return _emit_serve_result(ResultEnvelope.ok(operation, result), arguments.json, human=result["path"])
@@ -2446,8 +2696,7 @@ def _run_convert(arguments):
                                 duration=arguments.duration, key=arguments.key,
                                 time_signature=arguments.time_signature, language=arguments.language,
                                 temperature=arguments.temperature)
-            from .compute import guarded_start
-            result = guarded_start("compose", run_compose, plan, timeout=arguments.timeout)
+            result = admitted_run("compose", run_compose, plan, timeout=arguments.timeout)
             return _emit_serve_result(ResultEnvelope.ok(operation, result), arguments.json, human=result["caption"])
         if arguments.convert_command == "speak":
             if not 1 <= arguments.timeout <= 7200:
@@ -2464,8 +2713,7 @@ def _run_convert(arguments):
                                  fps=arguments.fps, max_pixels=arguments.max_pixels)
             if plan["input"]["kind"] == "text":
                 # Served endpoints take image and video tasks; a text prompt runs locally.
-                from .compute import guarded_start
-                result = guarded_start("describe", run_describe, plan, timeout=arguments.timeout)
+                result = admitted_run("describe", run_describe, plan, timeout=arguments.timeout)
             else:
                 result = served_or_local("describe", run_describe, plan, None)
             return _emit_serve_result(ResultEnvelope.ok(operation, result), arguments.json, human=result["text"])
@@ -2529,6 +2777,12 @@ def _run_convert(arguments):
                     plan["source"]["kind"], plan["repo"], plan["out"], plan["q_bits"]
                 ))
                 print("  argv: {0}".format(" ".join(plan["argv"])))
+                if isinstance(plan.get("quantization_advisory"), dict):
+                    adv = plan["quantization_advisory"]
+                    if adv.get("message"):
+                        print("  warning: {0}".format(adv["message"]))
+                    if adv.get("recommendation"):
+                        print("  advice: {0}".format(adv["recommendation"]))
                 print("  preview_hash: {0}".format(plan["preview_hash"]))
                 print("Confirmation required: rerun with --confirm --preview-hash PREVIEW_HASH.")
             return 2
@@ -2550,6 +2804,10 @@ def _run_convert(arguments):
         )
     except ComputeBusy as error:
         result = ResultEnvelope.fail(operation, "compute_busy", str(error), "Stop the owning model operation before retrying.")
+    except MemoryAdmissionError as error:
+        result = ResultEnvelope.fail(operation, error.code, str(error),
+                                     "Retry after a running model job finishes or an idle model unloads.",
+                                     data={"memory": error.details})
     except (ConvertError, GGUFError, InferenceError) as error:
         result = ResultEnvelope.fail(operation, error.code, str(error), error.remediation)
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
@@ -2677,6 +2935,7 @@ def _add_lora_arguments(parser):
     inspect.add_argument("--repo", default=None)
     inspect.add_argument("--data", default=None)
     inspect.add_argument("--batch-size", type=int, default=BATCH_DEFAULT)
+    inspect.add_argument("--mask-prompt", action="store_true", help="check that only the answer can be used for training loss")
     inspect.add_argument("--hf-cache", default=None)
     inspect.add_argument("--json", action="store_true")
     start = actions.add_parser(
@@ -2687,8 +2946,14 @@ def _add_lora_arguments(parser):
     start.add_argument("--data", required=True, help="dataset directory with train.jsonl")
     start.add_argument("--iters", type=int, default=ITERS_DEFAULT)
     start.add_argument("--batch-size", type=int, default=BATCH_DEFAULT)
+    start.add_argument("--mask-prompt", action="store_true", help="compute loss only on the completion or final assistant answer")
     start.add_argument("--learning-rate", type=float, default=LR_DEFAULT)
     start.add_argument("--num-layers", type=int, default=LAYERS_DEFAULT, help="-1 trains all layers")
+    start.add_argument("--lora-rank", type=int, default=None, help="LoRA rank (1..256)")
+    start.add_argument("--lora-alpha", type=float, default=None, help="LoRA scaling alpha (>0)")
+    start.add_argument("--lora-keys", default=None, help="comma-separated allowlisted LoRA target module names")
+    start.add_argument("--grad-checkpoint", action="store_true", help="enable gradient checkpointing")
+    start.add_argument("--max-seq-length", type=int, default=None, help="maximum sequence length (64..131072)")
     start.add_argument("--out", default=None, help="adapter output directory (default <model>-lora)")
     start.add_argument("--confirm", action="store_true", help="authorize this reviewed training run")
     start.add_argument("--preview-hash", help="hash returned by the separately reviewed lora preview")
@@ -2707,13 +2972,14 @@ def _add_lora_arguments(parser):
 
 def _run_lora(arguments):
     from .compute import ComputeBusy
-    from .lora import LoraError, plan_lora, start_lora, status_lora
+    from .lora import LoraError, plan_lora, require_preview_hash, start_lora, status_lora
     from .serve import default_model_present
     operation = "lora-{0}".format(arguments.lora_command)
     try:
         if arguments.lora_command == "inspect":
             from .lora import inspect_lora
-            report = inspect_lora(arguments.repo, arguments.data, arguments.batch_size, arguments.hf_cache)
+            report = inspect_lora(arguments.repo, arguments.data, arguments.batch_size, arguments.hf_cache,
+                                  mask_prompt=arguments.mask_prompt)
             return _emit_serve_result(ResultEnvelope.ok(operation, report), arguments.json,
                                       human="\n".join("{0}: {1} — {2}".format(item["id"], item["status"], item["message"])
                                                       for item in report["checks"]))
@@ -2736,6 +3002,12 @@ def _run_lora(arguments):
             num_layers=arguments.num_layers,
             out=arguments.out,
             hf_cache=arguments.hf_cache,
+            mask_prompt=arguments.mask_prompt,
+            lora_rank=arguments.lora_rank,
+            lora_alpha=arguments.lora_alpha,
+            lora_keys=arguments.lora_keys,
+            grad_checkpoint=arguments.grad_checkpoint,
+            max_seq_length=arguments.max_seq_length,
         )
         if not arguments.confirm:
             result = ResultEnvelope.ok(
@@ -2752,6 +3024,7 @@ def _run_lora(arguments):
                 print("Confirmation required: rerun with --confirm --preview-hash PREVIEW_HASH.")
             return 2
         from .compute import guarded_start
+        require_preview_hash(plan, arguments.preview_hash)
         outcome = guarded_start('lora', start_lora,
             plan,
             receipts_dir=arguments.receipts_dir,
@@ -2807,6 +3080,7 @@ def _add_fuse_arguments(parser):
     start.add_argument("--repo", required=True, help="publisher/model base present in the local Hugging Face cache")
     start.add_argument("--adapter", required=True, help="completed lora adapter directory")
     start.add_argument("--out", default=None, help="fused output directory (default <model>-fused)")
+    start.add_argument("--dequantize", action="store_true", help="dequantize fused weights instead of re-quantizing")
     start.add_argument("--confirm", action="store_true", help="authorize this reviewed fuse")
     start.add_argument("--preview-hash", help="hash returned by the separately reviewed fuse preview")
     start.add_argument("--receipts-dir", default=None)
@@ -2829,7 +3103,13 @@ def _run_fuse(arguments):
                 ResultEnvelope.ok(operation, {"jobs": entries}), arguments.json,
                 human=_fuse_status_human(entries),
             )
-        plan = plan_fuse(arguments.repo, arguments.adapter, out=arguments.out)
+        plan = plan_fuse(
+            arguments.repo,
+            arguments.adapter,
+            out=arguments.out,
+            hf_cache=arguments.hf_cache,
+            dequantize=arguments.dequantize,
+        )
         if not arguments.confirm:
             result = ResultEnvelope.ok(
                 operation, {"plan": plan, "requires_confirmation": True}
@@ -2937,6 +3217,7 @@ def _installer_registry():
         xdg_config_home=xdg_config_home,
         openclaw_state_dir=_env_path("OPENCLAW_STATE_DIR"),
         hermes_home=_env_path("HERMES_HOME"),
+        pi_agent_dir=_env_path("PI_CODING_AGENT_DIR"),
     )
 
 
@@ -3123,7 +3404,7 @@ def _run_installer(arguments):
         return _installer_result(operation, {}, arguments.json, "error", (
             "plugin_files_unavailable",
             "Provider installation copies the mlx-agent plugin files, which the Python package does not include.",
-            "Run this command from a clone of https://github.com/cavi-ai/mlx-agent, or install through the host's plugin marketplace.",
+            "Run this command from a clone of https://git.cavi-ai.xyz/cavi-ai/mlx-agent, or install through the host's plugin marketplace.",
         ))
     try:
         installer = Installer(_installer_registry(), project_root=arguments.project)
@@ -3184,7 +3465,7 @@ def converter_main(argv=None):
     return _run_convert(parser.parse_args(argv))
 
 
-def build_parser(command=None):
+def build_parser(command=None, *, serve_command=None):
     """Build the parser; given a command name, only that command's arguments are defined."""
     def wanted(name):
         return command is None or command == name
@@ -3208,7 +3489,8 @@ def build_parser(command=None):
          _add_blueprint_arguments),
         ("wire", "render, apply, inspect, or roll back runtime wiring", _add_wire_arguments),
         ("bench", "measure a locally served model without downloading it", _add_bench_arguments),
-        ("serve", "preview and launch a local MLX server (confirmation-gated)", _add_serve_arguments),
+        ("serve", "preview and launch a local MLX server (confirmation-gated)",
+         lambda parser: _add_serve_arguments(parser, serve_command)),
         ("fleet", "render or apply a one-shot per-role router configuration", _add_fleet_arguments),
         ("watch", "snapshot and diff owned models against Hugging Face", _add_watch_arguments),
         ("convert", "preview and quantize a cached model (confirmation-gated)", _add_convert_arguments),
@@ -3262,8 +3544,9 @@ def main(argv=None):
     if raw and raw[0] == "lab":
         from .lab import run
         return run(raw[1:])
-    parser = build_parser(raw[0] if raw and not raw[0].startswith("-") else None)
-    arguments = parser.parse_args(argv)
+    command = raw[0] if raw and not raw[0].startswith("-") else None
+    parser = build_parser(command, serve_command=raw[1] if command == "serve" and len(raw) > 1 else None)
+    arguments = parser.parse_args(raw)
     if arguments.command == "task":
         from .task_cli import run
         return run(arguments)

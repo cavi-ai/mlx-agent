@@ -1,7 +1,7 @@
 ---
 name: mlx-converter
 description: "Inventory local GGUF weights on this Mac, spot duplicates, and run confirmation-gated GGUF to MLX conversions."
-homepage: https://github.com/cavi-ai/mlx-agent
+homepage: https://git.cavi-ai.xyz/cavi-ai/mlx-agent
 license: MIT
 metadata:
   openclaw:

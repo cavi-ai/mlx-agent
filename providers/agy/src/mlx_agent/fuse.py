@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -67,7 +68,66 @@ def validate_adapter(adapter_path):
     return {"adapter_config": True}
 
 
-def plan_fuse(repo, adapter, out=None):
+def _fuse_base_identity(snapshot):
+    from .jit_serve import model_fingerprint
+
+    return {
+        "path": str(snapshot),
+        "revision": snapshot.name,
+        "fingerprint": model_fingerprint(snapshot),
+    }
+
+
+def fused_model_identity(output):
+    """Verify fused model safetensors headers and return immutable content identities."""
+    root = Path(output)
+    try:
+        if root.is_symlink() or not root.is_dir():
+            return None
+        shards = sorted(root.glob("*.safetensors"))
+        if not shards or len(shards) > 256:
+            return None
+        from .training_artifacts import valid_tensor_file
+        shard_names = set()
+        for shard in shards:
+            if not valid_tensor_file(shard):
+                return None
+            shard_names.add(shard.name)
+        config = root / "config.json"
+        if config.exists():
+            if config.is_symlink() or not config.is_file() or config.stat().st_size > 1024 * 1024:
+                return None
+            parsed_config = json.loads(config.read_text(encoding="utf-8"))
+            if not isinstance(parsed_config, dict):
+                return None
+        index_file = root / "model.safetensors.index.json"
+        if index_file.exists():
+            if index_file.is_symlink() or not index_file.is_file() or index_file.stat().st_size > 16 * 1024 * 1024:
+                return None
+            parsed_index = json.loads(index_file.read_text(encoding="utf-8"))
+            if not isinstance(parsed_index, dict):
+                return None
+            weight_map = parsed_index.get("weight_map")
+            if isinstance(weight_map, dict):
+                referenced = set(weight_map.values())
+                if not referenced or not referenced.issubset(shard_names):
+                    return None
+        identities = {}
+        files_to_hash = list(shards)
+        if config.exists():
+            files_to_hash.append(config)
+        for path in files_to_hash:
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            identities[path.name] = {"sha256": digest.hexdigest(), "bytes": path.stat().st_size}
+        return identities
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, UnicodeDecodeError):
+        return None
+
+
+def plan_fuse(repo, adapter, out=None, hf_cache=None, dequantize=False):
     """Validate inputs and render the exact fuse plan; side-effect free."""
     if not isinstance(repo, str) or not _MODEL.fullmatch(repo):
         raise FuseError(
@@ -76,18 +136,30 @@ def plan_fuse(repo, adapter, out=None):
             "Pass --repo as publisher/model exactly as it appears in the Hugging Face cache.",
         )
     validate_adapter(adapter)
+    from .lora import adapter_identity
+    from .convert import cached_snapshot
+
+    dequantize = bool(dequantize)
+    snapshot = cached_snapshot(repo, hf_cache)
+    base = _fuse_base_identity(snapshot) if snapshot else None
     if out is None:
         out = "{0}-fused".format(repo.split("/", 1)[1])
+    argv = [
+        EXECUTABLE,
+        "--model", repo,
+        "--adapter-path", str(adapter),
+        "--save-path", str(out),
+    ]
+    if dequantize:
+        argv.append("--dequantize")
     plan = {
         "repo": repo,
+        "base_identity": base,
         "adapter": str(adapter),
+        "adapter_identity": adapter_identity(adapter),
         "out": str(out),
-        "argv": [
-            EXECUTABLE,
-            "--model", repo,
-            "--adapter-path", str(adapter),
-            "--save-path", str(out),
-        ],
+        "dequantize": dequantize,
+        "argv": argv,
     }
     canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"))
     plan["preview_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -96,12 +168,12 @@ def plan_fuse(repo, adapter, out=None):
 
 def start_fuse(plan, receipts_dir=None, confirm=False, preview_hash=None,
                which=None, model_present=None, spawn=None, now=_utc_now,
-               pid_alive=None):
+               pid_alive=None, *, compute_lease=None):
     """Execute a reviewed fuse plan; the only mutating entry point."""
-    from .serve import _default_spawn, _default_which
+    from .serve import _default_which
+    from .training_runner import launch_training
 
     which = which or _default_which
-    spawn = spawn or _default_spawn
     pid_alive = pid_alive or _pid_alive
     root = receipts_root(receipts_dir, FUSE_RECEIPT_KIND)
 
@@ -148,25 +220,48 @@ def start_fuse(plan, receipts_dir=None, confirm=False, preview_hash=None,
                 "Wait for it to finish (fuse status) before starting another.",
             )
 
+    from .lora import adapter_identity
+    if plan.get("adapter_identity") != adapter_identity(plan["adapter"]):
+        raise FuseError("preview_stale", "Adapter changed after preview.", "Review a fresh fusion plan.")
+    if spawn is None and not plan.get("adapter_identity"):
+        raise FuseError("adapter_invalid", "The adapter weights are missing or invalid.", "Review a completed adapter.")
+    if plan.get("base_identity"):
+        from .jit_serve import model_fingerprint
+
+        if model_fingerprint(plan["base_identity"]["path"]) != plan["base_identity"]["fingerprint"]:
+            raise FuseError(
+                "preview_stale",
+                "Base model changed after preview.",
+                "Re-run fuse start without --confirm and review the fresh plan.",
+            )
+
     root.mkdir(parents=True, exist_ok=True)
-    log_path = root / "{0}-fuse.log".format(plan["repo"].split("/", 1)[1])
-    pid = spawn(plan["argv"], str(log_path))
+    run_id = uuid.uuid4().hex
+    name = "{0}-{1}-fuse".format(plan["repo"].split("/", 1)[1], run_id)
+    log_path = root / (name + ".log")
+    result_path = root / (name + ".result")
+    argv = list(plan["argv"])
+    if plan.get("base_identity"):
+        argv[argv.index("--model") + 1] = plan["base_identity"]["path"]
     receipt = {
         "schema_version": FUSE_RECEIPT_SCHEMA_VERSION,
         "kind": FUSE_RECEIPT_KIND,
+        "run_id": run_id,
+        "runner": "training_runner" if spawn is None else "custom",
+        "base_identity": plan.get("base_identity"),
+        "result_path": str(result_path),
         "repo": plan["repo"],
         "adapter": plan["adapter"],
+        "adapter_identity": plan.get("adapter_identity"),
         "out": plan["out"],
-        "argv": list(plan["argv"]),
-        "pid": pid,
+        "argv": argv,
         "log_path": str(log_path),
         "started_at": now(),
         "preview_hash": plan["preview_hash"],
         "completed_at": None,
         "exit_status": None,
     }
-    _write_receipt(root, receipt, "{0}-fuse.json".format(plan["repo"].split("/", 1)[1]))
-    return {"status": "started", "receipt": receipt}
+    return launch_training(receipt, root, name + ".json", spawn, _write_receipt, compute_lease)
 
 
 def status_fuse(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_command,
@@ -182,6 +277,8 @@ def status_fuse(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comman
             continue
         entry = {
             "receipt": str(path),
+            "run_id": receipt.get("run_id"),
+            "preview_hash": receipt.get("preview_hash"),
             "repo": receipt["repo"],
             "adapter": receipt.get("adapter"),
             "out": receipt["out"],
@@ -191,22 +288,81 @@ def status_fuse(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comman
             "completed_at": receipt.get("completed_at"),
         }
         if receipt.get("completed_at"):
+            if "fused_identity" in receipt:
+                entry["fused_identity"] = receipt.get("fused_identity")
             entry["state"] = receipt.get("exit_status") or "done"
             entries.append(entry)
             continue
         if pid_alive(receipt["pid"]):
             command = pid_command(receipt["pid"])
+            model_token = (
+                receipt["base_identity"]["path"]
+                if isinstance(receipt.get("base_identity"), dict) and receipt["base_identity"].get("path")
+                else receipt["repo"]
+            )
             entry["state"] = "running" if _argv_matches(
-                {"argv": receipt["argv"], "port": None, "repo": receipt["repo"]},
+                {"argv": receipt["argv"], "port": None, "repo": None, "path": model_token},
                 command,
                 require_port=False,
             ) else "unknown"
             entries.append(entry)
             continue
-        exit_status = "done" if Path(receipt["out"]).exists() else "failed"
+
+        result = None
+        result_path_str = receipt.get("result_path")
+        result_exists = False
+        if result_path_str:
+            candidate = Path(result_path_str)
+            try:
+                if candidate.exists() or candidate.is_symlink():
+                    result_exists = True
+                    if not candidate.is_symlink() and candidate.stat().st_size <= 4096:
+                        result = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                result = None
+
+        if receipt.get("runner") == "training_runner" or result_exists:
+            if not isinstance(result, dict) or type(result.get("exit_code")) is not int:
+                if result_exists:
+                    receipt["completed_at"] = now()
+                    receipt["exit_status"] = "failed"
+                    receipt["fused_identity"] = None
+                    _write_receipt(root, receipt, path.name)
+                    entry["state"] = "failed"
+                    entry["completed_at"] = receipt["completed_at"]
+                    entry["fused_identity"] = None
+                else:
+                    entry["state"] = "unknown"
+                entries.append(entry)
+                continue
+            fused = fused_model_identity(receipt["out"]) if result["exit_code"] == 0 else None
+            exit_status = "done" if result["exit_code"] == 0 and fused else "failed"
+            receipt["fused_identity"] = fused
+            receipt["process_exit_code"] = result["exit_code"]
+            receipt["completed_at"] = now()
+            receipt["exit_status"] = exit_status
+            _write_receipt(root, receipt, path.name)
+            entry["fused_identity"] = fused
+            entry["state"] = exit_status
+            entry["completed_at"] = receipt["completed_at"]
+            entries.append(entry)
+            continue
+
+        out_path = Path(receipt["out"])
+        if not out_path.exists():
+            exit_status = "failed"
+            fused = None
+        elif out_path.is_dir() and any(out_path.glob("*.safetensors")):
+            fused = fused_model_identity(out_path)
+            exit_status = "done" if fused else "failed"
+        else:
+            fused = None
+            exit_status = "done"
+        receipt["fused_identity"] = fused
         receipt["completed_at"] = now()
         receipt["exit_status"] = exit_status
         _write_receipt(root, receipt, path.name)
+        entry["fused_identity"] = fused
         entry["state"] = exit_status
         entry["completed_at"] = receipt["completed_at"]
         entries.append(entry)

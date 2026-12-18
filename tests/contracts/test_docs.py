@@ -21,15 +21,14 @@ RELEASE_EVIDENCE_PATH = ROOT / "compatibility" / "release-evidence.json"
 README_PATH = ROOT / "README.md"
 RENDERER_PATH = ROOT / "scripts" / "render_compatibility.py"
 APPLE_SILICON_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "apple-silicon.yml"
-TEST_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "test.yml"
 TOOL_USE_DOC_PATHS = (
     ROOT / "docs" / "mlx-agent" / "source" / "pages" / "reference" / "evidence.md",
     ROOT / "docs" / "guides" / "scout.md",
     ROOT / "docs" / "guides" / "adopt.md",
     ROOT / "docs" / "security.md",
 )
-PROVIDERS = ("claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "agentskills")
-NATIVE_PROVIDERS = ("claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini")
+NATIVE_PROVIDERS = ("claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "pi")
+PROVIDERS = NATIVE_PROVIDERS + ("agentskills",)
 COMMANDS = ("mlx-scout", "mlx-adopt", "mlx-wire", "mlx-bench", "mlx-doctor", "mlx-watch", "mlx-fleet", "mlx-task")
 EVIDENCE_FIELDS = ("schema", "install_round_trip", "native_discovery", "bundle_execution", "model_backed_invocation")
 # Three dotted numbers inside a longer run, such as a loopback address, are not a version.
@@ -56,8 +55,12 @@ class DocumentationContractTests(unittest.TestCase):
                 self.assertIsInstance(entry["last_tested_version"], str)
                 self.assertEqual(["user", "project"], entry["scopes"])
                 self.assertTrue(entry["config_paths"])
-                self.assertEqual(set(COMMANDS), {item["command"] for item in entry["capabilities"].values()})
-                self.assertEqual({"scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"}, set(entry["capabilities"]))
+                if provider_id == "pi":
+                    self.assertEqual("mlx-agent", entry["model_provider"])
+                    self.assertEqual({}, entry["capabilities"])
+                else:
+                    self.assertEqual(set(COMMANDS), {item["command"] for item in entry["capabilities"].values()})
+                    self.assertEqual({"scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"}, set(entry["capabilities"]))
                 self.assertEqual({"status", "date", "summary"}, set(entry["last_smoke_test"]))
                 self.assertEqual(
                     {"id", "status", "date", "environment", "cli_version", "scopes_tested", "native_discovery", "fixture_bundle", "uninstall"},
@@ -104,6 +107,9 @@ class DocumentationContractTests(unittest.TestCase):
                     self.assertIn("mlx-agent {0}".format(command), text)
                 for capability in entry["capabilities"].values():
                     self.assertIn(capability["invocation"], text)
+                if provider_id == "pi":
+                    self.assertIn("/model", text)
+                    self.assertIn(entry["model_provider"], text)
                 self.assertIn("--dry-run", text)
                 self.assertIn("--preview-hash", text)
 
@@ -204,17 +210,7 @@ class DocumentationContractTests(unittest.TestCase):
         ):
             self.assertNotIn(internal_phrase, content)
 
-    def test_pull_requests_use_the_hosted_apple_silicon_runner(self):
-        tests = TEST_WORKFLOW_PATH.read_text(encoding="utf-8")
-        lifecycle = tests.split("\n  contracts-and-install-lifecycle:\n", 1)[1].split("\n  coverage:\n", 1)[0]
-        runners = re.search(r"fromJSON\(github\.event_name == 'pull_request' && '([^']+)' \|\| '([^']+)'\)", lifecycle)
-        self.assertIsNotNone(runners, "expected separate pull request and main runner selections")
-        self.assertIn("macos-latest", json.loads(runners[1]))
-        self.assertNotIn("macos-latest", json.loads(runners[2]))
-        self.assertIn("runs-on: ${{ matrix.os }}", lifecycle)
-        self.assertIn('test "$(uname -m)" = "arm64"', tests)
-        self.assertIn("MLX_AGENT_FIXTURE=tests/fixtures/scout_responses.json", tests)
-        self.assertNotIn("self-hosted", tests)
+    def test_release_live_runtime_health_runs_only_on_release_tags(self):
         workflow = APPLE_SILICON_WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertNotIn("pull_request", workflow)
         release_job = workflow.split("  release-live-runtime-health:", 1)[1]

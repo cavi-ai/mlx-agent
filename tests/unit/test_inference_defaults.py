@@ -33,3 +33,30 @@ class InferenceDefaultsTests(unittest.TestCase):
         self.assertNotIn('system_prompt', result)
         self.assertEqual(len(result['system_prompt_sha256']), 64)
         self.assertEqual(result['temperature'], 0.4)
+
+    def test_extended_sampling_defaults_validate_and_apply(self):
+        configured = defaults.validate(
+            'Be concise.', 0.7, 0.95,
+            top_k=40, min_p=0.05, repetition_penalty=1.1,
+            presence_penalty=0.2, frequency_penalty=-0.1, seed=42,
+        )
+        self.assertEqual(configured['top_k'], 40)
+        self.assertEqual(configured['min_p'], 0.05)
+        self.assertEqual(configured['repetition_penalty'], 1.1)
+        self.assertEqual(configured['presence_penalty'], 0.2)
+        self.assertEqual(configured['frequency_penalty'], -0.1)
+        self.assertEqual(configured['seed'], 42)
+        applied = defaults.apply({'messages': [{'role': 'user', 'content': 'Hi'}], 'top_k': 10}, configured)
+        self.assertEqual(applied['top_k'], 10)
+        self.assertEqual(applied['min_p'], 0.05)
+        self.assertEqual(applied['repetition_penalty'], 1.1)
+        self.assertEqual(applied['seed'], 42)
+        for kwargs in (
+            {'top_k': -1}, {'top_k': 201}, {'top_k': True},
+            {'min_p': -0.1}, {'min_p': 1.1},
+            {'repetition_penalty': 0.9}, {'repetition_penalty': 2.1},
+            {'presence_penalty': -2.1}, {'frequency_penalty': 2.1},
+            {'seed': -1}, {'seed': True},
+        ):
+            with self.assertRaises(ValueError):
+                defaults.validate(**kwargs)

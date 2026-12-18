@@ -35,12 +35,16 @@ PYTHONPATH=src .venv/bin/python scripts/validate_release_version.py
 git diff --check
 ```
 
-CI also compiles core Python sources, excluding the optional `_lab` engine,
-and tests on Linux with Python 3.11 and 3.12 and on Apple Silicon macOS with
-Python 3.12, which also runs discovery from recorded provider responses. The separate optional
-engine job uses Python 3.12 and its own dependency/test setup. See
-[Experiments and training](../lifecycle/laboratory.md). Fixture tests establish contracts; they do
-not establish model behavior on a real host.
+To regenerate one adapter, run `python3 scripts/generate_adapters.py --provider codex`.
+Repeat `--provider` to include more adapters. Add `--check` to report drift without
+writing files. Both commands leave unselected adapters alone, including the
+Claude and Codex files that share the root inventory. Omit `--provider` to check
+or regenerate all adapters.
+
+Pull request CI compiles the core Python sources and runs tests on Apple Silicon
+with Python 3.12. The manual **Experiment regressions** workflow covers the
+optional `_lab` engine. See [Experiments and training](../lifecycle/laboratory.md).
+Fixture tests check contracts. Measuring model behavior requires a live runtime.
 
 The opt-in release live smoke automatically selects only direct local Ollama,
 LM Studio, or `mlx_lm` backends. LiteLLM is excluded from automatic live selection
@@ -49,7 +53,7 @@ a live check only after establishing that the selected route stays local.
 
 ## MCP regression gate
 
-With [MCP Eval](https://github.com/cavi-ai/mcp-eval) 0.8.0 installed, run the
+With [MCP Eval](https://git.cavi-ai.xyz/cavi-ai/mcp-eval) 0.8.0 installed, run the
 same manifest used by CI against the stdio server:
 
 ```bash

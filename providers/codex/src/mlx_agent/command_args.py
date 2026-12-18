@@ -24,7 +24,7 @@ class CommandArgumentError(ValueError):
 _RUNTIMES = {"ollama", "lmstudio", "mlx_lm", "mlx-vlm", "litellm"}
 _WIRE_TARGETS = _RUNTIMES | {"openclaw"}
 _BENCH_RUNTIMES = _RUNTIMES | {"strata", "splash"}
-_BENCH_WORKLOADS = {"chat", "prefix", "prefill", "concurrent", "cold"}
+_BENCH_WORKLOADS = {"chat", "prefix", "prefill", "concurrent", "cold", "replay"}
 _ROLES = {role for role, _keywords, _label in ROLES}
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,191}$")
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}$")
@@ -256,7 +256,8 @@ def _parse_bench(tokens):
     if tokens[0] == "coding":
         return _parse_bench_coding(tokens)
     argv, index = ["bench", "run"], 1
-    seen = set()
+    replay = any(pair == ("--workload", "replay") for pair in zip(tokens, tokens[1:]))
+    seen = {}
     values = {
         "--repo": (lambda value: _model(value), "repo"),
         "--runtime": (lambda value: value if value in _BENCH_RUNTIMES else None, "runtime"),
@@ -267,7 +268,11 @@ def _parse_bench(tokens):
         "--export": (lambda value: _path(value, "export"), "export"),
         "--base-url": (_endpoint, "base-url"),
         "--workload": (lambda value: value if value in _BENCH_WORKLOADS else None, "workload"),
-        "--concurrency": (lambda value: _integer(value, "concurrency", 2, 8), "concurrency"),
+        "--concurrency": (lambda value: _integer(value, "concurrency", 1 if replay else 2, 8), "concurrency"),
+        "--turns": (lambda value: _integer(value, "turns", 1, 8), "turns"),
+        "--seed": (lambda value: _integer(value, "seed", 0, 2147483647), "seed"),
+        "--ttft-budget-ms": (lambda value: _decimal(value, "ttft-budget-ms", 1, 600000), "ttft-budget-ms"),
+        "--latency-budget-ms": (lambda value: _decimal(value, "latency-budget-ms", 1, 600000), "latency-budget-ms"),
         "--receipts-dir": (lambda value: _path(value, "receipts-dir"), "receipts-dir"),
     }
     while index < len(tokens):
@@ -275,7 +280,7 @@ def _parse_bench(tokens):
         if flag == "--json":
             if flag in seen:
                 raise CommandArgumentError("duplicate flag: --json")
-            seen.add(flag)
+            seen[flag] = True
             argv.append(flag)
             index += 1
         elif flag in values:
@@ -284,14 +289,15 @@ def _parse_bench(tokens):
             value = values[flag][0](_value(tokens, index, flag))
             if value is None:
                 raise CommandArgumentError("invalid {0} value".format(values[flag][1]))
-            seen.add(flag)
+            seen[flag] = value
             argv.extend([flag, value])
             index += 2
         else:
             raise CommandArgumentError("unsupported Bench argument: {0}".format(flag))
-    for required in ("--repo", "--runtime"):
-        if required not in seen:
-            raise CommandArgumentError("Bench run requires {0}".format(required))
+    if "--runtime" not in seen:
+        raise CommandArgumentError("Bench run requires --runtime")
+    if "--repo" not in seen and seen["--runtime"] != "mlx_lm":
+        raise CommandArgumentError("Bench run requires --repo")
     return argv
 
 

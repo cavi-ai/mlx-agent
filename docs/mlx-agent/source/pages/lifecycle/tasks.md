@@ -8,7 +8,16 @@ CLI and MCP clients use the same task IDs and storage. Existing synchronous
 `convert decide` and `convert music` commands remain available.
 
 Tasks require an existing compatible local model and its installed backend.
-They do not download weights or install a runtime. Inspect supported kinds with:
+For classification, text embeddings, transcription and speech synthesis, the
+planner only inspects installed packages that support the requested task.
+It checks again before execution so a queued job can detect backend changes.
+Embedding models must be supported by the MLX Embeddings runner.
+
+When a conversion command can reuse a task endpoint, it checks the local
+receipt, running process, model path and advertised tasks. It does not poll
+every gateway for status. Use `serve discover` to inspect live gateway state.
+
+Tasks do not download weights or install a runtime. Inspect supported kinds with:
 
 ```bash
 python3 scripts/mlx-agent task capabilities --json
@@ -76,7 +85,9 @@ seconds, steps are 1–30, and seed is an unsigned 32-bit integer. Caption and
 lyrics limits are 2,000 and 10,000 characters. Requests are limited to 1 MiB.
 
 Speech tasks use `task-request/2`. Transcription accepts an absolute WAV, FLAC
-or MP3 path and an optional lowercase language code. The engine copies the
+or MP3 path, an optional lowercase language code and optional `words`; with
+`"words": true` the `transcribe/1` result adds each word's start and end time
+(Whisper models). The engine copies the
 audio into private task storage before accepting the task; later execution
 uses and verifies that snapshot even if the original file changes or disappears.
 
@@ -175,17 +186,29 @@ video stream and report a positive duration before the task publishes
 python3 scripts/mlx-agent task start --request /absolute/request.json --json
 python3 scripts/mlx-agent task status --id TASK_UUID --json
 python3 scripts/mlx-agent task list --limit 20 --json
+python3 scripts/mlx-agent task list --active --limit 20 --json
 python3 scripts/mlx-agent task result --id TASK_UUID --json
 python3 scripts/mlx-agent task cancel --id TASK_UUID --json
 python3 scripts/mlx-agent task verify-model --id TASK_UUID --json
 ```
 
 Replace `TASK_UUID` with the returned `data.task.id`. Start captures the request
-privately before returning. The task supervisor uses the existing host compute
-lease: busy compute becomes a retained, actionable failure; tasks do not queue.
+privately before returning. The task supervisor reserves the model's memory
+estimate and holds a shared host compute lease, so tasks run beside other model
+jobs that fit. An exclusive host owner or an estimate that does not fit becomes
+a retained, actionable failure; tasks do not queue.
 Status and history never launch inference. History is newest first, accepts a
 limit of 1–100, and reports `has_more` when additional records exceed the limit
-or response size bound.
+or response size bound. `list --active` applies both limits after filtering
+for saved `starting` and `running` states. Use `status` to reconcile a task's
+current state.
+
+For a running, one-off Qwen-Image 2.1 task, `status --json` can include a
+`data.progress` object with schema `task-progress/1`, `phase` (`generating`
+or `finalizing`), `completed_steps`, `total_steps`, and monotonic
+`elapsed_seconds` since generation began. Progress starts with the denoising
+loop. Finalizing begins when denoising finishes and can include image decoding,
+saving and artifact checks. The task state still determines the outcome.
 
 ## State, cancellation and results
 
@@ -198,7 +221,7 @@ unrelated process. A lost supervisor is reported as interrupted; unresolved
 execution continues to block host compute. Inspect that error before retrying.
 
 Results preserve the underlying `decide/1`, `music/1`, `transcribe/1`,
-`speak/1`, `generate/1`, `video/1` or `describe/1` metadata. Classification
+`separate/1`, `speak/1`, `generate/1`, `video/1` or `describe/1` metadata. Classification
 answers and media descriptions are model judgments. Successful music and
 speech synthesis confirm an output WAV; image generation confirms a fully
 decodable PNG; video generation confirms a decodable MP4 video stream with
@@ -316,6 +339,32 @@ The task needs the installed `sam2` backend. The engine publishes an owned
 image size, 255 inside the selection and 0 outside. The result also reports the
 input image digest, the image dimensions, the threshold and the model's IoU
 score.
+
+## Separate audio
+
+Use `task-request/2` with kind `source_separation`, a local source-separation
+model (Mel-Band-RoFormer for vocals, SAM-Audio for a prompted sound) and an
+absolute `audio_path`. Optional `part` is `stem` (default: the vocals or the
+prompted sound) or `rest` (everything else); SAM-Audio needs a `prompt` such as
+`drums`, and Mel-Band-RoFormer takes none.
+
+For a SAM-Audio excerpt up to 10 seconds, include
+`"anchors": [["+",0.5,0.85],["-",1.0,1.35]]` alongside `prompt` in
+`parameters`. The same [time span rules](local-inference.md) apply when
+selecting either the stem or the remainder.
+
+```json
+{
+  "schema": "task-request/2",
+  "kind": "source_separation",
+  "model_path": "/absolute/local/separation-model",
+  "parameters": {"audio_path": "/absolute/mix.wav", "part": "rest"}
+}
+```
+
+The task needs the installed `mlx-audio` backend. The engine publishes the
+requested part as an owned `output.wav` artifact with the `separate/1` result;
+`part` in the result names it. Run one task per part.
 
 ## Task storage
 

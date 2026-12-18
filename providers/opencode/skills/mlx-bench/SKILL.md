@@ -2,6 +2,8 @@
 name: "mlx-bench"
 description: "Measure a locally served MLX model without downloading it."
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX Bench

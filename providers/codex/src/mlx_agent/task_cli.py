@@ -2,8 +2,10 @@
 
 from pathlib import Path
 
+from . import task_kinds
 from .contracts import ErrorDetail, ResultEnvelope
 from .task_contracts import TaskError, capabilities, encoded
+from .task_progress import PROGRESS_NAME, read_progress
 from .task_runtime import cancel_task, start_task, task_result, task_status, verify_task_model
 from .task_store import TaskStore
 from .wiring import redact_secrets
@@ -40,6 +42,7 @@ def add_arguments(parser):
             action.add_argument("--bytes", type=int, required=True, help="submission high-water mark; zero disables it")
         elif command == "list":
             action.add_argument("--limit", type=int, default=20, help="maximum recent records, 1..100 (default: 20)")
+            action.add_argument("--active", action="store_true", help="list only starting and running tasks")
         elif command == "capabilities":
             action.add_argument("--model-path", type=Path, help="inspect optional model-specific settings without loading weights")
 
@@ -71,6 +74,8 @@ def _bounded(envelope):
     if len(encoded(payload)) > MAX_RESPONSE_BYTES and payload["data"].get("inline"):
         payload["data"]["inline"] = False
         payload["data"]["result"] = None
+    if "progress" in payload["data"] and len(encoded(payload)) > MAX_RESPONSE_BYTES:
+        payload["data"].pop("progress", None)
     if len(encoded(payload)) > MAX_RESPONSE_BYTES:
         raise TaskError("task_response_too_large", "Task metadata exceeds the response size limit.", "Inspect the private task store and preserve its records.")
     return payload
@@ -93,7 +98,7 @@ def run(arguments):
         elif action == "verify-model":
             data = verify_task_model(arguments.id, store.root)
         elif action == "list":
-            data = store.list_page(arguments.limit)
+            data = store.list_page(arguments.limit, kinds=tuple(task_kinds.KINDS), active=arguments.active)
             data["tasks"] = [summary(record) for record in data["tasks"]]
         elif action == "result":
             data = task_result(arguments.id, store.root)
@@ -105,6 +110,13 @@ def run(arguments):
             if action == "status":
                 from .task_storage import expiry_status
                 data["media_expiration"] = expiry_status(store, record["id"])
+                if record["state"] == "running" and record["kind"] == "image_generation" and record["identity"]["backend"] == "mflux":
+                    try:
+                        progress = read_progress(store.artifact_path(record["id"], PROGRESS_NAME))
+                    except TaskError:
+                        progress = None
+                    if progress is not None:
+                        data["progress"] = progress
         envelope = ResultEnvelope.ok(operation, data)
         if action == "start" and data["task"]["state"] == "failed":
             error = data["task"]["error"]

@@ -10,6 +10,7 @@ only processes that it started itself, verified against their receipts.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -22,12 +23,14 @@ import secrets
 import time
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .identity_pass import recheck_bound_identity
 from .model_doctor import scan_wired_configs
+from .process_table import group as live_group
 from .serving_plan import preview_hash, receipt_fields
 from .transactions import _atomic_in_directory, _target_locks
 from .wiring import require_secret_free_config, validate_health_endpoint
@@ -35,7 +38,8 @@ from .wiring import require_secret_free_config, validate_health_endpoint
 
 SERVE_RECEIPT_SCHEMA_VERSION = "1.0"
 SERVE_RECEIPT_KIND = "serve"
-MAX_TOKENS_MIN, MAX_TOKENS_MAX, MAX_TOKENS_DEFAULT = 256, 65536, 8192
+MAX_TOKENS_MIN, MAX_TOKENS_MAX, MAX_TOKENS_DEFAULT = 256, 1_048_576, 8192
+SSD_MOE_EXPERT_MEMORY_GB_MIN, SSD_MOE_EXPERT_MEMORY_GB_MAX = 0.1, 4096.0
 PORT_MIN, PORT_MAX = 1, 65535
 READINESS_DEADLINE_DEFAULT = 60.0
 STOP_DEADLINE_SECONDS = 10.0
@@ -43,6 +47,7 @@ SPLASH_STOP_DEADLINE_SECONDS = 20.0
 MAX_RECEIPTS = 50
 
 _RECIPES_PATH = Path(__file__).resolve().parent / "resources" / "serve-recipes.json"
+_CHAT_BACKENDS = {"mlx_lm": "mlx-lm", "mlx-vlm": "mlx-vlm"}
 
 
 class ServeError(RuntimeError):
@@ -113,14 +118,47 @@ def _local_weight_evidence(path):
         return {}
 
 
+class ServeBackends:
+    """Share installed capabilities across roles in one planning operation."""
+
+    def __init__(self, manifests=None, root=None):
+        self._manifests = manifests
+        self._root = root
+        self._registries = {}
+
+    def for_runtime(self, runtime):
+        from .backends import load_manifests, load_registries
+
+        if self._manifests is None:
+            self._manifests = load_manifests()
+        manifests = self._manifests
+        # Task classification needs every category, including competing chat types.
+        if runtime not in ("auto", "tasks"):
+            backend = _CHAT_BACKENDS.get(runtime)
+            manifests = {backend: manifests[backend]} if backend in manifests else {}
+
+        # Keep successful probes if an unrelated backend fails for another role.
+        for name, manifest in manifests.items():
+            if name not in self._registries:
+                self._registries.update(load_registries({name: manifest}, root=self._root))
+        return manifests, {name: self._registries[name] for name in manifests}
+
+
+def load_serve_backends(runtime="auto"):
+    """Inspect the backends needed for one standalone plan."""
+    return ServeBackends().for_runtime(runtime)
+
+
 def resolve_serve_runtime(repo, path, runtime, recipes, hf_cache=None,
                           manifests=None, registries=None, backend_root=None):
     """Select a declared local loader and its isolated executable; never fetch or import model code."""
-    from .backends import backend_target, choose_backend, load_manifests, load_registries, lookup
+    from .backends import backend_target, choose_backend, load_manifests, lookup
     from .convert import cached_snapshot
 
-    manifests = load_manifests() if manifests is None else manifests
-    registries = load_registries(manifests, root=backend_root) if registries is None else registries
+    if registries is None:
+        manifests, registries = ServeBackends(manifests, backend_root).for_runtime(runtime)
+    elif manifests is None:
+        manifests = load_manifests()
     local = Path(path).expanduser() if path else cached_snapshot(repo, hf_cache) if repo else None
     config = {}
     try:
@@ -170,7 +208,10 @@ def resolve_serve_runtime(repo, path, runtime, recipes, hf_cache=None,
                              "Install a backend with a vetted model adapter; remote runtime code is never executed.")
         runtime = "mlx_lm" if backend == "mlx-lm" else backend
     else:
-        backend = "mlx-lm" if runtime == "mlx_lm" else runtime
+        backend = _CHAT_BACKENDS.get(runtime, runtime)
+        if runtime in _CHAT_BACKENDS and backend not in manifests:
+            raise ServeError("manifest_invalid", "Missing backend manifest for {0}.".format(backend),
+                             "Restore the backend manifest under resources/backends and preview again.")
         if config.get("model_type") and not any(hit["backend"] == backend for hit in hits):
             raise ServeError("unsupported_runtime", "The selected runtime does not implement this model architecture.",
                              "Review a fresh serve plan with --runtime auto.")
@@ -201,15 +242,18 @@ def _adapter_evidence(path):
     return str(local), identity
 
 
-def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
-               adapter_path=None, path=None, jit=False, receipts_dir=None, hf_cache=None, memory_policy=None,
-               runtime_executable=None, strata_speculation=False, strata_decoding=None,
-               strata_expert_memory_gb=None, strata_context_tokens=None, training_receipt=None, thinking="default",
-               m5_prefill=False, prompt_lookup=False, vision_cache=False, api_key_file=None, api_key_sha256=None,
-               system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
-               splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
-               splash_tuning=None, splash_chat_template=None):
-    """Render the start plan and local file identities without side effects."""
+def valid_ssd_moe_expert_memory_gb(value):
+    return (not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and SSD_MOE_EXPERT_MEMORY_GB_MIN <= value <= SSD_MOE_EXPERT_MEMORY_GB_MAX)
+
+
+def _validate_runtime_options(runtime, *, thinking, jit, splash_tuning, splash_draft_model,
+                              splash_max_memory_gb, splash_max_context_tokens, splash_chat_template,
+                              ssd_moe_expert_memory_gb, shared_prefix_cache_mib, api_key_file,
+                              adapter_path, training_receipt, m5_prefill, prompt_lookup,
+                              vision_cache, system_prompt):
+    """Check runtime-incompatible launch options before resolving files or credentials."""
     splash_tuning = {key: value for key, value in (splash_tuning or {}).items() if value is not None}
     if runtime != "splash" and (splash_draft_model is not None or splash_max_memory_gb is not None
                                 or splash_max_context_tokens is not None or splash_tuning
@@ -218,12 +262,72 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
     if thinking == "off" and "splash_reasoning_effort" in splash_tuning:
         raise ServeError("invalid_arguments", "Splash refuses a reasoning effort together with --thinking off.",
                          "Use --splash-reasoning-effort none instead of --thinking off.")
+    if ssd_moe_expert_memory_gb is not None:
+        if not valid_ssd_moe_expert_memory_gb(ssd_moe_expert_memory_gb):
+            raise ServeError(
+                "invalid_arguments",
+                "SSD-MoE expert memory budget must be a finite number between 0.1 and 4096 GB.",
+                "Pass --ssd-moe-expert-memory-gb between 0.1 and 4096.",
+            )
+        if runtime != "mlx_lm":
+            raise ServeError(
+                "invalid_arguments",
+                "SSD-MoE expert tiering requires the MLX-LM runtime.",
+                "Use --runtime mlx_lm (or auto for an MLX-LM model), or omit --ssd-moe-expert-memory-gb.",
+            )
+        if type(jit) is not bool or not jit:
+            raise ServeError(
+                "jit_required",
+                "SSD-MoE expert tiering requires a JIT endpoint.",
+                "Pass --jit with --ssd-moe-expert-memory-gb.",
+            )
+        if (adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup
+                or vision_cache or shared_prefix_cache_mib is not None):
+            raise ServeError(
+                "invalid_arguments",
+                "SSD-MoE expert tiering cannot be combined with adapters, training receipts, M5 prefill, prompt lookup, vision cache, or shared prefix cache.",
+                "Remove conflicting runtime options or omit --ssd-moe-expert-memory-gb.",
+            )
     if shared_prefix_cache_mib is not None:
         if (type(shared_prefix_cache_mib) is not int or not 16 <= shared_prefix_cache_mib <= 2048
                 or runtime != "mlx_lm" or not jit or api_key_file is None or m5_prefill or prompt_lookup
                 or vision_cache or system_prompt is not None or adapter_path is not None or training_receipt is not None):
             raise ServeError("invalid_arguments", "Shared prefixes require a keyed MLX-LM JIT endpoint and a 16–2048 MiB budget.",
                              "Use an API key file and remove incompatible runtime options.")
+    return splash_tuning
+
+
+def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
+               adapter_path=None, path=None, jit=False, receipts_dir=None, hf_cache=None, memory_policy=None,
+               runtime_executable=None, strata_speculation=False, strata_decoding=None,
+               strata_expert_memory_gb=None, strata_context_tokens=None, training_receipt=None, thinking="default",
+               m5_prefill=False, prompt_lookup=False, vision_cache=False, api_key_file=None, api_key_sha256=None,
+               system_prompt=None, default_temperature=None, default_top_p=None, shared_prefix_cache_mib=None,
+               splash_draft_model=None, splash_max_memory_gb=None, splash_max_context_tokens=None,
+               splash_tuning=None, splash_chat_template=None, ssd_moe_expert_memory_gb=None,
+               reuse_existing=False, *, prefix_cache_gib=None, serial_prefix_scheduling=False,
+               adaptive_prefix_scheduling=False, auto_prefix_scheduling=False, capacity_prefix_scheduling=False,
+               default_top_k=None, default_min_p=None, default_repetition_penalty=None,
+               default_presence_penalty=None, default_frequency_penalty=None, default_seed=None,
+               manifests=None, registries=None):
+    """Render the start plan and local file identities without side effects."""
+    prefix_mode = None
+    for mode, enabled in (("serial", serial_prefix_scheduling), ("adaptive", adaptive_prefix_scheduling),
+                          ("auto", auto_prefix_scheduling), ("capacity", capacity_prefix_scheduling)):
+        if type(enabled) is not bool or (enabled and (prefix_mode or shared_prefix_cache_mib is None)):
+            raise ServeError("invalid_arguments",
+                             f"{mode.capitalize()} prefix scheduling requires a shared cache and a single scheduling mode.",
+                             f"Use --{mode}-prefix-scheduling with --shared-prefix-cache-mib and omit other scheduling flags.")
+        if enabled:
+            prefix_mode = mode
+    splash_tuning = _validate_runtime_options(
+        runtime, thinking=thinking, jit=jit, splash_tuning=splash_tuning, splash_draft_model=splash_draft_model,
+        splash_max_memory_gb=splash_max_memory_gb, splash_max_context_tokens=splash_max_context_tokens,
+        splash_chat_template=splash_chat_template, ssd_moe_expert_memory_gb=ssd_moe_expert_memory_gb,
+        shared_prefix_cache_mib=shared_prefix_cache_mib, api_key_file=api_key_file, adapter_path=adapter_path,
+        training_receipt=training_receipt, m5_prefill=m5_prefill, prompt_lookup=prompt_lookup,
+        vision_cache=vision_cache, system_prompt=system_prompt,
+    )
     access = None
     if api_key_file is not None:
         if api_key_sha256 is not None:
@@ -247,14 +351,35 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
     if splash_tuning.get("splash_project_cache") is not None and (not jit or api_key_sha256 is None):
         raise ServeError("invalid_arguments", "A Splash project cache requires a keyed JIT endpoint.",
                          "Use --jit and an API key file or digest.")
+    if prefix_cache_gib is not None and (type(prefix_cache_gib) is not int or not 1 <= prefix_cache_gib <= 64
+                                        or runtime != "mlx-vlm" or not jit):
+        raise ServeError("invalid_arguments", "Prefix caching requires a JIT MLX-VLM endpoint and a 1–64 GiB budget.",
+                         "Use --runtime auto or mlx-vlm with --jit, or omit --prefix-cache-gib.")
+    if port is None and reuse_existing:
+        port = _pick_ephemeral_port()
     if runtime == "tasks":
-        if adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None or strata_context_tokens is not None or thinking != "default" or system_prompt is not None or default_temperature is not None or default_top_p is not None:
+        if (adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache
+                or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None
+                or strata_context_tokens is not None or thinking != "default" or system_prompt is not None
+                or default_temperature is not None or default_top_p is not None
+                or default_top_k is not None or default_min_p is not None
+                or default_repetition_penalty is not None or default_presence_penalty is not None
+                or default_frequency_penalty is not None or default_seed is not None):
             raise ServeError("invalid_arguments", "Task endpoints accept local models and their memory policy.", "Remove chat, adapter and Strata options.")
         from .task_serving import plan_start as plan_task_endpoint
-        return _authenticated_plan(plan_task_endpoint(repo, path, port, receipts_dir, hf_cache, memory_policy), api_key_sha256, access)
+        plan = plan_task_endpoint(repo, path, port, receipts_dir, hf_cache, memory_policy,
+                                  manifests=manifests, registries=registries)
+        return _authenticated_plan(plan, api_key_sha256, access)
     from . import inference_defaults
     try:
-        request_defaults = inference_defaults.validate(system_prompt, default_temperature, default_top_p)
+        request_defaults = inference_defaults.validate(
+            system_prompt, default_temperature, default_top_p,
+            top_k=default_top_k, min_p=default_min_p,
+            repetition_penalty=default_repetition_penalty,
+            presence_penalty=default_presence_penalty,
+            frequency_penalty=default_frequency_penalty,
+            seed=default_seed,
+        )
     except ValueError as error:
         raise ServeError('invalid_arguments', str(error), 'Review the request defaults.') from None
     if request_defaults and (not jit or runtime == 'tasks'):
@@ -433,6 +558,9 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                     str(Path(__file__).with_name("vision_runtime.py").resolve()),
                     "--runtime-executable", values["executable"],
                     "--expected-vision-fingerprint", vision_profile["fingerprint"]] + native_argv[1:]
+    readiness = recipe["readiness"]
+    if has_path:
+        readiness = recipe.get("path_readiness", readiness)
     plan = {
         "repo": repo.strip() if has_repo else None,
         "path": local_path,
@@ -441,7 +569,7 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
         "max_tokens": max_tokens,
         "adapter_path": str(adapter_path) if adapter_path is not None else None,
         "argv": argv,
-        "readiness": recipe["readiness"].format(port=selected_port),
+        "readiness": readiness.format(port=selected_port),
         "bind": "127.0.0.1",
     }
     if shared_prefix_cache_mib is not None:
@@ -450,9 +578,13 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
         try:
             plan['shared_prefix_cache'] = {'mib': shared_prefix_cache_mib,
                                            'runtime': prefix_identity(runtime_python(values['executable']))}
+            if prefix_mode:
+                plan['shared_prefix_cache']['scheduling'] = prefix_mode
         except (OSError, ValueError, subprocess.SubprocessError, KeyError) as error:
             raise ServeError('unsupported_runtime', 'Shared prefixes require the supported MLX-LM build.',
                              'Use the reviewed runtime or omit the shared prefix option.') from error
+    if prefix_cache_gib is not None:
+        plan["prefix_cache"] = {"gib": prefix_cache_gib}
     if contribution is not None:
         contribution.apply_fields(plan)
     elif has_path:
@@ -479,6 +611,93 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
             raise ServeError("model_not_local", "JIT requires existing local model files.",
                              "Select an existing local model directory; serving never downloads weights.")
         local = local.resolve()
+        if ssd_moe_expert_memory_gb is not None:
+            from .ssd_moe_index import (
+                BYTES_PER_GIB,
+                SafeTensorsExpertIndex,
+                SsdMoeIndexError,
+                plan_ssd_moe_budget,
+            )
+            from .ssd_moe_runtime import can_wrap_runtime, identity
+            from .ssd_moe_streamer import DEFAULT_IO_WORKERS
+
+            allow_hf_cache_symlinks = bool(has_repo)
+            try:
+                index = SafeTensorsExpertIndex.from_directory(
+                    str(local),
+                    allow_symlinks=False,
+                    allow_hf_cache_symlinks=allow_hf_cache_symlinks,
+                )
+            except SsdMoeIndexError as error:
+                raise ServeError(
+                    "ssd_moe_index_error",
+                    str(error),
+                    "Point --path or --repo at a valid local SafeTensors MoE checkpoint.",
+                ) from error
+
+            if index.layout == "none" or index.expert_pool_bytes <= 0 or index.total_expert_slots <= 0:
+                raise ServeError(
+                    "ssd_moe_not_moe",
+                    "The selected checkpoint contains no routed MoE expert tensors.",
+                    "Omit --ssd-moe-expert-memory-gb for dense checkpoints, or select a MoE checkpoint.",
+                )
+            if index.additive_expert_bias is not None:
+                raise ServeError(
+                    "ssd_moe_unsupported_checkpoint",
+                    f"SSD-MoE does not support additive expert bias {index.additive_expert_bias!r}.",
+                    "Start the model without --ssd-moe-expert-memory-gb.",
+                )
+
+            expert_memory_gb = float(ssd_moe_expert_memory_gb)
+            expert_memory_bytes = int(round(expert_memory_gb * BYTES_PER_GIB))
+            tier_plan = plan_ssd_moe_budget(
+                index,
+                usable_ram_bytes=index.pinned_dense_bytes + expert_memory_bytes,
+                kv_reserve_bytes=0,
+                safety_headroom_bytes=0,
+            )
+            if tier_plan.tier == "insufficient_ram":
+                raise ServeError(
+                    "insufficient_ram",
+                    tier_plan.reason,
+                    "Increase --ssd-moe-expert-memory-gb so at least one active set of routed experts fits in RAM.",
+                    data={"tier_plan": tier_plan.to_dict()},
+                )
+
+            expert_cache_bytes = min(expert_memory_bytes, index.expert_pool_bytes)
+            # One I/O-sized batch can retain both raw buffers and MLX tensors
+            # alongside cached weights until its expert outputs are evaluated.
+            experts_per_batch = min(DEFAULT_IO_WORKERS, index.num_experts_per_layer)
+            expert_staging_bytes = 2 * experts_per_batch * index.max_expert_bytes
+            profile = dict(identity())
+            profile.update(
+                adapter_enabled=bool(can_wrap_runtime(values["executable"])),
+                runtime_executable=values["executable"],
+                expert_memory_gb=expert_memory_gb,
+                expert_memory_bytes=expert_memory_bytes,
+                pinned_dense_bytes=index.pinned_dense_bytes,
+                expert_pool_bytes=index.expert_pool_bytes,
+                expert_staging_bytes=expert_staging_bytes,
+                estimated_resident_bytes=index.pinned_dense_bytes + expert_cache_bytes + expert_staging_bytes,
+                coverage_ratio=round(tier_plan.coverage_ratio, 6),
+                tier=tier_plan.tier,
+                layout=index.layout,
+                num_layers=index.num_layers,
+                num_experts=index.num_experts_per_layer,
+                allow_hf_cache_symlinks=allow_hf_cache_symlinks,
+            )
+            plan["ssd_moe_profile"] = profile
+            if profile["adapter_enabled"]:
+                argv = (
+                    [
+                        sys.executable,
+                        str(Path(__file__).with_name("ssd_moe_runtime.py").resolve()),
+                        "--expected-ssd-moe-fingerprint", profile["fingerprint"],
+                        "--ssd-moe-expert-memory-bytes", str(profile["expert_memory_bytes"]),
+                    ]
+                    + (["--ssd-moe-allow-hf-cache-symlinks"] if allow_hf_cache_symlinks else [])
+                    + argv[1:]
+                )
         worker = list(argv)
         if contribution is None or not contribution.retarget_worker(worker):
             worker[worker.index("--model") + 1] = str(local)
@@ -533,26 +752,64 @@ def _default_port_free(port):
         probe.close()
 
 
-def _default_spawn(argv, log_path):
+def _pick_ephemeral_port():
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _spawn_child(argv, log_path, *, pass_fds=()):
     with open(log_path, "ab", buffering=0) as handle:
-        process = subprocess.Popen(
+        return subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=True, pass_fds=pass_fds,
             env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
         )
-    # API/MCP callers outlive a CLI invocation: retain and reap each child so
-    # an exited zombie cannot be mistaken for a live serving process.
+
+
+def _stop_failed_child(process):
+    """Only the launcher still holding the child handle can roll back an unrecorded start."""
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=STOP_DEADLINE_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=STOP_DEADLINE_SECONDS)
+
+
+def _reap_in_background(process):
     threading.Thread(target=process.wait, name="mlx-serve-reaper", daemon=True).start()
+
+
+def _default_spawn(argv, log_path, *, pass_fds=()):
+    process = _spawn_child(argv, log_path, pass_fds=pass_fds)
+    try:
+        _reap_in_background(process)
+    except BaseException:
+        _stop_failed_child(process)
+        raise
     return process.pid
 
 
-def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.sleep, child_pid=None, headers=None):
+def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.sleep, child_pid=None, headers=None,
+                       child=None):
+    from .inference_auth import loopback_opener
+
     validate_health_endpoint(url)
+    reports_models = urllib.parse.urlsplit(url).path.rstrip("/") == "/v1/models"
+    request = urllib.request.Request(url, method="GET", headers=headers or {})
+    opener = loopback_opener()
     deadline = clock() + deadline_seconds
-    while clock() < deadline:
+    while (remaining := deadline - clock()) > 0:
+        if child is not None and child.poll() is not None:
+            return False
         if child_pid is not None:
             try:
                 if os.waitpid(child_pid, os.WNOHANG)[0] == child_pid:
@@ -561,19 +818,31 @@ def _default_readiness(url, deadline_seconds, clock=time.monotonic, sleep=time.s
                 if not _pid_alive(child_pid):
                     return False
         try:
-            from .inference_auth import loopback_opener
-            request = urllib.request.Request(url, method="GET", headers=headers or {})
-            opener = loopback_opener()
-            with opener.open(request, timeout=2.0) as response:
+            with opener.open(request, timeout=min(2.0, remaining)) as response:
                 if 200 <= response.status < 400:
-                    return True
-        except (OSError, ValueError, urllib.error.URLError):
+                    if not reports_models:
+                        return True
+                    # A runtime can send HTTP 200 before serializing the model list.
+                    limit = 1_048_576
+                    body = response.read(limit + 1)
+                    if len(body) <= limit:
+                        payload = json.loads(body)
+                        models = payload.get("data") if isinstance(payload, dict) else None
+                        if isinstance(models, list) and any(
+                            isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"].strip()
+                            for model in models
+                        ):
+                            return True
+        except (OSError, ValueError, http.client.HTTPException):
             pass
-        sleep(0.5)
+        if (remaining := deadline - clock()) > 0:
+            sleep(min(0.5, remaining))
     return False
 
 
 def _pid_alive(pid):
+    if type(pid) is not int or not 0 < pid < 2**31:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -585,11 +854,11 @@ def _pid_alive(pid):
     return True
 
 
-def _pid_command(pid):
+def _pid_command(pid, *, timeout=5):
     try:
         result = subprocess.run(
             ["ps", "-p", str(pid), "-o", "command="],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -598,10 +867,10 @@ def _pid_command(pid):
     return result.stdout.strip() or None
 
 
-def _pid_start(pid):
+def _pid_start(pid, *, timeout=2):
     try:
         result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "lstart="],
-                                capture_output=True, text=True, timeout=2, env=dict(os.environ, LC_ALL="C"))
+                                capture_output=True, text=True, timeout=timeout, env=dict(os.environ, LC_ALL="C"))
         return (result.stdout.strip() or None) if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -615,13 +884,13 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
                 which=None, model_present=None, path_present=None, port_free=None,
                 wired_claims=None, spawn=None, readiness=None,
                 readiness_deadline=READINESS_DEADLINE_DEFAULT, now=_utc_now,
-                pid_alive=None, hf_cache=None):
+                pid_alive=None, hf_cache=None, reuse_existing=False,
+                wait_timeout=None, claim_root=None):
     """Execute a reviewed start plan; the only mutating serve entry point."""
     which = which or _default_which
     port_free = port_free or _default_port_free
     spawn = spawn or _default_spawn
     readiness_headers = {}
-    readiness = readiness or (lambda url, deadline: _default_readiness(url, deadline, child_pid=pid if spawn is _default_spawn else None, headers=readiness_headers))
     pid_alive = pid_alive or _pid_alive
     root = receipts_root(receipts_dir)
 
@@ -641,18 +910,29 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
         )
     recheck_bound_identity(plan)
 
-    from .model_serving import acquire, resolve_model, ModelServingError
+    from .model_serving import acquire, ensure_service, resolve_model, ModelServingError
     try:
         selector = plan.get("local_path") or plan.get("splash_model_dir") or plan.get("path") or plan.get("repo")
         model = resolve_model(selector, hf_cache)
-        service = {"port": plan["port"], "runtime": plan["runtime"],
-                   "auth_required": bool(plan.get("api_key_sha256") or plan.get("access_key_file"))}
-        claim = acquire(model, kind="service", service=service)
+        if reuse_existing:
+            timeout = readiness_deadline if wait_timeout is None else wait_timeout
+            ensured = ensure_service(plan, root=claim_root, timeout_seconds=timeout, hf_cache=hf_cache)
+            if ensured["status"] == "reused":
+                return {"status": "reused", "receipt": ensured["receipt"], "endpoint": ensured["endpoint"]}
+            claim = ensured["claim"]
+        else:
+            service = {"port": plan["port"], "runtime": plan["runtime"],
+                       "auth_required": bool(plan.get("api_key_sha256") or plan.get("access_key_file"))}
+            claim = acquire(model, kind="service", service=service, root=claim_root)
     except ModelServingError as error:
         raise ServeError(error.code, str(error), error.remediation, error.data) from error
     except (OSError, ValueError, TypeError, RuntimeError):
         raise ServeError("model_serving_state_unknown", "The local model identity is unavailable.",
                          "Inspect the model and retry with its existing local path.") from None
+    # Keep the process handle until the receipt and ownership record are both published.
+    child = None
+    receipt = None
+    spawning = False
     try:
         if plan["runtime"] == "strata" and not plan.get("jit"):
             from .jit_serve import available_memory_bytes
@@ -742,15 +1022,24 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
             if plan.get("api_key_sha256") is not None:
                 readiness_headers["Authorization"] = "Bearer " + config["control_token"]
         claim.update(state="launching", state_path=str(root.absolute() / "{}.jit-state.json".format(plan["port"])) if plan.get("jit") else None)
-        pid = spawn(plan["argv"], str(log_path))
+        if spawn is _default_spawn:
+            spawning = True
+            child = _spawn_child(plan["argv"], str(log_path))
+            pid = child.pid
+        else:
+            pid = spawn(plan["argv"], str(log_path))
         from .compute import process_birth_identity
         birth = process_birth_identity(pid)
         if not birth:
             raise ServeError("model_serving_state_unknown", "The launched process identity is unavailable.",
                              "Inspect the model service and its owned processes before retrying.")
         claim.update(state="active", pid=pid, birth=birth, pgid=pid, jit=bool(plan.get("jit")))
-        if not readiness(plan["readiness"], plan.get("readiness_deadline", readiness_deadline)):
-            _terminate_pid(pid)
+        limit = plan.get("readiness_deadline", readiness_deadline)
+        ready = (readiness(plan["readiness"], limit) if readiness is not None else
+                 _default_readiness(plan["readiness"], limit, child=child, headers=readiness_headers))
+        if not ready:
+            if child is None:
+                _terminate_pid(pid)
             raise ServeError(
                 "readiness_timeout",
                 "The server did not answer its readiness endpoint in time.",
@@ -759,7 +1048,8 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
         try:
             recheck_bound_identity(plan)
         except ServeError:
-            _terminate_pid(pid)
+            if child is None:
+                _terminate_pid(pid)
             raise
 
         receipt = {
@@ -785,12 +1075,23 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
         with _target_locks([receipt_path], blocking=True):
             _atomic_in_directory(root, receipt_path.name, content, 0o600)
         claim.update(ready=True, receipt_path=str(receipt_path.absolute()))
+        if child is not None:
+            _reap_in_background(child)
         return {"status": "started", "receipt": receipt}
 
     except BaseException as failure:
-        # Only an unstarted reservation can be cancelled without process proof.
         try:
-            claim.cancel_reserved()
+            if child is not None:
+                _stop_failed_child(child)
+                claim.cancel_stopped_launch(child.pid)
+                if receipt is not None:
+                    with _target_locks([receipt_path], blocking=True):
+                        if _read_receipt(receipt_path) == receipt:
+                            receipt_path.unlink()
+            elif spawning and isinstance(failure, OSError):
+                claim.cancel_failed_spawn()
+            else:
+                claim.cancel_reserved()
         except ModelServingError as error:
             raise ServeError(error.code, str(error), error.remediation, error.data) from error
         if isinstance(failure, ModelServingError):
@@ -798,7 +1099,139 @@ def start_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
         raise
 
 
-def _read_receipt(path):
+def ensure_serve(plan, receipts_dir=None, confirm=False, preview_hash=None,
+                 which=None, model_present=None, path_present=None, port_free=None,
+                 wired_claims=None, spawn=None, readiness=None,
+                 readiness_deadline=READINESS_DEADLINE_DEFAULT, now=_utc_now,
+                 pid_alive=None, hf_cache=None, wait_timeout=None, claim_root=None):
+    """Idempotently reuse a compatible live service or start one under single-flight coordination."""
+    if not confirm:
+        from .model_serving import (
+            ModelServingError,
+            find_reusable_claim,
+            live_claims,
+            resolve_model,
+            wait_for_claim_ready,
+        )
+        selector = plan.get("local_path") or plan.get("splash_model_dir") or plan.get("path") or plan.get("repo")
+        try:
+            model = resolve_model(selector, hf_cache)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return {"status": "preview", "plan": plan, "requires_confirmation": True}
+        try:
+            reusable = find_reusable_claim(claim_root, plan, hf_cache=hf_cache)
+            if reusable is not None:
+                return {"status": "reused", "receipt": reusable["receipt"], "endpoint": reusable["endpoint"]}
+            key = hashlib.sha256(model.encode()).hexdigest()
+            if live_claims(claim_root, key):
+                timeout = readiness_deadline if wait_timeout is None else wait_timeout
+                matched = wait_for_claim_ready(claim_root, key, timeout_seconds=timeout, plan=plan, hf_cache=hf_cache)
+                if matched is not None:
+                    return {"status": "reused", "receipt": matched["receipt"], "endpoint": matched["endpoint"]}
+        except ModelServingError as error:
+            raise ServeError(error.code, str(error), error.remediation, error.data) from error
+        return {"status": "preview", "plan": plan, "requires_confirmation": True}
+    return start_serve(
+        plan,
+        receipts_dir=receipts_dir,
+        confirm=confirm,
+        preview_hash=preview_hash,
+        which=which,
+        model_present=model_present,
+        path_present=path_present,
+        port_free=port_free,
+        wired_claims=wired_claims,
+        spawn=spawn,
+        readiness=readiness,
+        readiness_deadline=readiness_deadline,
+        now=now,
+        pid_alive=pid_alive,
+        hf_cache=hf_cache,
+        reuse_existing=True,
+        wait_timeout=wait_timeout,
+        claim_root=claim_root,
+    )
+
+
+def _status_warning(root, errors, message):
+    if errors is not None:
+        warning = {"source": str(root.absolute().parent.parent), "message": message}
+        if warning not in errors:
+            errors.append(warning)
+
+
+def _read_bounded_json_dict(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 1024 * 1024:
+                return None
+            raw = source.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                return None
+            value = json.loads(raw)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _recovered_jit_receipt(root, port_text, *, pid_alive=None, pid_command=None, pid_start=None):
+    """Reconstruct a verified read-only receipt when `<port>.json` is absent but JIT config/state point to a live gateway."""
+    pid_alive = _pid_alive if pid_alive is None else pid_alive
+    pid_command = _pid_command if pid_command is None else pid_command
+    pid_start = _pid_start if pid_start is None else pid_start
+    if not re.fullmatch(r"[0-9]{1,5}", port_text):
+        return None
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        return None
+    cfg_path = root / f"{port}.jit-config.json"
+    state_path = root / f"{port}.jit-state.json"
+    jit_cfg = _read_bounded_json_dict(cfg_path)
+    jit_state = _read_bounded_json_dict(state_path)
+    if jit_cfg is None or jit_state is None or jit_cfg.get("port") != port:
+        return None
+    pid = jit_state.get("gateway_pid")
+    if type(pid) is not int or not 0 < pid < 2**31 or not pid_alive(pid):
+        return None
+    command = pid_command(pid)
+    if not command:
+        return None
+    model = jit_cfg.get("local_path") or jit_cfg.get("model")
+    if not isinstance(model, str) or not model:
+        return None
+    is_task = "task_serve.py" in command
+    script_name = "task_serve.py" if is_task else "jit_serve.py"
+    script_path = str(Path(__file__).with_name(script_name))
+    runtime = "tasks" if is_task else jit_cfg.get("runtime", "mlx_lm")
+    if not isinstance(runtime, str) or not runtime:
+        runtime = "mlx_lm"
+    receipt = {
+        "schema_version": SERVE_RECEIPT_SCHEMA_VERSION,
+        "kind": SERVE_RECEIPT_KIND,
+        "repo": jit_cfg.get("repo"),
+        "path": jit_cfg.get("local_path") or jit_cfg.get("model"),
+        "runtime": runtime,
+        "api_key_sha256": jit_cfg.get("api_key_sha256") or jit_cfg.get("access_key_sha256"),
+        "port": port,
+        "pid": pid,
+        "argv": [sys.executable, script_path, "--model", model, "--port", str(port), "--config", str(cfg_path)],
+        "log_path": jit_cfg.get("log_path"),
+        "jit": True,
+        "receipt_missing": True,
+    }
+    if jit_cfg.get("task_kinds"):
+        receipt["task_kinds"] = jit_cfg["task_kinds"]
+    if not _argv_matches(receipt, command):
+        return None
+    started = pid_start(pid)
+    if started:
+        receipt["process_started_at"] = started
+    return receipt
+
+
+def _read_receipt(path, *, errors=None):
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as source:
@@ -813,7 +1246,8 @@ def _read_receipt(path):
         return None
     if not isinstance(value, dict) or value.get("kind") != SERVE_RECEIPT_KIND:
         return None
-    if not isinstance(value.get("pid"), int) or isinstance(value.get("pid"), bool):
+    if type(value.get("pid")) is not int or not 0 < value["pid"] < 2**31:
+        _status_warning(Path(path).parent, errors, "Invalid service PID in receipt")
         return None
     if not isinstance(value.get("argv"), list) or not isinstance(value.get("port"), int):
         return None
@@ -826,10 +1260,15 @@ def _read_receipt(path):
 
 def routing_receipts(receipts_dir, deadline):
     """Read enough verified receipt data to route requests without polling model status."""
-    from .process_table import identities
+    return verify_routing_receipts(routing_candidates(receipts_dir, deadline), deadline)
 
+
+def routing_candidates(receipts_dir, deadline):
+    """Collect unverified receipts from one directory, enforcing its own scan limits."""
     root = receipts_root(receipts_dir)
     receipts = []
+    seen_ports = set()
+    jit_ports = []
     try:
         with os.scandir(root) as directory:
             for index, entry in enumerate(directory):
@@ -837,17 +1276,38 @@ def routing_receipts(receipts_dir, deadline):
                     raise ValueError("Service receipt directory exceeds the routing scan limit.")
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Service routing discovery timed out.")
+                if re.fullmatch(r"([0-9]{1,5})\.jit-config\.json", entry.name):
+                    jit_ports.append(entry.name.split(".", 1)[0])
+                    continue
                 if not re.fullmatch(r"[0-9]{1,5}\.json", entry.name):
                     continue
                 receipt = _read_receipt(root / entry.name)
-                if (receipt is not None and receipt["pid"] > 0
+                if (receipt is not None
                         and entry.name == f'{receipt["port"]}.json'
                         and (receipt.get("jit") or receipt.get("runtime") == "tasks")):
                     receipts.append(receipt)
+                    seen_ports.add(receipt["port"])
                     if len(receipts) > MAX_RECEIPTS:
                         raise ValueError("Service routing receipt limit reached.")
+        for port_text in sorted(jit_ports):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Service routing discovery timed out.")
+            if int(port_text) in seen_ports:
+                continue
+            recovered = _recovered_jit_receipt(root, port_text)
+            if recovered is not None:
+                receipts.append(recovered)
+                seen_ports.add(recovered["port"])
+                if len(receipts) > MAX_RECEIPTS:
+                    raise ValueError("Service routing receipt limit reached.")
     except FileNotFoundError:
         return []
+    return receipts
+
+
+def verify_routing_receipts(receipts, deadline):
+    """Verify a bounded batch of candidates against one process snapshot."""
+    from .process_table import identities
 
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -864,28 +1324,130 @@ def routing_receipts(receipts_dir, deadline):
         if (expected is not None and (not isinstance(expected, str) or birth != " ".join(expected.split()))
                 or not _argv_matches(receipt, identity[5])):
             continue
-        routes.append(dict(receipt, alive=True, argv_match=True))
+        routes.append(dict(receipt, process_started_at=expected or birth, alive=True, argv_match=True))
     return routes
+
+
+def status_identities(candidates, deadline):
+    return process_identities({row["pid"] for _, row, alive in candidates if alive}, deadline)
+
+
+def process_identities(pids, deadline):
+    """Read start times and commands together, leaving missing or malformed rows for retry."""
+    if not pids:
+        return {}
+    from .process_table import identities
+    timeout = 5 if deadline is None else min(5, deadline - time.monotonic())
+    if timeout <= 0:
+        return {}
+    try:
+        rows = identities(pids, timeout=timeout, env=dict(os.environ, LC_ALL="C"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    # Preserve lstart's spaces, including the extra space before a one-digit day.
+    # Stop and unload compare this string exactly with a fresh _pid_start result.
+    result = {}
+    for pid, row in rows.items():
+        match = re.fullmatch(r"(\S+\s+\S+\s+\d{1,2}\s+\d\d:\d\d:\d\d\s+\d{4})\s+(.+)", row)
+        if match:
+            result[pid] = match.groups()
+    return result
+
+
+def retry_identity(pid, deadline):
+    """Retry a missing command and start time within the original discovery budget."""
+    timeout = 5 if deadline is None else min(5, deadline - time.monotonic())
+    if timeout <= 0:
+        return None, None
+    command = _pid_command(pid, timeout=timeout)
+    timeout = 2 if deadline is None else min(2, deadline - time.monotonic())
+    return (_pid_start(pid, timeout=timeout) if timeout > 0 else None), command
+
+
+def status_candidates(receipts_dir, deadline, errors, pid_alive=_pid_alive):
+    """Yield one directory's status inputs in stable receipt order."""
+    root = receipts_root(receipts_dir)
+    if not root.is_dir():
+        return
+    paths = []
+    jit_ports = []
+    with os.scandir(root) as directory:
+        for index, entry in enumerate(directory):
+            if errors is not None and index >= MAX_RECEIPTS * 8:
+                _status_warning(root, errors, "Service receipt directory exceeds the discovery scan limit")
+                break
+            if re.fullmatch(r"([0-9]{1,5})\.jit-config\.json", entry.name):
+                jit_ports.append(entry.name.split(".", 1)[0])
+            elif entry.name.endswith(".json") and not entry.name.endswith(".jit-state.json"):
+                paths.append(root / entry.name)
+    count = 0
+    seen_ports = set()
+    for path in sorted(paths):
+        if deadline is not None and time.monotonic() >= deadline:
+            _status_warning(root, errors, "Service status deadline reached")
+            break
+        receipt = _read_receipt(path, errors=errors)
+        if receipt is None:
+            continue
+        if count >= MAX_RECEIPTS:
+            _status_warning(root, errors, "Service status receipt limit reached")
+            break
+        count += 1
+        seen_ports.add(receipt["port"])
+        yield path, receipt, pid_alive(receipt["pid"])
+        if count == MAX_RECEIPTS and errors is None:
+            break
+    for port_text in sorted(jit_ports):
+        if count >= MAX_RECEIPTS:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if int(port_text) in seen_ports:
+            continue
+        recovered = _recovered_jit_receipt(root, port_text, pid_alive=pid_alive)
+        if recovered is not None:
+            count += 1
+            seen_ports.add(recovered["port"])
+            yield root / f"{port_text}.json", recovered, True
 
 
 def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_command, deadline=None, errors=None):
     """Cross-check serve receipts against live processes; read-only."""
-    root = receipts_root(receipts_dir)
+    pending = status_candidates(receipts_dir, deadline, errors, pid_alive)
+    observed = {}
+    if pid_command is _pid_command:
+        pending = list(pending)
+        observed = status_identities(pending, deadline)
+    return status_entries(pending, observed, deadline, errors, pid_command)
+
+
+def status_entries(pending, observed, deadline, errors, pid_command=_pid_command, *, ownership_only=False):
+    """Describe one directory's services using the current discovery pass's process snapshot."""
     entries = []
-    if not root.is_dir():
-        return entries
-    for path in sorted(root.glob("*.json")):
-        if deadline is not None and time.monotonic() >= deadline:
-            if errors is not None:
-                errors.append({"source": str(root.absolute().parent.parent), "message": "Service status deadline reached"})
+    timed_out = False
+
+    def remaining_timeout(limit):
+        return limit if deadline is None else max(0, min(limit, deadline - time.monotonic()))
+
+    def expired():
+        nonlocal timed_out
+        if not timed_out and deadline is not None and time.monotonic() >= deadline:
+            timed_out = True
+            _status_warning(root, errors, "Service status deadline reached")
+        return timed_out
+
+    for path, receipt, alive in pending:
+        root = path.parent
+        if pid_command is _pid_command and expired():
             break
-        if len(entries) >= MAX_RECEIPTS:
-            break
-        receipt = _read_receipt(path)
-        if receipt is None:
-            continue
-        alive = pid_alive(receipt["pid"])
-        command = pid_command(receipt["pid"]) if alive else None
+        pid = receipt["pid"]
+        started, command = observed.get(pid, (None, None)) if alive else (None, None)
+        if alive and command is None:
+            if pid_command is _pid_command:
+                started, command = retry_identity(pid, deadline)
+                expired()
+            else:
+                command = pid_command(pid)
         entries.append({
             "receipt": str(path),
             "repo": receipt["repo"],
@@ -898,11 +1460,14 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
             "argv_match": _argv_matches(receipt, command) if alive else False,
             "log_path": receipt.get("log_path"),
             "started_at": receipt.get("started_at"),
-            "process_started_at": _pid_start(receipt["pid"]) if alive and pid_command is _pid_command else None,
+            "process_started_at": started,
         })
-        entries[-1].update(_adapter_metadata(receipt, root))
         if receipt.get("task_kinds"):
             entries[-1]["task_kinds"] = receipt["task_kinds"]
+        if ownership_only:
+            # Task routing and duplicate checks use the receipt and process identity.
+            continue
+        entries[-1].update(_adapter_metadata(receipt, root))
         if receipt.get("training_binding") is not None:
             entries[-1]["training_binding"] = receipt["training_binding"]
         if "prefill_kernel" in receipt:
@@ -911,21 +1476,48 @@ def status_serve(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comma
             entries[-1]["decode_profile"] = receipt["decode_profile"]
         if "vision_profile" in receipt:
             entries[-1]["vision_profile"] = receipt["vision_profile"]
+        if "ssd_moe_profile" in receipt:
+            entries[-1]["ssd_moe_profile"] = receipt["ssd_moe_profile"]
         if "protection" in receipt:
             entries[-1]["protection"] = receipt["protection"]
+        if receipt["runtime"] == "splash" and not receipt.get("jit") and entries[-1]["argv_match"]:
+            entries[-1].update(_splash_launch_settings(receipt["argv"]))
         if receipt.get("jit"):
             entries[-1]["jit"] = True
             if alive and entries[-1]["argv_match"]:
+                timeout = remaining_timeout(2)
+                if not timeout:
+                    expired()
+                    entries[-1]["model_state"] = "unknown"
+                    continue
                 try:
-                    if deadline is None:
-                        entries[-1].update(_jit_control(receipt, root, "status"))
-                    else:
-                        entries[-1].update(_jit_control(receipt, root, "status", timeout=max(0.1, min(2, deadline - time.monotonic()))))
+                    entries[-1].update(_jit_control(receipt, root, "status", timeout=timeout))
                 except ServeError:
                     entries[-1]["model_state"] = "unknown"
             else:
                 entries[-1]["model_state"] = "unknown"
     return entries
+
+
+def _splash_launch_settings(argv):
+    """Report the reviewed launch settings without returning the command or its other arguments."""
+    def value(flag):
+        if argv.count(flag) != 1:
+            return None
+        index = argv.index(flag) + 1
+        return argv[index] if index < len(argv) else None
+
+    settings = {}
+    context = value("--max-context")
+    if context and re.fullmatch(r"[0-9]{1,7}", context) and 512 <= int(context) <= 1_010_000:
+        settings["splash_configured_context_tokens"] = int(context)
+    memory = value("--max-memory")
+    if memory and re.fullmatch(r"[0-9]{1,13}", memory) and 1_000_000_000 <= int(memory) <= 1_024_000_000_000:
+        settings["splash_launch_memory_gb"] = int(memory) / 1e9
+    draft = value("--draft-model")
+    if draft and Path(draft).is_absolute():
+        settings["splash_launch_draft_path"] = draft
+    return settings
 
 
 def _adapter_metadata(receipt, root):
@@ -974,7 +1566,10 @@ def _argv_matches(receipt, command, require_port=True):
         if index >= len(argv) or "--adapter-path" not in command or str(argv[index]) not in command:
             return False
     if receipt.get("jit"):
-        if "--config" not in argv or str(argv[argv.index("--config") + 1]) not in command:
+        if "--config" not in argv:
+            return False
+        index = argv.index("--config") + 1
+        if index >= len(argv) or not argv[index] or str(argv[index]) not in command:
             return False
     if require_port:
         return "--port {0} ".format(receipt.get("port")) in command + " "
@@ -1071,7 +1666,7 @@ def reclaim_serve_cache(port, receipts_dir=None, expected_pid=None, expected_sta
 
 
 def configure_serve_memory(port, policy, receipts_dir=None, expected_pid=None, expected_start=None):
-    from .memory_policy import validate as validate_memory_policy
+    from .memory_policy import ADMISSION_FIELDS, validate as validate_memory_policy
     clear_budget = isinstance(policy, dict) and "model_memory_budget_gb" in policy and policy["model_memory_budget_gb"] is None
     try:
         policy = validate_memory_policy(policy)
@@ -1084,7 +1679,8 @@ def configure_serve_memory(port, policy, receipts_dir=None, expected_pid=None, e
         port, receipts_dir, expected_pid, "policy",
         dict(
             {"context_tokens": None, "unload_under_pressure": False,
-             "execution_wait_seconds": 0, "release_after_request": False},
+             "execution_wait_seconds": 0, "release_after_request": False,
+             **dict.fromkeys(ADMISSION_FIELDS)},
             **policy,
         ),
         expected_start=expected_start,
@@ -1164,20 +1760,42 @@ def stop_serve(port, receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_c
                 return {"status": "stopped", "port": port, "pid": pid}
             sleep(0.2)
         raise ServeError("stop_failed", "The idle endpoint did not finish stopping.", "Refresh serving status before retrying.")
-    if (receipt.get("jit") or receipt.get("runtime") in ("strata", "splash")) and terminate is _terminate_pid and os.getpgid(pid) == receipt["pid"]:
-        terminate = lambda _pid, sig: os.killpg(receipt["pid"], sig)
-    terminate(pid, signal.SIGTERM)
+    process_group = None
+    if terminate is _terminate_pid:
+        try:
+            if os.getpgid(pid) == receipt["pid"]:
+                process_group = receipt["pid"]
+        except OSError:
+            pass
+
+    def stop(sig):
+        try:
+            if process_group is None:
+                terminate(pid, sig)
+            else:
+                os.killpg(process_group, sig)
+        except ProcessLookupError:
+            pass
+
+    def running():
+        return pid_alive(pid) if process_group is None else bool(live_group(process_group))
+
+    stop(signal.SIGTERM)
     # Splash gives its engine 15 seconds to stop before killing it.
     deadline = clock() + (SPLASH_STOP_DEADLINE_SECONDS if receipt.get("runtime") == "splash" else STOP_DEADLINE_SECONDS)
     while clock() < deadline:
-        if not pid_alive(pid):
+        if not running():
             from .model_serving import release_stopped_service
             release_stopped_service(receipt)
             receipt_path.unlink()
             return {"status": "stopped", "port": port, "pid": pid}
         sleep(0.2)
-    terminate(pid, signal.SIGKILL)
-    if pid_alive(pid):
+    stop(signal.SIGKILL)
+    if process_group is not None:
+        deadline = clock() + STOP_DEADLINE_SECONDS
+        while running() and clock() < deadline:
+            sleep(0.2)
+    if running():
         raise ServeError(
             "stop_failed",
             "The process did not exit after SIGTERM and SIGKILL.",

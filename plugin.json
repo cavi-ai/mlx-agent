@@ -1,7 +1,7 @@
 {
   "$schema": "schemas/plugin.schema.json",
   "schema_version": "1.1",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "identity": "mlx-agent",
   "publisher": {
     "name": "Sasan Sotoodehfar",
@@ -520,7 +520,7 @@
               "flag": "--repo",
               "kind": "option",
               "type": "string",
-              "required": true
+              "required": false
             },
             {
               "name": "runtime",
@@ -583,6 +583,34 @@
               "flag": "--concurrency",
               "kind": "option",
               "type": "integer",
+              "required": false
+            },
+            {
+              "name": "seed",
+              "flag": "--seed",
+              "kind": "option",
+              "type": "integer",
+              "required": false
+            },
+            {
+              "name": "turns",
+              "flag": "--turns",
+              "kind": "option",
+              "type": "integer",
+              "required": false
+            },
+            {
+              "name": "ttft_budget_ms",
+              "flag": "--ttft-budget-ms",
+              "kind": "option",
+              "type": "number",
+              "required": false
+            },
+            {
+              "name": "latency_budget_ms",
+              "flag": "--latency-budget-ms",
+              "kind": "option",
+              "type": "number",
               "required": false
             },
             {
@@ -1059,7 +1087,8 @@
           "arguments": [
             {"name": "state_dir", "flag": "--state-dir", "kind": "option", "type": "string", "required": false},
             {"name": "json", "flag": "--json", "kind": "option", "type": "boolean", "required": false},
-            {"name": "limit", "flag": "--limit", "kind": "option", "type": "integer", "required": false}
+            {"name": "limit", "flag": "--limit", "kind": "option", "type": "integer", "required": false},
+            {"name": "active", "flag": "--active", "kind": "option", "type": "boolean", "required": false}
           ]
         },
         "result": {
@@ -1355,6 +1384,10 @@
         {
           "source": "src/mlx_agent",
           "destination": "src/mlx_agent"
+        },
+        {
+          "source": "providers/opencode/skills/mlx-agent",
+          "destination": "skills/mlx-agent"
         },
         {
           "source": "providers/opencode/skills/mlx-scout",
@@ -1796,6 +1829,25 @@
           "source": "src/mlx_agent",
           "destination": "src/mlx_agent"
         }
+      ],
+      "config_paths": []
+    },
+    "pi": {
+      "native": true,
+      "capabilities": [],
+      "commands": [],
+      "invocation": {"kind": "provider", "prefix": ""},
+      "minimum_version": "1.8.0",
+      "last_tested_version": "1.8.0",
+      "version_probe": {"args": ["--version"], "timeout_seconds": 5},
+      "install_mode": "direct",
+      "detect_commands": ["pi"],
+      "user_root": "{pi_agent_dir}/extensions/mlx-agent",
+      "project_root": "{project}/.pi/extensions/mlx-agent",
+      "artifacts": [
+        {"source": "providers/pi/index.ts", "destination": "index.ts"},
+        {"source": "providers/pi/src/mlx_agent/pi_provider.ts", "destination": "src/mlx_agent/pi_provider.ts"},
+        {"source": "src/mlx_agent", "destination": "src/mlx_agent"}
       ],
       "config_paths": []
     },

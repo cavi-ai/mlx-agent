@@ -5,8 +5,8 @@ import hashlib
 from mlx_agent.task_contracts import encoded
 
 
-def identity_evidence(model_path):
-    manifest = {"id": "mlx-embeddings", "version": "1.0.0"}
+def identity_evidence(model_path, backend="mlx-embeddings"):
+    manifest = {"id": backend, "version": "1.0.0"}
     return {
         "schema": "task-identity/1",
         "requested_model_path": model_path,

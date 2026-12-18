@@ -184,6 +184,45 @@ class AgentBudgetTests(unittest.TestCase):
         with self.assertRaises(MemoryAdmissionError):
             self.cold('second', resident=1, workspace=0)
 
+    def test_budget_indexes_deep_and_overlapping_families_once_per_snapshot(self):
+        class ProcessRows(dict):
+            scans = 0
+
+            def items(self):
+                self.scans += 1
+                return super().items()
+
+        self.rows = ProcessRows(self.rows)
+        self.budget(limit=500)
+        self.assertEqual(self.rows.scans, 0)
+        for pid in range(303, 403):
+            self.rows[pid] = dict(parent=pid - 1, group=pid, rss=1, identity=str(pid))
+        self.budget(limit=500, external=[301, 302])
+        self.cold('first')
+        self.registry.launching('first')
+        self.registry.bind_worker('first', 201, 'worker', 201)
+        self.registry.settle('first', resident_bytes=60)
+        self.rows.scans = 0
+        budget = self.registry.snapshot()['agent_budget']
+        self.assertEqual((budget['external_bytes'], budget['resident_bytes']), (115, 70))
+        self.assertEqual(self.rows.scans, 1)
+        self.rows[353]['parent'] = 201
+        budget = self.registry.snapshot()['agent_budget']
+        self.assertEqual((budget['external_bytes'], budget['resident_bytes']), (65, 120))
+        self.assertEqual(self.rows.scans, 2)
+
+    def test_exit_while_sampling_rechecks_surviving_group(self):
+        from unittest.mock import patch
+        from mlx_agent import memory_budget
+
+        self.budget(external=[301])
+        self.rows[303] = dict(parent=302, group=303, rss=6, identity='grandchild')
+        self.rows[304] = dict(parent=301, group=304, rss=7, identity='other')
+        with patch.object(memory_budget, '_fill_footprint', side_effect=lambda rows, pids: rows.pop(301)):
+            budget = self.registry.snapshot()['agent_budget']
+        self.assertEqual(budget['external_bytes'], 11)
+        self.assertEqual(budget['observed_bytes'], 16)
+
     def test_replaced_external_pid_is_not_charged_as_the_original_agent(self):
         self.budget(external=[301])
         self.rows[301]['identity'] = 'replacement'
@@ -214,17 +253,18 @@ class AgentBudgetTests(unittest.TestCase):
             self.registry.reserve_workspace('first', 26, lambda: 10000)
         self.assertEqual(self.registry.snapshot()['reserved_bytes'], 25)
 
-    def test_active_execution_reserves_remaining_capacity_against_competing_loads(self):
+    def test_uncapped_execution_reserves_its_need_and_admits_loads_that_fit(self):
         self.budget(limit=150, reserve=20)
         self.cold('first')
         self.registry.launching('first')
         self.registry.bind_worker('first', 201, 'worker', 201)
         self.registry.settle('first', resident_bytes=60)
+        # The remaining capacity bounds the allocator; only the job's need is reserved.
         self.assertEqual(self.registry.reserve_execution('first'), 125)
-        with self.assertRaises(MemoryAdmissionError):
-            self.cold('second', resident=1, workspace=0)
-        self.registry.settle('first', resident_bytes=70)
-        self.cold('second', resident=45, workspace=10)
+        self.cold('second', resident=45, workspace=0)
+        with self.assertRaises(MemoryAdmissionError) as caught:
+            self.cold('third', resident=11, workspace=0)
+        self.assertEqual(caught.exception.code, 'agent_memory_budget_exceeded')
 
     def test_auto_execution_leaves_partial_controller_margin(self):
         self.budget(limit=125, reserve=20)
@@ -310,16 +350,13 @@ class AgentBudgetTests(unittest.TestCase):
         self.assertEqual(caught.exception.details['required_bytes'], 70)
         self.assertEqual((self.root / 'memory.json').read_bytes(), before)
 
-    def test_cap_without_shared_policy_is_enforced_and_does_not_enable_sharing(self):
+    def test_cap_without_shared_policy_is_enforced(self):
         self.cold('first')
-        self.assertFalse(self.registry.shared_execution_enabled())
         self.assertEqual(self.registry.reserve_execution('first', 80), 80)
         import json
         row = json.loads((self.root / 'memory.json').read_text())['entries']['first']
         self.assertEqual(row['reserved_bytes'], 80)
         self.assertEqual(row['execution_bytes'], 80)
-        self.budget()
-        self.assertTrue(self.registry.shared_execution_enabled())
 
     def test_full_job_ceiling_must_also_fit_system_headroom(self):
         self.budget()

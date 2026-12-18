@@ -6,7 +6,7 @@ import os
 import sqlite3
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -224,11 +224,13 @@ class TaskStore:
         if len(entries) > MAX_INPUT_FILES:
             raise TaskError("too_many_inputs", "Conditioning inputs are limited to 16 files per job.")
         staged = []
+        cleanup_items = []
         try:
             remaining = MAX_INPUT_BYTES
             for name, index, source, media in entries:
                 item = self.stage_input(source, media, byte_limit=remaining)
                 staged.append(item)
+                cleanup_items.append(item)
                 remaining -= item["reference"]["bytes"]
             if staged:
                 first = staged[0]
@@ -238,7 +240,16 @@ class TaskStore:
                 identifier = str(uuid4())
                 directory = self._ensure_artifact_root() / (".staging-" + identifier)
                 directory.mkdir(mode=0o700)
+                try:
+                    ensure_private(directory)
+                except (OSError, TaskError):
+                    # The UUID was exclusively allocated here. Never traverse unvalidated contents.
+                    with suppress(OSError, TaskError):
+                        ensure_private(directory.parent)
+                        directory.rmdir()
+                    raise
                 first = {"id": identifier, "staging_directory": str(directory)}
+                cleanup_items.append(first)
             references = {}
             paths = {}
             for number, ((name, index, _, _), item) in enumerate(zip(entries, staged)):
@@ -256,7 +267,7 @@ class TaskStore:
             first.update(references=references, paths=paths)
             return first
         except BaseException:
-            for item in staged:
+            for item in cleanup_items:
                 self.discard_staged_input(item)
             raise
 
@@ -281,7 +292,7 @@ class TaskStore:
     def list(self, limit=20):
         return self.list_page(limit)["tasks"]
 
-    def list_page(self, limit: int = 20, kinds: Optional[Sequence[str]] = None) -> Dict:
+    def list_page(self, limit: int = 20, kinds: Optional[Sequence[str]] = None, *, active: bool = False) -> Dict:
         if type(limit) is not int or not 1 <= limit <= 100:
             raise TaskError("invalid_limit", "Task history limit must be between 1 and 100.")
         if kinds is not None and (not isinstance(kinds, (tuple, list)) or not kinds
@@ -290,7 +301,11 @@ class TaskStore:
         with self._connection() as connection:
             if connection is None:
                 return {"tasks": [], "has_more": False}
-            cursor = connection.execute("SELECT id, record FROM tasks ORDER BY created_at DESC, id DESC")
+            where = (
+                " WHERE CASE WHEN json_valid(record) THEN"
+                " json_extract(record, '$.state') IN ('starting', 'running') ELSE 1 END"
+            ) if active else ""
+            cursor = connection.execute("SELECT id, record FROM tasks" + where + " ORDER BY created_at DESC, id DESC")
             tasks = []
             for identifier, raw in cursor:
                 try:

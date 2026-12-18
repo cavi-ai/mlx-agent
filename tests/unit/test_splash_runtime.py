@@ -362,6 +362,155 @@ class SplashServeTests(unittest.TestCase):
         off = self.plan(target, splash_tuning={"splash_persistent_cache": False, "splash_max_cache_disk_gb": 0})
         self.assertEqual(off["argv"], base["argv"] + ["--max-cache-disk", "0"])
 
+    def test_splash_1_7_6_ssd_tiering_and_weights_reach_reviewed_launch(self):
+        from tests.unit.test_serve import _isolate_ownership
+        _isolate_ownership(self)
+        target = write_gguf(self.root / "model.gguf")
+        base = self.plan(target)
+        tiering = {
+            "splash_expert_memory_gb": 16,
+            "splash_ple_memory_gb": 2.5,
+            "splash_sparse_kv_memory_gb": 1.2,
+            "splash_weights": "auto",
+        }
+        plan = self.plan(target, splash_tuning=tiering)
+        added = [
+            "--expert-memory", "16000000000",
+            "--ple-memory", "2500000000",
+            "--sparse-kv-memory", "1200000000",
+            "--weights", "auto",
+        ]
+        self.assertEqual(plan["argv"], base["argv"] + added)
+        self.assertEqual({key: plan[key] for key in tiering}, tiering)
+        for key in tiering:
+            self.assertNotIn(key, base)
+        self.assertNotEqual(plan["preview_hash"], base["preview_hash"])
+        receipt = self.start(plan)["receipt"]
+        validator = Draft202012Validator(json.loads(SCHEMA.read_text()), format_checker=FormatChecker())
+        self.assertEqual(list(validator.iter_errors(receipt)), [])
+        self.assertEqual(receipt["argv"][-len(added):], added)
+        off_plan = self.plan(target, splash_tuning={
+            "splash_expert_memory_gb": "off",
+            "splash_ple_memory_gb": "off",
+            "splash_weights": "original",
+        })
+        self.assertEqual(
+            off_plan["argv"],
+            base["argv"] + ["--expert-memory", "off", "--ple-memory", "off", "--weights", "original"],
+        )
+        edge_plan = self.plan(target, splash_tuning={
+            "splash_expert_memory_gb": 4096,
+            "splash_ple_memory_gb": 1e-9,
+            "splash_sparse_kv_memory_gb": 4096,
+        })
+        self.assertEqual(
+            edge_plan["argv"],
+            base["argv"] + ["--expert-memory", "4096000000000", "--ple-memory", "1", "--sparse-kv-memory", "4096000000000"],
+        )
+
+    def test_splash_1_7_6_ssd_tiering_and_weights_reject_invalid_values(self):
+        target = write_gguf(self.root / "model.gguf")
+        bad_mem_or_off = (0, 0.0, -1, -0.5, 1e-10, 4096.1, 4097, float("nan"), float("inf"), float("-inf"),
+                          True, False, "auto", "OFF", "16", "16G", "", [])
+        def assert_value_rejected(tuning):
+            with self.assertRaises(ServeError) as error:
+                self.plan(target, splash_tuning=tuning)
+            self.assertEqual(error.exception.code, "invalid_arguments")
+            self.assertNotIn("Unknown Splash settings", str(error.exception))
+
+        for key in ("splash_expert_memory_gb", "splash_ple_memory_gb"):
+            for value in bad_mem_or_off:
+                with self.subTest(key=key, value=value):
+                    assert_value_rejected({key: value})
+        for value in ("off", *bad_mem_or_off):
+            with self.subTest(key="splash_sparse_kv_memory_gb", value=value):
+                assert_value_rejected({"splash_sparse_kv_memory_gb": value})
+        for value in ("q8_0", "AUTO", "off", True, False, 1, "", []):
+            with self.subTest(key="splash_weights", value=value):
+                assert_value_rejected({"splash_weights": value})
+        for tuning in ({"splash_expert_memory_gb": 16}, {"splash_ple_memory_gb": "off"},
+                       {"splash_sparse_kv_memory_gb": 1.2}, {"splash_weights": "auto"}):
+            with self.subTest(runtime="mlx_lm", tuning=tuning):
+                self.assertEqual(
+                    self.code(lambda: plan_start("pub/model", "mlx_lm", load_recipes(), splash_tuning=tuning)),
+                    "invalid_arguments",
+                )
+
+    def test_splash_1_7_6_ssd_tiering_flows_through_cli_profiles_and_workflows(self):
+        import sys
+        from mlx_agent import workflow_sets
+        model = self.strata_profile()
+        libexec = Path(self.launcher).resolve().parents[1] / "libexec"
+        (libexec / "python/bin").mkdir(parents=True)
+        (libexec / "python/bin/python3").symlink_to(sys.executable)
+        (libexec / "install").mkdir(parents=True)
+        (libexec / "install/launcher.py").write_text(SPLASH_LAUNCHER)
+
+        def run(*argv):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = cli.main([*argv, "--receipts-dir", self.receipts, "--json"])
+            return code, json.loads(output.getvalue())
+
+        expected = {
+            "splash_expert_memory_gb": 16.0,
+            "splash_ple_memory_gb": "off",
+            "splash_sparse_kv_memory_gb": 1.2,
+            "splash_weights": "auto",
+        }
+        code, saved = run(
+            "serve", "profile", "save", "tiering", "--min-headroom-gb", "8",
+            "--splash-expert-memory-gb", "16",
+            "--splash-ple-memory-gb", "off",
+            "--splash-sparse-kv-memory-gb", "1.2",
+            "--splash-weights", "auto",
+        )
+        self.assertEqual(code, 0, saved)
+        self.assertEqual({key: saved["data"]["settings"][key] for key in expected}, expected)
+
+        start = ("serve", "start", "--path", str(model), "--runtime", "splash", "--jit", "--profile", "tiering")
+        code, preview = run(*start)
+        self.assertEqual(code, 2, preview)
+        plan = preview["data"]["plan"]
+        self.assertEqual({key: plan[key] for key in expected}, expected)
+        self.assertEqual(
+            plan["worker_argv"][-8:],
+            ["--expert-memory", "16000000000", "--ple-memory", "off", "--sparse-kv-memory", "1200000000", "--weights", "auto"],
+        )
+
+        code, overridden = run(
+            *start,
+            "--splash-expert-memory-gb", "off",
+            "--splash-ple-memory-gb", "2",
+            "--splash-weights", "original",
+        )
+        self.assertEqual(code, 2, overridden)
+        changed = overridden["data"]["plan"]
+        self.assertEqual(
+            (changed["splash_expert_memory_gb"], changed["splash_ple_memory_gb"],
+             changed["splash_sparse_kv_memory_gb"], changed["splash_weights"]),
+            ("off", 2.0, 1.2, "original"),
+        )
+        self.assertEqual(
+            changed["worker_argv"][-8:],
+            ["--expert-memory", "off", "--ple-memory", "2000000000", "--sparse-kv-memory", "1200000000", "--weights", "original"],
+        )
+
+        member = {"path": str(model), "runtime": "splash", "port": 8086, "profile": "tiering"}
+        workflow = workflow_sets._member_plan(member, self.receipts)
+        self.assertEqual({key: workflow[key] for key in expected}, expected)
+        self.assertEqual(
+            workflow["worker_argv"][-8:],
+            ["--expert-memory", "16000000000", "--ple-memory", "off", "--sparse-kv-memory", "1200000000", "--weights", "auto"],
+        )
+
+        code, refused = run("serve", "start", "--path", str(model), "--runtime", "splash", "--jit",
+                            "--splash-expert-memory-gb", "0")
+        self.assertEqual((code, refused["error"]["code"]), (2, "invalid_arguments"))
+        code, refused_sparse = run("serve", "start", "--path", str(model), "--runtime", "splash", "--jit",
+                                   "--splash-sparse-kv-memory-gb", "-1")
+        self.assertEqual((code, refused_sparse["error"]["code"]), (2, "invalid_arguments"))
+
     def test_splash_tuning_outside_its_values_is_refused(self):
         target = write_gguf(self.root / "model.gguf")
         for tuning in ({"splash_verify_rows": "some"}, {"splash_cached_states": "fp32"}, {"splash_kv_format": "fp8"},
@@ -402,6 +551,35 @@ class SplashServeTests(unittest.TestCase):
         template.write_text('changed')
         with self.assertRaises(ServeError):
             recheck_bound_identity(config)
+
+    @patch("mlx_agent.splash_runtime._engine", return_value="engine")
+    @patch("mlx_agent.splash_runtime.installed_runtime")
+    def test_support_is_shared_by_config_within_one_scan_only(self, runtime, engine):
+        from mlx_agent.splash_runtime import annotate_support
+        items = []
+        for index, kind in enumerate(["one", "one", "two", "two", "three", "three"]):
+            folder = self.root / str(index)
+            folder.mkdir()
+            (folder / "config.json").write_text(json.dumps({"model_type": kind}))
+            items.append({"path": str(folder), "quantization": {}})
+        ok = Mock(returncode=0, stdout='{"family":"one"}')
+        rejected = Mock(returncode=70, stderr="error: no supported model has this architecture")
+        unreadable = Mock(returncode=70, stderr="error: cannot read this file")
+        run = Mock(side_effect=[ok, rejected, unreadable, ok])
+        annotate_support(items, run=run)
+        self.assertEqual(run.call_count, 4)
+        self.assertEqual(items[0]["splash"], items[1]["splash"])
+        self.assertIsNot(items[0]["splash"], items[1]["splash"])
+        self.assertEqual(items[2]["splash"], items[3]["splash"])
+        self.assertEqual(items[4]["splash"]["reason"], "cannot read this file")
+        self.assertEqual(items[5]["splash"]["family"], "one")
+
+        (self.root / "1/config.json").write_text('{"model_type":"new"}')
+        run = Mock(side_effect=[rejected, ok])
+        annotate_support(items[:2], run=run)
+        self.assertEqual(run.call_count, 2)
+        self.assertIsNone(items[0]["splash"]["family"])
+        self.assertEqual(items[1]["splash"]["family"], "one")
 
     def test_support_scan_skips_launcher_without_eligible_outputs(self):
         from mlx_agent.splash_runtime import annotate_support

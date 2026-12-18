@@ -10,12 +10,14 @@ import tempfile
 import threading
 import time
 import wave
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import task_kinds
 from .backends import BackendError, load_manifests
-from .compute import ComputeBusy, ComputeLease, group_members, process_alive, process_identity
+from .compute import (ComputeBusy, ComputeLease, group_members, model_memory_need, process_alive, process_identity,
+                      reserved_memory)
 from .process_table import identities
 from .inference_runner import InferenceError
 from .task_contracts import MAX_REQUEST_BYTES, TERMINAL, TaskError, validate_request
@@ -279,7 +281,11 @@ def supervise(identifier, state_dir, lease_factory=ComputeLease):
             return 1
         store.transition(identifier, ("starting",), {"supervisor": {"pid": os.getpid(), "identity": own_identity}})
         claimed = True
-        with lease_factory("task:" + identifier) as lease:
+        model_path = store.read_request(identifier)["model_path"]
+        need = model_memory_need(model_path)
+        # A task with a memory estimate runs beside other model jobs whose memory fits.
+        with lease_factory("task:" + identifier, shared=need is not None) as lease, \
+                (nullcontext() if need is None else reserved_memory(lease.root, model_path, need)):
             record = store.get(identifier)
             if record["cancel_requested"]:
                 _finish(store, identifier, "cancelled")
@@ -382,6 +388,8 @@ def execute(identifier, state_dir):
         elif kind.input_media:
             input_path = str(store.verify_input_artifact(identifier, record["input_artifact"], media_kind=kind.input_media))
         plan = kind.plan(request, directory, input_path)
+        if kind.name == "image_generation" and plan["backend"] == "mflux":
+            plan["argv"] = [*plan["argv"], "--task-progress"]
         result = kind.run(plan)
         if record["schema"] == "task-run/3":
             result["input_artifacts"] = record["input_artifacts"]

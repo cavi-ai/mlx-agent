@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+- Match prices to their owners, interpret explicit counts and include rest in combined times. The `context` suite checks how changing or removing one fact affects the answer.
+
+- Verify named prices, activity times including rest and counts within a shared time window. Compare three phrasings of each question with the `wording` suite.
+
+- Verify counts, combined activity times and relative prices with `--verify-choices`. Compare direct answers and model predictions on the 80-question `totals` suite.
+
+- Combine measurements and relative clues with `--verify-choices`. Check handoff distances and eligibility, then compare answers across option orders on the 80-question `constraints` suite.
+
+- Deduce answers to named comparisons, transfers and exclusions with `--verify-choices`. Add `--semantic-choices` to compare model predictions and independently checked answers on the 64-question `semantic` suite.
+
+- Verify explicit positions, quantity ranks and handoffs with `generate_answers.py --mode selective --verify-choices`. Compare the same 64 questions with reordered options using the `choices` suite.
+
+## 0.18.0 - 2026-12-15
+
+- Check arithmetic in `constrained` and `reasoned` answers with `generate_answers.py --verify-arithmetic`, and score it with the 96-question `verification` suite in `answer_quality.py`.
+- Spend fewer tokens with the `selective` answer mode: a shorter draft, a constrained answer and an optional review. Check repeated counts with `--verify-counts`, and compare modes with the 48-question `selection` suite.
+- Keep completed downloads reusable when the umask makes new files group-writable. The completion marker is now always written private.
+- Scan installed backends once per workflow preview, stage estimate or task endpoint plan. `serve start --json` now reports invalid backend manifests as structured errors.
+- Scan for existing services once per workflow preview. Model ownership checks no longer wait for gateway status requests.
+- Speed up service discovery and route refreshes on macOS by scanning the current user's gateway arguments directly. Fall back to `ps` within the same time limit.
+- Recheck service owners in batches during `serve discover`. Withhold endpoint IDs when ownership changes during a scan and report incomplete gateway scans.
+- Speed up `serve discover` across receipt directories. Report invalid process IDs and incomplete scans, keep healthy services visible, and retry front door refreshes after a worker fails to start.
+- Speed up front door refreshes by checking processes in batches across service directories and sharing retirement checks across routes for the same model.
+- Create, import and verify private API key files for the front door and model routes with `serve key`.
+- Accept SafeTensors files with null metadata so valid MLX training and fusion outputs pass verification.
+- Hold compute ownership through training and fusion startup, verify tensor layouts before completion, and report cancellation only after the training group exits.
+- Recover task admission after a failed worker start and prevent dispatch while model maintenance is active.
+- Stop and reap a service child when startup fails before handoff. Release its claim only after verifying that the process and its workers have exited.
+- Stream training snapshots, release the first model before an evaluation reload and count discarded expert reads.
+- Measure concurrent multi-turn workloads with `bench run --workload replay` and explicit response-time targets.
+- Reduce startup time for serving key and inventory commands. `serve status` reads process start times and command lines in one batch, with a separate lookup for any missing process.
+- Keep frequently used MLX-LM system instructions cached under memory pressure and skip partial matches. Check resident model owners in batches during memory admission.
+
+- Reuse prompt prefixes across requests on a JIT MLX-VLM endpoint with `--prefix-cache-gib`; the cache stays in worker memory within that budget.
+- Train MLX-LM adapters from prompt/completion JSONL pairs. Use `lora inspect` to check both dataset splits and `--mask-prompt` to train on the answer tokens.
+- Inspect local SafeTensors MoE expert sizes with `serve inspect-ssd-moe`. Set `--ssd-moe-expert-memory-gb` to stream experts through a bounded cache on a compatible MLX-LM load-on-request endpoint.
+- Configure SSD-backed expert, PLE, and sparse KV memory budgets and weight loading on Splash 1.7.6 or later. Direct Splash endpoints expose their advertised model IDs and capabilities to OpenCode and Pi.
+- Cold-load admission settings `--weight-overhead`, `--runtime-allowance-gb`, `--admission-basis limit|estimate` and `--available-pages` in serve start, policy and profiles; defaults keep current admission.
+- Run model jobs with measured weight estimates concurrently when system headroom and any shared memory budget allow. Conversion, training, and Lab runs retain exclusive compute ownership.
+- Add a `source_separation` task that publishes a mix's stem or the rest as `output.wav`, and a `words` option on the `transcribe` task for word start and end times.
+- Reject malformed HTTP request framing and clean up leftover private task staging directories.
+- Add a Pi extension that lists served models in `/model` and a Gemini plugin smoke check.
+- LTX video renders join their audio with ffmpeg's one-pass AAC coder inside a 60-second limit. ffmpeg's default AAC coder could search without end on a near-silent track and hold the render until the job timeout.
+- Report completed steps and elapsed time for supported one-off image generation in `task status --json`.
+- Include reported Splash launch settings in serving status so clients can show configured context, memory limits, and draft settings.
+- Wait for a usable model list before marking an MLX-LM server ready. An empty HTTP success response can no longer mark startup complete.
 - TRELLIS.2 shape and texture decoders run their blocks in float16 when the decoder config sets `use_fp16` (every published decoder) instead of float32; norms and the input and output layers stay float32.
 - TRELLIS.2 closed-surface reconstruction reuses sparse distances across tile seams and recomputes tiles that exceed the cache budget. The converted model's `mesh.field_cache_bytes` and `mesh.projection_budget_bytes` control the reconstruction memory budgets.
 - `convert music --task cover|repaint|complete --source <audio>` on ACE-Step checkpoints: a cover keeps the source's melody, rhythm, chords and structure under a new caption or lyrics (`--cover-strength`), a repaint regenerates `--repaint-start` to `--repaint-end` seconds and keeps the rest, and a complete adds an accompaniment (`--track`) to a single track such as a vocal stem on base checkpoints.
@@ -80,7 +126,7 @@
 ## 0.12.0 - 2026-11-07
 
 - Add Strata total-memory budgets, live budget changes and saved usage profiles. Choose plain, verified prompt-lookup or MTP decoding; unused draft heads stay unloaded.
-- Add image inputs to the Messages and Responses APIs and opt-in image-feature reuse for Qwen2.5-VL and Qwen3-VL dense/MoE models.
+- Add image inputs to the Messages and Responses APIs and opt-in image-feature reuse for supported dense and MoE vision models.
 - Improve M5 code-edit decoding and prompt processing, reduce idle worker CPU use, and protect active requests during memory-pressure handling and worker reloads.
 - Add a coding-edit benchmark and loopback endpoint measurements for repeated prefixes, prefill, concurrency and cold loads. Benchmark exports distinguish end-to-end throughput from native stage rates.
 - Add native MLX TripoSG, TRELLIS.2 and Pixal3D mesh generation, including octree surface extraction and camera-aligned glTF output.

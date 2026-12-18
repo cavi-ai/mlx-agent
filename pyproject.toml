@@ -24,9 +24,9 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://cavi-ai.xyz"
-Repository = "https://github.com/cavi-ai/mlx-agent"
-Changelog = "https://github.com/cavi-ai/mlx-agent/blob/main/CHANGELOG.md"
+Homepage = "https://cavi-ai.xyz/products/mlx-agent/"
+Documentation = "https://cavi-ai.xyz/docs/mlx-agent/"
+Issues = "https://cavi-ai.xyz/about/"
 
 [project.scripts]
 mlx-agent = "mlx_agent.cli:main"

@@ -37,7 +37,19 @@ TUNING = {
     "splash_max_cache_disk_gb": ("--max-cache-disk", None),
     "splash_project_cache": ("--cache-dir", None),
     "splash_max_cache_disk_writes_gb": ("--max-cache-disk-writes", None),
+    "splash_expert_memory_gb": ("--expert-memory", None),
+    "splash_ple_memory_gb": ("--ple-memory", None),
+    "splash_sparse_kv_memory_gb": ("--sparse-kv-memory", None),
+    "splash_weights": ("--weights", ("original", "auto")),
 }
+_OPTIONAL_PLAN_TUNING = (
+    "splash_project_cache",
+    "splash_max_cache_disk_writes_gb",
+    "splash_expert_memory_gb",
+    "splash_ple_memory_gb",
+    "splash_sparse_kv_memory_gb",
+    "splash_weights",
+)
 _TEMPLATE_BYTES = 1 << 20
 
 
@@ -114,6 +126,23 @@ def worker_entry(runtime):
     return [str(python), str(launcher)]
 
 
+def _config_digest(path):
+    """Only small regular files are eligible for sharing a model-check verdict."""
+    from .gguf import MAX_CONFIG_BYTES
+
+    try:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONFIG_BYTES:
+                return None
+            data = stream.read(MAX_CONFIG_BYTES + 1)
+            if data and len(data) == info.st_size:
+                return hashlib.sha256(data).digest()
+    except OSError:
+        pass
+    return None
+
+
 def annotate_support(outputs, run=subprocess.run):
     """Add ``splash`` to each quantized MLX output: the family Splash's engine finds its config to describe, else its refusal.
 
@@ -128,11 +157,19 @@ def annotate_support(outputs, run=subprocess.run):
         return outputs
     if engine is None:
         return outputs
+    # This invocation checks config bytes with fixed flags, never model weights.
+    # A later scan may see a different runtime or config, so keep verdicts local.
+    verdicts = {}
     for output in outputs:
         if output.get("runtime") is not None or not isinstance(output.get("quantization"), dict):
             continue
+        config = Path(output["path"]) / "config.json"
+        digest = _config_digest(config)
+        if digest in verdicts:
+            output["splash"] = verdicts[digest].copy()
+            continue
         try:
-            result = run([str(engine), "model-check", "mlx-affine", "none", str(Path(output["path"]) / "config.json")],
+            result = run([str(engine), "model-check", "mlx-affine", "none", str(config)],
                          capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             return outputs
@@ -143,11 +180,18 @@ def annotate_support(outputs, run=subprocess.run):
                 family = json.loads(result.stdout)["family"]
             except (ValueError, TypeError, KeyError):
                 continue
-            if isinstance(family, str):
-                output["splash"] = {"family": family}
-            continue
-        refusals = [line[len("error: "):] for line in (result.stderr or "").splitlines() if line.startswith("error: ")]
-        output["splash"] = {"family": None, "reason": refusals[-1] if refusals else None}
+            if not isinstance(family, str):
+                continue
+            output["splash"] = {"family": family}
+        else:
+            refusals = [line[len("error: "):] for line in (result.stderr or "").splitlines() if line.startswith("error: ")]
+            reason = refusals[-1] if refusals else None
+            output["splash"] = {"family": None, "reason": reason}
+            # I/O errors and diagnostics naming one folder belong to that folder only.
+            if not reason or not reason.startswith("no supported model has this architecture") or str(config) in reason:
+                continue
+        if digest is not None and _config_digest(config) == digest:
+            verdicts[digest] = output["splash"]
     return outputs
 
 
@@ -309,7 +353,7 @@ def tuning_arguments(tuning):
             continue
         cli = "--splash-" + flag[2:]
         if choices is not None:
-            if value not in choices:
+            if not isinstance(value, str) or value not in choices:
                 raise _invalid("Splash {0} must be one of {1}.".format(flag[2:], ", ".join(choices)), cli)
             args += [flag, value]
         elif key == "splash_thinking_token_budget":
@@ -321,6 +365,23 @@ def tuning_arguments(tuning):
             if type(value) is not bool:
                 raise _invalid("Splash persistent cache must be on or off.", cli)
             args += [flag] if value else []
+        elif key in ("splash_expert_memory_gb", "splash_ple_memory_gb"):
+            if value == "off":
+                args += [flag, "off"]
+            elif type(value) not in (int, float) or not math.isfinite(value) or not (1 <= value * 1e9 and value <= 4096):
+                raise _invalid(
+                    "Splash {0} must be 'off' or a positive finite value up to 4096 GB (at least one byte).".format(flag[2:]),
+                    cli + "-gb",
+                )
+            else:
+                args += [flag, str(math.floor(value * 1e9))]
+        elif key == "splash_sparse_kv_memory_gb":
+            if type(value) not in (int, float) or not math.isfinite(value) or not (1 <= value * 1e9 and value <= 4096):
+                raise _invalid(
+                    "Splash sparse KV memory must be a positive finite value up to 4096 GB (at least one byte).",
+                    cli + "-gb",
+                )
+            args += [flag, str(math.floor(value * 1e9))]
         elif type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 4096:
             raise _invalid("Splash SSD cache size must be a finite value from 0 to 4096 GB; 0 turns it off.", cli + "-gb")
         else:
@@ -474,7 +535,7 @@ def plan_contribution(local_path, has_repo, repo, hf_cache, adapter_path, jit, r
               "splash_draft_fingerprint": draft["fingerprint"] if draft else None,
               "splash_max_memory_gb": max_memory_gb, "splash_max_context_tokens": max_context_tokens,
               **{key: (tuning or {}).get(key) for key in TUNING
-                 if key not in ("splash_project_cache", "splash_max_cache_disk_writes_gb") or key in (tuning or {})},
+                 if key not in _OPTIONAL_PLAN_TUNING or (tuning or {}).get(key) is not None},
               "splash_chat_template": template["path"] if template else None,
               "splash_chat_template_sha256": template["sha256"] if template else None,
               "weight_format": target["format"], "weight_bytes": target["weight_bytes"],

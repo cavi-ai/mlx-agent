@@ -251,6 +251,7 @@ class _WanDiffusersOperations:
         self.reverify = reverify
         self.components: dict[str, Any] = {}
         self.batch: dict[str, Any] = {}
+        self.batches: tuple[dict[str, Any], ...] = ()
         self.optimizer: Any = None
         self.step = 0
         self.batch_cursor = 0
@@ -273,14 +274,11 @@ class _WanDiffusersOperations:
         if self.request.lora.dropout != 0:
             raise ValueError("wan_runtime_stochastic_recipe_unsupported")
         diffusers = cast(Any, self.importer("diffusers"))
-        transformers = cast(Any, self.importer("transformers"))
         local = {"local_files_only": True, "torch_dtype": self.torch.bfloat16}
         wan = self._path(self.paths.wan_snapshot)
+        # Pre-encoded latents (hidden_states, encoder_hidden_states, clean/noise latents)
+        # are already loaded from the batch artifact; avoid keeping unused T5/VAE resident on MPS.
         self.components = {
-            "text_encoder": transformers.UMT5EncoderModel.from_pretrained(
-                str(wan), subfolder="text_encoder", **local
-            ),
-            "vae": diffusers.AutoencoderKLWan.from_pretrained(str(wan), subfolder="vae", **local),
             "transformer": diffusers.WanTransformer3DModel.from_single_file(
                 self._path(self.paths.high_transformer),
                 config=str(wan),
@@ -298,6 +296,7 @@ class _WanDiffusersOperations:
             component.to(device="mps", dtype=self.torch.bfloat16)
             _require_full_mps(component)
         self.batch = self._load_batch()
+        self.batches = (self.batch,)
         self.reverify()
 
     def eligible_lora_modules(self) -> tuple[str, ...]:
@@ -359,6 +358,15 @@ class _WanDiffusersOperations:
         self._verify()
         self.reverify()
 
+    def trainable_parameter_keys(self) -> tuple[tuple[str, str], ...]:
+        self.reverify()
+        keys: list[tuple[str, str]] = []
+        for prefix, component in self.components.items():
+            for name, parameter in component.named_parameters():
+                if parameter.requires_grad:
+                    keys.append((f"{prefix}.{name}", _lora_target_module(prefix, name)))
+        return tuple(sorted(keys))
+
     def parameter_inventory(self) -> tuple[object, ...]:
         self.reverify()
         values: list[dict[str, object]] = []
@@ -419,7 +427,7 @@ class _WanDiffusersOperations:
         else:
             gradient = self._gradient_norm()
         self.step = step
-        self.batch_cursor = step
+        self.batch_cursor += 1
         self.scheduler_state = {"step": step, "rate_scale": 1.0}
         self._verify()
         self.reverify()
@@ -507,20 +515,26 @@ class _WanDiffusersOperations:
         self.reverify()
         return self._restored
 
+    def _current_batch(self) -> dict[str, Any]:
+        if self.batches:
+            return self.batches[self.batch_cursor % len(self.batches)]
+        return self.batch
+
     def _loss(self) -> Any:
-        predicted = self.torch.empty_like(self.batch["target"])
-        selector = self.batch["transformer_selector"]
+        batch = self._current_batch()
+        predicted = self.torch.empty_like(batch["target"])
+        selector = batch["transformer_selector"]
         for value, name in ((0, "transformer"), (1, "transformer_2")):
             mask = selector == value
             if bool(mask.any().item()):
                 result = self.components[name](
-                    hidden_states=self.batch["hidden_states"][mask],
-                    timestep=self.batch["timestep"][mask],
-                    encoder_hidden_states=self.batch["encoder_hidden_states"][mask],
+                    hidden_states=batch["hidden_states"][mask],
+                    timestep=batch["timestep"][mask],
+                    encoder_hidden_states=batch["encoder_hidden_states"][mask],
                     return_dict=True,
                 )
                 predicted[mask] = result.sample
-        loss = self.torch.nn.functional.mse_loss(predicted, self.batch["target"])
+        loss = self.torch.nn.functional.mse_loss(predicted, batch["target"])
         if not bool(self.torch.isfinite(loss).item()):
             raise ValueError("wan_training_step_invalid")
         return loss

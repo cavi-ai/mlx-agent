@@ -22,7 +22,7 @@ from .models import (
 HF_API = "https://huggingface.co/api/models"
 HF_DATASETS_API = "https://huggingface.co/api/datasets"
 HF_API_HOST = "huggingface.co"
-UA = {"User-Agent": "mlx-scout/0.2 (+https://github.com/cavi-ai/mlx-agent)"}
+UA = {"User-Agent": "mlx-scout/0.2 (+https://git.cavi-ai.xyz/cavi-ai/mlx-agent)"}
 HF_RESPONSE_MAX_BYTES = 8 * 1024 * 1024
 _HTTP_READ_CHUNK_BYTES = 64 * 1024
 HF_CARD_HOST = "huggingface.co"

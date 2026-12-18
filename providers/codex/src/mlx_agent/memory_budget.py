@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
@@ -166,30 +167,57 @@ def expire_external(policy, rows, saved_ns):
     return dict(policy, external=retained)
 
 
-def family(rows, roots, groups=()):
-    found = {pid for pid, row in rows.items() if pid in roots or row['group'] in groups}
-    while True:
-        children = {pid for pid, row in rows.items() if row['parent'] in found}
-        if children <= found:
-            return found
-        found.update(children)
+def _family_lookup(rows, watched_groups):
+    """Share one process index within a single accounting decision."""
+    children = defaultdict(list)
+    members = {group: [] for group in watched_groups}
+    for pid, row in rows.items():
+        children[row['parent']].append(pid)
+        group = members.get(row['group'])
+        if group is not None:
+            group.append(pid)
+
+    def family(roots, groups=()):
+        pending = list(roots)
+        for group in groups:
+            pending.extend(members.get(group, ()))
+        found = set()
+        while pending:
+            pid = pending.pop()
+            # Footprint sampling can remove exited processes between the two passes.
+            if pid in rows and pid not in found:
+                found.add(pid)
+                pending.extend(children.get(pid, ()))
+        return found
+
+    return family
 
 
-def _charged_pids(policy, entries, rows, owner):
-    """PIDs ``account`` can charge: external families, managed workers, and owners."""
+def _process_scope(policy, entries, rows, owner):
+    """Resolve watched PIDs and retain their family lookup for accounting."""
     watched = {owner[0]}
+    if not entries and not policy['external']:
+        return watched, None
+    roots = set()
+    groups = set()
     for binding in policy['external']:
         observed = rows.get(binding['pid'])
         if observed is not None and same_identity(binding['identity'], observed.get('identity')):
-            watched.update(family(rows, {binding['pid']}))
+            roots.add(binding['pid'])
         else:
-            watched.update(family(rows, set(), {binding['group']}))
+            groups.add(binding['group'])
     for entry in entries.values():
         watched.add(entry['owner'][0])
         worker = entry.get('worker')
         if worker is not None:
-            watched.update(family(rows, {worker['pid']}, {worker['pgid']}))
-    return watched
+            roots.add(worker['pid'])
+            groups.add(worker['pgid'])
+    if not roots and not groups:
+        return watched, None
+    # An external root can exit while sampling, leaving its original group.
+    family = _family_lookup(rows, groups | {binding['group'] for binding in policy['external']})
+    watched.update(family(roots, groups))
+    return watched, family
 
 
 def _fill_footprint(rows, pids):
@@ -213,7 +241,8 @@ def account(policy, entries, rows, owner, replacement=None):
     """Count physical process observations once; pending allocations are additional."""
     from .residency import MemoryAdmissionError
 
-    _fill_footprint(rows, _charged_pids(policy, entries, rows, owner))
+    watched, family = _process_scope(policy, entries, rows, owner)
+    _fill_footprint(rows, watched)
 
     def rss(pids):
         values = []
@@ -234,10 +263,10 @@ def account(policy, entries, rows, owner, replacement=None):
         if observed is not None and not observed.get('identity'):
             raise MemoryAdmissionError('memory_unknown', f'Agent process identity is unavailable for PID {binding["pid"]}.')
         if observed is not None and same_identity(binding['identity'], observed.get('identity')):
-            external.update(family(rows, {binding['pid']}))
+            external.update(family({binding['pid']}))
         else:
             # A surviving or ambiguous original group remains charged.
-            external.update(family(rows, set(), {binding['group']}))
+            external.update(family((), {binding['group']}))
     counted = set(external)
     external_bytes = rss(external)
     resident = pending = overhead = 0
@@ -251,7 +280,7 @@ def account(policy, entries, rows, owner, replacement=None):
             # Cold/launching reservations already include worker allocations.
             worker = entry['worker']
             if worker is not None:
-                pids = family(rows, {worker['pid']}, {worker['pgid']})
+                pids = family({worker['pid']}, {worker['pgid']})
                 amount = max(amount, rss(pids - counted))
                 counted.update(pids)
             pending += amount
@@ -265,12 +294,18 @@ def account(policy, entries, rows, owner, replacement=None):
             observed = rows.get(worker['pid'])
             if observed is not None and not same_identity(worker['identity'], observed.get('identity')):
                 raise MemoryAdmissionError('memory_unknown', 'A managed worker identity changed.')
-            pids = family(rows, {worker['pid']}, {worker['pgid']})
+            pids = family({worker['pid']}, {worker['pgid']})
         uncounted = pids - counted
-        # Overlapping process roots cannot be charged twice. The model estimate
-        # is retained when the original process is absent or not yet observable.
-        estimate = 0 if pids and not uncounted else entry['resident_bytes']
-        charged = max(estimate, rss(uncounted))
+        observed_uncounted = rss(uncounted)
+        if uncounted and observed_uncounted > 0:
+            # Resident workers with observable live PIDs are charged by actual
+            # physical footprint rather than an inflated cold static estimate.
+            charged = observed_uncounted
+        else:
+            # Overlapping process roots cannot be charged twice. The model estimate
+            # is retained when the original process is absent or not yet observable.
+            estimate = 0 if pids and not uncounted else entry['resident_bytes']
+            charged = max(estimate, observed_uncounted)
         resident += charged
         counted.update(pids)
         if new_amount is None and 'execution_bytes' in entry:

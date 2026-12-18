@@ -1,5 +1,6 @@
 """Shared reservations use real cross-process locks, without model runtimes."""
 import json
+import os
 from pathlib import Path
 import select
 import subprocess
@@ -20,6 +21,95 @@ class RegistryTests(unittest.TestCase):
 
     def reserve(self, key, resident=80, workspace=10, available=150, headroom=10):
         return self.registry.reserve(key, 'a'*64, resident, workspace, headroom, lambda: available)
+
+    def resident_controller(self):
+        from mlx_agent.jit_serve import ModelWorker
+
+        worker = ModelWorker(dict(local_path=str(self.root.parent), compute_state_dir=self.root.parent / 'compute'))
+        self.registry.process_probe = lambda: {}
+        worker.memory_registry = self.registry
+        self.reserve(worker.memory_token)
+        worker.memory_reservation = self.registry.settle(worker.memory_token)
+        worker.workspace_bytes = 10
+        worker.memory_materialized = True
+        worker.model_state = 'loaded'
+        worker.memory_probe = lambda: self.fail('Pressure checks are disabled')
+        # Give execution admission a real, idle process group without opening a listener.
+        child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                                 stdin=subprocess.PIPE, start_new_session=True)
+        self.addCleanup(child.wait, timeout=5)
+        self.addCleanup(child.stdin.close)
+        worker.process = child
+        return worker
+
+    def test_refused_warm_request_keeps_idle_allocation_and_can_retry(self):
+        from mlx_agent.jit_serve import GatewayError
+
+        worker = self.resident_controller()
+        process = worker.process
+        self.registry.configure_budget(89)
+        path = self.root / 'memory.json'
+        with path.open('rb') as before:
+            with self.assertRaises(GatewayError) as caught:
+                worker.acquire()
+            # A write followed by a rollback would still be visible to other workers.
+            self.assertTrue(os.path.samefile(path, before.fileno()))
+            self.assertEqual(path.read_bytes(), before.read())
+        self.assertEqual(caught.exception.code, 'agent_memory_budget_exceeded')
+        self.assertEqual(worker.active_requests, 0)
+        self.assertEqual(worker.model_state, 'loaded')
+        self.registry.configure_budget(90)
+        worker.acquire()
+        try:
+            self.assertIs(worker.process, process)
+            self.assertEqual(self.registry.snapshot()['reserved_bytes'], 10)
+        finally:
+            worker.release()
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 0)
+
+    def test_warm_request_cannot_ignore_a_transient_registry_lock(self):
+        from unittest.mock import patch
+        from mlx_agent.jit_serve import GatewayError
+
+        worker = self.resident_controller()
+        with patch.object(self.registry, '_locked', side_effect=self.Error('memory_registry_busy', 'busy')) as lock:
+            with self.assertRaises(GatewayError) as caught:
+                worker.acquire()
+        lock.assert_called_once()
+        self.assertEqual(caught.exception.code, 'memory_registry_busy')
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 0)
+        self.assertEqual(worker.active_requests, 0)
+
+    def test_overlapping_requests_share_one_workspace_and_recheck_budget(self):
+        from mlx_agent.jit_serve import GatewayError
+
+        worker = self.resident_controller()
+        self.registry.configure_budget(90)
+        worker.acquire()
+        try:
+            worker.acquire()
+            worker.release()
+            self.assertEqual(self.registry.snapshot()['reserved_bytes'], 10)
+            self.registry.configure_budget(89)
+            with self.assertRaises(GatewayError):
+                worker.acquire()
+            self.assertEqual(worker.active_requests, 1)
+            self.assertEqual(self.registry.snapshot()['reserved_bytes'], 10)
+        finally:
+            worker.release()
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 0)
+
+    def test_warm_admission_preserves_cold_and_execution_reservations(self):
+        self.reserve('a')
+        self.registry.admit_resident('a')
+        with self.assertRaises(self.Error):
+            self.registry.admit_resident('a', workspace_bytes=10)
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 90)
+        self.registry.settle('a')
+        self.registry.reserve_execution('a', 110, lambda: 500)
+        with self.assertRaises(self.Error):
+            self.registry.admit_resident('a', workspace_bytes=10)
+        self.assertEqual(self.registry.snapshot()['reserved_bytes'], 30)
 
     def test_pending_loads_share_headroom_without_counting_resident_bytes_twice(self):
         self.reserve('a')
@@ -127,6 +217,29 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaises(self.Error):self.reserve('b',resident=10,workspace=0,headroom=0,available=35)
         self.registry.set_headroom('a',20)
         self.reserve('b',resident=10,workspace=0,headroom=0,available=35)
+
+    def test_prune_batches_foreign_owners_and_rechecks_missing_or_changed_identities(self):
+        from unittest.mock import patch
+        registry = self.Registry(self.root, owner=(10, 'mine'))
+        rows = {str(pid): {'owner': [pid, identity], 'worker': None, 'phase': 'reserved'}
+                for pid, identity in ((10, 'mine'), (11, 'live'), (12, 'changed'), (13, 'missing'))}
+        with patch('mlx_agent.process_table.identities', return_value={11: 'live', 12: 'other'}) as batch, \
+             patch.object(registry, '_live', side_effect=lambda pid, identity: pid != 13) as live:
+            registry._prune(rows)
+        batch.assert_called_once()
+        self.assertCountEqual(batch.call_args.args[0], [11, 12, 13])
+        self.assertEqual([call.args for call in live.call_args_list], [(12, 'changed'), (13, 'missing')])
+        self.assertCountEqual(rows, ['10', '11', '12'])
+
+    def test_unavailable_owner_snapshot_cannot_reclaim_unknown_workers(self):
+        from unittest.mock import patch
+        rows = {'a': {'owner': [11, 'old'], 'phase': 'resident',
+                      'worker': {'pid': 41, 'identity': 'worker', 'pgid': 41}},
+                'b': {'owner': [12, 'old'], 'phase': 'reserved', 'worker': None}}
+        with patch('mlx_agent.process_table.identities', side_effect=OSError('unavailable')), \
+             patch.object(self.registry, '_live', side_effect=[False, OSError('unknown'), False]):
+            self.registry._prune(rows)
+        self.assertEqual(list(rows), ['a'])
 
     def test_dead_owner_recovery_retains_live_or_unknown_workers_and_ambiguous_launches(self):
         alive={11:True,12:True,41:True}

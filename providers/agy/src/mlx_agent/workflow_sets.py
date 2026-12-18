@@ -1,4 +1,5 @@
 """Private workflow definitions and advisory, non-activating previews."""
+from functools import cache
 import hashlib
 import json
 import math
@@ -15,9 +16,11 @@ from .memory_policy import policy_from_profile, reservation, validate as validat
 from .residency import MemoryRegistry, SCHEMA as REGISTRY_SCHEMA
 from .compute import process_identity
 from .memory_budget import same_identity
-from .serve import (SERVE_RECEIPT_KIND, SERVE_RECEIPT_SCHEMA_VERSION, load_recipes, plan_start, receipts_root, resolve_serve_runtime,
+from .serve import (SERVE_RECEIPT_KIND, SERVE_RECEIPT_SCHEMA_VERSION, ServeBackends, load_recipes, load_serve_backends,
+                    plan_start, receipts_root, resolve_serve_runtime,
                     _argv_matches, _pid_alive, _pid_command, _pid_start)
 from .serve_profiles import SPLASH_FIELDS, SPLASH_TUNING, load_profile
+from .service_registry import discover_ownership
 from .transactions import _atomic_in_directory, _target_locks, _walk_directory
 from .wiring import _MODEL
 
@@ -132,28 +135,34 @@ def delete_workflow(name, root=None):
             os.close(fd)
 
 
-def _member_plan(member, root):
+def _member_plan(member, root, *, load_backends=load_serve_backends):
     repo, path = member.get('repo'), member.get('path')
     if repo is not None and cached_snapshot(repo) is None:
         raise ValueError('Model repository is not cached locally.')
     profile = load_profile(member['profile'], root)
     recipes = load_recipes()
-    runtime, executable = resolve_serve_runtime(repo, path, member['runtime'], recipes)
+    manifests, registries = load_backends(member['runtime'])
+    runtime, executable = resolve_serve_runtime(repo, path, member['runtime'], recipes,
+                                                manifests=manifests, registries=registries)
     if runtime != 'strata' and ('strata_context_tokens' in profile or 'strata_decoding' in profile):
         raise ValueError('Strata profile requires a Strata runtime.')
     if runtime != 'splash' and SPLASH_FIELDS & set(profile):
         raise ValueError('Splash profile requires a Splash runtime.')
+    if runtime != 'mlx_lm' and 'ssd_moe_expert_memory_gb' in profile:
+        raise ValueError('SSD-MoE profile requires an MLX-LM runtime.')
     policy = validate_policy(policy_from_profile(profile))
     if runtime != 'tasks':
         enforce_launch(policy, runtime, True)
     return plan_start(repo, runtime, recipes, port=member['port'], path=path, jit=True,
                       receipts_dir=root, runtime_executable=executable, memory_policy=policy,
+                      manifests=manifests, registries=registries,
                       api_key_file=member.get('api_key_file'),
                       strata_context_tokens=profile.get('strata_context_tokens'),
                       strata_decoding=profile.get('strata_decoding'),
                       splash_max_memory_gb=profile.get('splash_max_memory_gb'),
                       splash_max_context_tokens=profile.get('splash_max_context_tokens'),
-                      splash_tuning={key: profile[key] for key in SPLASH_TUNING if key in profile})
+                      splash_tuning={key: profile[key] for key in SPLASH_TUNING if key in profile},
+                      ssd_moe_expert_memory_gb=profile.get('ssd_moe_expert_memory_gb'))
 
 
 def _hash(value):
@@ -161,20 +170,8 @@ def _hash(value):
 
 
 def _private_json(path):
-    _, directory = _walk_directory(path.parent)
-    try:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        with os.fdopen(fd, 'rb') as stream:
-            info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
-                    or info.st_nlink != 1 or info.st_size > 1024 * 1024):
-                raise ValueError('Unsafe service sidecar.')
-            value = json.loads(stream.read(1024 * 1024 + 1))
-            if not isinstance(value, dict):
-                raise ValueError('Invalid service sidecar.')
-            return value
-    finally:
-        os.close(directory)
+    from .model_serving import _private_json_file
+    return _private_json_file(path)
 
 
 def _reuse_candidate(root, plan):
@@ -205,26 +202,30 @@ def _reuse_candidate(root, plan):
             'receipt_preview_hash': receipt['preview_hash'], 'memory_policy': config['memory_policy']}
 
 
-def _existing_claim_candidate(plan):
+def _discover_legacy_owners():
+    from .model_serving import ModelServingError, _legacy_owners
+    try:
+        found = discover_ownership()
+        return None if found.get('errors') else _legacy_owners(found['services'])
+    except (ModelServingError, OSError, SubprocessError):
+        # A failed scan blocks every role that relies on it, even if the next
+        # read would succeed. A new preview gets a fresh scan.
+        return None
+
+
+def _existing_claim_candidate(plan, *, owners=_discover_legacy_owners):
     """Resolve a compatible claimed generation without attaching to it."""
-    from .model_serving import resolve_model, state_root, _read_claims, _live, _service_info, _legacy_matches
-    from .service_registry import discover_services
-    from .transactions import _assert_safe_directory
+    from .model_serving import resolve_model, state_root, live_claims, _service_info, _legacy_endpoints
     from .worker_transport import gateway_config
     artifact = resolve_model(plan.get('local_path') or plan.get('path') or plan.get('repo'))
     key = hashlib.sha256(artifact.encode()).hexdigest()
     claim_root = state_root()
-    if os.path.lexists(claim_root):
-        _assert_safe_directory(claim_root)
-        info = claim_root.stat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError('Model ownership directory is unsafe.')
-    claims = [row for row in _read_claims(claim_root, key) if _live(row)]
+    claims = live_claims(claim_root, key)
     if not claims:
-        found = discover_services()
-        if found.get('errors'):
+        legacy = owners()
+        if legacy is None:
             raise ValueError('Existing service discovery is uncertain.')
-        if _legacy_matches(artifact, found.get('services', [])):
+        if _legacy_endpoints(legacy.get(artifact, ())):
             raise ValueError('An existing legacy service cannot be bound at this location.')
         return None
     if len(claims) != 1 or claims[0].get('kind') != 'service':
@@ -399,10 +400,13 @@ def preview_workflow(definition, *, receipts_dir=None):
     members, binding, forecasts = {}, {}, {}
     root = receipts_root(receipts_dir)
     planned_artifacts = set()
+    # Each role still checks live claims. Activation and admission discover afresh.
+    owners = cache(_discover_legacy_owners)
+    load_backends = ServeBackends().for_runtime
     for role, member in sorted(definition['members'].items()):
         try:
             from .model_serving import resolve_model, read_policy
-            plan = _member_plan(member, receipts_dir)
+            plan = _member_plan(member, receipts_dir, load_backends=load_backends)
             estimate = reservation(plan.get('memory_policy'), plan)
             artifact = resolve_model(plan.get('local_path') or plan.get('path') or plan.get('repo') or member.get('path') or member.get('repo'))
             allow_duplicate = artifact in read_policy()['duplicate_model_allowlist']
@@ -414,7 +418,7 @@ def preview_workflow(definition, *, receipts_dir=None):
             if os.path.lexists(receipt):
                 candidate = _reuse_candidate(root, plan)
             elif not allow_duplicate or member.get('reuse_existing', False):
-                candidate = _existing_claim_candidate(plan)
+                candidate = _existing_claim_candidate(plan, owners=owners)
                 if candidate and not member.get('reuse_existing', False):
                     raise ValueError('An existing endpoint serves this model; enable reuse_existing to bind it.')
             action = 'reuse' if candidate else 'start'

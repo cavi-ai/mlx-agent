@@ -2,9 +2,132 @@
 
 ## Shared instruction prefixes
 
-A supervised MLX-LM endpoint can reuse a verified leading system instruction and its tool definitions across requests. Set `--shared-prefix-cache-mib` to 16–2048 with `--jit` and `--api-key-file` on both preview and confirmed launch. The key authorizes one project endpoint; everyone holding it shares this prefix cache.
+A supervised MLX-LM endpoint can reuse a verified leading system instruction and its tool definitions across requests. Set `--shared-prefix-cache-mib` to 16–2048 with `--jit` and `--api-key-file` on both preview and confirmed launch. Everyone holding the endpoint key shares this prefix cache.
 
-The budget is included in memory admission. Prefixes stay in worker memory and are released when the worker unloads. Requests without a supported instruction boundary use ordinary generation. The supported runtime is MLX-LM 0.31.3 with MLX 0.32.0; the reviewed runtime files must match the serving preview.
+Reuse requires an exact match of the verified system tokens on the same worker. You can change the user message while keeping the same instructions. If a change to the instructions or tool definitions changes those tokens, the worker processes the new prefix in full. Requests without a supported instruction boundary use ordinary generation. Shared prefixes are unavailable when serving an adapter or a training receipt.
+
+The worker keeps up to 128 prefixes within the configured KV cache budget. It skips any single prefix larger than the budget. If adding a prefix would exceed either limit, the worker evicts the least recently used prefixes first. Memory admission includes the cache budget, and unloading the worker releases the cache.
+
+The supported runtime is MLX-LM 0.31.3 with MLX 0.32.0. The runtime and cache implementation must match the serving preview. Preview again after upgrading either one.
+
+### Choose concurrency from the incoming requests
+
+Use `--auto-prefix-scheduling` when some bursts repeat a system prompt and
+others use independent instructions. Include the flag in both the preview
+and the confirmed launch. Choose at most one scheduling flag. With none
+selected, the gateway uses the normal queue and concurrency limit.
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 256 --auto-prefix-scheduling --json
+```
+
+When one or two eligible requests from one caller are active, a repeat can
+wait briefly for its matching request to finish. The worker can then reuse
+the verified instruction tokens. Independent work keeps the configured
+parallelism. Automatic scheduling preserves caller turns and queue order.
+
+The gateway allows one hold per busy period and resets when idle. A new
+prefix, another caller, a full queue needing space, a failure, cancellation
+or the 250 ms deadline releases the hold. More repeats cannot extend it.
+If the leading generation takes longer, the next request can start before
+the prefix is available.
+
+Check `queue.prefix_scheduling` for the selected mode and `queue.prefix_holds`
+for the number of waits. Compare `inference_telemetry.cache_hits` and latency
+on the same workload. A hold alone does not establish cache reuse.
+
+### Keep a small cache useful across competing instructions
+
+Use `--capacity-prefix-scheduling` for bursts that alternate between more
+instructions than the shared cache can hold. Select it as the only scheduling
+flag on both `serve start` or `serve ensure` previews and confirmed launches.
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 128 --capacity-prefix-scheduling --json
+```
+
+The gateway starts with automatic scheduling. With two distinct instructions
+in flight from one caller, a third may exceed the estimated cache budget.
+The gateway can then wait up to 5 ms for one of the next two requests to
+repeat an active instruction. A match switches that burst to pairs.
+When the queue head or the first repeat in a pair matches the request that
+just finished, it can take the free slot while the other request runs. The
+queue keeps the order of matching requests and the same limits on passing
+waiting work as adaptive scheduling. Choose automatic scheduling to
+preserve queue order.
+
+Pairs end when the next four eligible jobs show no further reuse, the queue
+drains or a competing caller needs service. A cancellation, failure or full
+queue needing space also restores the configured limit. The 5 ms window
+applies once per busy period. Adaptive waits for an active peer still have
+their own 250 ms deadline.
+
+The estimate uses model dimensions, two bytes per KV element and about four
+serialized bytes per token. Templates, tools and language can affect the
+estimate. Unknown dimensions fall back to automatic scheduling. The worker
+still checks exact tokens and enforces the configured byte limit.
+When an estimate is available, `queue.capacity_groups` counts switches to
+pairs. Check actual cache hits, tail latency and memory on your own traffic.
+
+### Schedule one request at a time
+
+For queued work that alternates between more system prompts than the cache
+can hold, try `--serial-prefix-scheduling` with `--shared-prefix-cache-mib`.
+Include both flags in the preview and the confirmed launch.
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 128 --serial-prefix-scheduling --json
+```
+
+This option limits the endpoint to one active request. Compare time to first token and completed
+requests per second on your workload before choosing serial operation.
+
+After a successful request, the scheduler first selects the next caller by
+deficit round robin. If the same caller has the next turn, the first matching
+request among that caller's next four may run first. A waiting request can be
+passed only once. Queue positions update after a promotion.
+
+Scheduling compares short-lived digests of leading text system messages,
+tool definitions and chat template options. The system messages must lead
+directly into a user message. Requests larger than 256 KiB and unsupported
+message layouts keep their places. The worker verifies the actual tokens
+before reusing any cache entry.
+
+### Group requests with reusable prefixes
+
+Use `--adaptive-prefix-scheduling` for bursts that revisit several long system
+prompts. Include it with `--shared-prefix-cache-mib` in both the preview and
+confirmed launch.
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime mlx_lm --jit --api-key-file /private/endpoint.key --shared-prefix-cache-mib 256 --adaptive-prefix-scheduling --json
+```
+
+Adaptive scheduling allows at most two active requests and respects a lower
+configured limit. When a caller has the queue to itself, the gateway looks
+for likely matches among the next four eligible requests. It can wait for an
+active peer to finish, then admit two matching requests together or let one
+match run alone. The gateway sets a 250 ms deadline for each hold, then
+resumes normal admission. A competing caller, cancellation or failed request
+ends the hold early. The gateway never waits for a future request to arrive.
+
+At most one group of up to two requests can pass a waiting request. The same
+message, size and token verification rules as serial scheduling apply.
+`queue.prefix_holds` counts decisions to leave one slot temporarily idle.
+`queue.prefix_promotions` counts individual requests moved forward.
+
+Size the cache for the model's key and value tensors. The same prompt length
+can require different budgets on different models. Check cache hits, time to
+first token, tail latency and requests per second together. For mostly unique
+prompts or long generations, the default order may give better throughput.
+
+## Prompt prefix cache
+
+A JIT MLX-VLM endpoint can reuse the prompt prefix of an earlier request, so a growing agent
+conversation prefills only its new tokens. Set `--prefix-cache-gib` to 1–64 with `--jit` on both
+preview and confirmed launch. The worker starts with MLX-VLM automatic prefix caching resident in
+memory only, bounded by that budget; nothing is written to disk. The budget is included in memory
+admission. Responses report reused tokens as `cache_read_input_tokens`.
 
 ## Shared agent memory budget
 
@@ -49,11 +172,15 @@ accounted totals and each active allocation's `execution_bytes` ceiling.
 Observed allocations consume that reservation, avoiding a second charge as a
 worker grows. Completion releases workspace while retaining any idle weights.
 
-An uncapped task keeps exclusive host execution and the existing remaining-pool
-ceiling. Without a shared budget, all execution remains exclusive; a configured
-task cap still sets its MLX memory guideline. Conversion, training, cache
-maintenance and other non-serving operations always require exclusive ownership.
-Each shared execution persists its process identity and worker group separately;
+An uncapped task reserves its model and workspace estimate, not the remaining
+pool. The remaining capacity only bounds its MLX memory guideline, so other
+jobs that fit beside it are admitted. Memory admission decides concurrency for
+every model job with a weight estimate: served text routes, typed task routes,
+durable tasks and `convert` inference verbs reserve their estimate and run
+beside each other while system headroom and any shared budget allow. Without a
+shared budget, system headroom alone decides. Conversion, training, laboratory
+runs and models whose weights cannot be measured still require exclusive
+ownership. Each shared execution persists its process identity and worker group separately;
 orphaned groups retain ownership until confirmed stopped. Legacy ownership
 records continue to block admission while their owner or group may be alive.
 
@@ -90,6 +217,8 @@ arguments. The source must be cached; use `--path /absolute/local/model`
 instead of `--repo` for another local directory. The runtime executable must
 already be installed, and the port must be free and unclaimed by wired configs.
 Binding is loopback-only.
+
+Eager MLX-LM with `--path` checks `/health` after model load; it needs no Hub cache.
 
 A receipt records the PID, arguments, port, and log. Status cross-checks receipts
 against live processes; an accepted launch is not proof the model finished loading.
@@ -146,6 +275,21 @@ Standalone managed inference reports when another model operation is in progress
 or returns the existing service details. If ownership cannot be established,
 inspect the existing service and its processes before retrying.
 
+Workflow previews share one scan of existing services across roles that lack a
+current claim. Each role still checks its own claim. Starting a model checks
+ownership again using receipts, gateway configuration and process identity.
+These checks work even when a gateway cannot report its memory state.
+Use `serve discover` to inspect that state.
+
+Choosing `mlx_lm` or `mlx-vlm` checks just that backend's installed model types.
+An unreadable vision package, for example, cannot block an explicit text plan.
+The `auto` and `tasks` choices inspect all backends to identify the model's task.
+
+Each workflow preview or stage estimate shares successful backend checks across
+roles. Each role still checks its own model files and profile.
+After installing or removing a backend, run the preview again to see the change.
+Activation rechecks the backend before starting each role.
+
 To allow multiple instances of a specific local model, review and confirm an exact
 path or cached repository selector. The policy applies to the current user and
 leaves authentication and memory admission in effect:
@@ -169,6 +313,26 @@ include another known location. Discovery is read-only; each result includes its
 receipt location, process identity and reported model residency. An unloaded JIT
 gateway can remain available to clients.
 
+On macOS, discovery looks for unregistered gateways in the current user's
+processes. It reads argument boundaries directly, so spaces in receipt paths
+are preserved. If the native lookup is unavailable, discovery falls back to
+`ps` within the same two-second scan budget. Other platforms use `ps`.
+
+Each discovery pass checks process start times and commands in batches of up
+to 50 receipts across locations. After reading ownership records, discovery
+checks the owners again in a fresh batch. It retries missing process details
+individually within the same deadline. If the process, receipt or ownership
+record changes during verification, the service stays visible with a null
+`service_id` and no `endpoint`. Refresh discovery before using that service.
+
+Invalid process IDs and incomplete scans appear in `errors` alongside the
+services found. Discovery examines up to 400 directory entries and reports
+up to 50 service receipts per location. Other files count toward the scan
+limit. The live gateway scan reports incomplete results if it runs out of
+time or exceeds 65,536 processes, 32 distinct locations or two million
+argument bytes (two million characters of output with `ps`). Resolve any
+reported errors before starting another copy of a model.
+
 Discovery skips missing registered receipt directories before applying its
 32-location limit. Explicit locations and live gateway locations are still
 checked, and corrupt or unsafe registrations remain errors. The index scan is
@@ -184,14 +348,20 @@ separately from services found elsewhere.
 ## Front door
 
 `serve front-door` puts one authenticated loopback port in front of every
-discovered route that verifies the same API key:
+discovered route that verifies the same API key. MLX Agent can manage the
+shared key from the CLI. Choose an existing private directory outside the
+model tree and create the file once.
 
 ```bash
-mlx-agent serve front-door --port 8090 --api-key-file /absolute/private/model.key
+key_file=/absolute/private/model.key
+mlx-agent serve key create --api-key-file "$key_file" --json
+mlx-agent serve key inspect --api-key-file "$key_file" --json
+mlx-agent serve front-door --port 8090 --api-key-file "$key_file"
 ```
 
-Start each route with the same key, through `--api-key-file` or
-`--api-key-sha256`. The front door lists only live JIT gateways and typed
+Pass the same `--api-key-file` to each route's `serve start` preview and
+confirmed launch. A client that already manages the secret can pass its
+verification digest with `--api-key-sha256`. The front door lists only live JIT gateways and typed
 endpoints whose receipts record that key digest. Routes without a key, with
 another key or with a changed process are never listed or forwarded to.
 Repeat `--receipts-dir PATH` to include locations outside the service index.
@@ -208,7 +378,9 @@ Responses, including event streams, are relayed as they arrive.
 
 Route discovery refreshes at most once per cache interval during normal traffic.
 The front door serves the last complete table during a refresh or brief discovery
-failure. If a route refuses a connection, the front door can refresh and connect
+failure. If a refresh worker cannot start, a subsequent request can retry after
+the refresh interval. The previous table still expires after 30 seconds.
+If a route refuses a connection, the front door can refresh and connect
 to its replacement before sending the request. A request already sent is never
 replayed.
 
@@ -286,9 +458,8 @@ same fingerprint before loading. No runtime source or model code is downloaded.
 
 ## Repeated-image acceleration
 
-Add `--vision-cache` to both preview and confirmation to reuse Qwen2.5-VL and
-Qwen3-VL image features across questions about the same image, including dense
-and MoE Qwen3-VL models.
+Add `--vision-cache` to both preview and confirmation to reuse image features
+across questions about the same image on dense and MoE Qwen3-VL models.
 It preserves all DeepStack features and uses the installed MLX-VLM
 0.8.0+111ac66 backend with MLX/MLX-metal 0.32.4, MLX-LM 0.32.2, NumPy 2.5.3 and
 Transformers 5.18.0.
@@ -348,6 +519,43 @@ hashes (`decode_profile`) and requires a fresh preview if they change. A foreign
 entrypoint retains its native arguments and records `adapter_enabled: false`.
 Other serving runtimes reject the option. It can be combined with `--m5-prefill`.
 
+## SSD-tiered MoE serving
+
+Add `--ssd-moe-expert-memory-gb` (a finite value from `0.1` to `4096` GB) to
+preview and confirm a JIT MLX-LM endpoint that pins dense weights in Unified RAM
+and streams routed Mixture-of-Experts (MoE) experts from local SafeTensors
+shards through a fixed-budget 2Q cache:
+
+```bash
+python3 scripts/mlx-agent serve start --path /absolute/local/moe-model --runtime mlx_lm --jit --ssd-moe-expert-memory-gb 12 --json
+python3 scripts/mlx-agent serve start --path /absolute/local/moe-model --runtime mlx_lm --jit --ssd-moe-expert-memory-gb 12 --confirm --preview-hash <hash> --json
+```
+
+This option requires `--runtime mlx_lm` (or `--runtime auto` resolving to
+`mlx_lm`) and `--jit`, and can also be stored in a named profile via
+`serve profile save --ssd-moe-expert-memory-gb <gb>` for reuse with
+`serve start --profile` or workflow sets. It cannot be combined with `--adapter-path`,
+`--training-receipt`, `--m5-prefill`, `--prompt-lookup`, `--vision-cache`, or
+`--shared-prefix-cache-mib`.
+
+During preview, `mlx-agent` reads the local `.safetensors` JSON headers.
+Preview refuses non-MoE checkpoints, checkpoints with additive expert projection
+biases, and budgets that classify as `insufficient_ram`. Local `--path`
+directories reject symbolic links; `--repo` permits Hugging Face Hub snapshot
+symlinks confined to the sibling `blobs/` directory.
+
+Tiered memory admission accounts for pinned dense weights, the expert cache,
+and staging for an I/O-sized batch of expert weights, plus KV cache and runtime
+headroom. The worker evaluates each batch before loading the next.
+The preview, worker config, receipt, and status record `ssd_moe_profile`,
+including the runtime source fingerprint, tier classification, layout, and
+estimated resident bytes. Changed runtime sources or dependencies require a
+fresh preview. Like `--m5-prefill`, the wrapper wraps only a matching
+current-interpreter `mlx_lm.server` entrypoint; foreign or unavailable
+entrypoints retain native launch arguments with `adapter_enabled: false`. See
+[SSD-tiered MoE expert streaming](../reference/ssd-moe-tiering.md) for indexing,
+tier policy, and inspection details.
+
 ## Splash
 
 `--runtime splash` serves local weights through an installed Splash 1.7.0 or
@@ -382,6 +590,18 @@ draft in the Hugging Face cache. Splash refuses to start without one.
 `convert scan` reports each quantized MLX output's Splash family, as Splash's
 engine checks its configuration.
 
+Qwen4-35B-A3B requires [Splash 1.7.6](https://github.com/incoai/splash/releases/tag/1.7.6)
+or later. Cache the MLX checkpoint and its RadixArk DFlash2 draft before serving:
+
+```bash
+hf download mlx-community/Qwen4-35B-A3B-4bit
+hf download RadixArk/Qwen4-35B-A3B-Dflash2
+python3 scripts/mlx-agent serve start --repo mlx-community/Qwen4-35B-A3B-4bit --runtime splash --json
+```
+
+Review the preview and repeat the serve command with
+`--confirm --preview-hash <hash>`.
+
 - `--splash-draft-model` selects a local DFlash2 draft directory
   (`config.json` with `dflash_config`, and safetensors weights).
 - `--splash-max-memory-gb` caps Splash memory in decimal GB (1–1024).
@@ -402,6 +622,10 @@ default:
 | `--splash-max-cache-disk-gb` | 0–4096 decimal GB | SSD prompt cache quota; `0` turns the cache off. |
 | `--splash-project-cache` | lowercase project name | Names the persistent SSD cache for a keyed project endpoint. |
 | `--splash-max-cache-disk-writes-gb` | positive decimal GB | Limits daily writes to a named project cache. |
+| `--splash-expert-memory-gb` | positive decimal GB (≤4096) or `off` | Fixed RAM store for routed MoE experts streamed from SSD (Splash 1.7.6+); `off` loads all experts into RAM. |
+| `--splash-ple-memory-gb` | positive decimal GB (≤4096) or `off` | RAM row cache for PLE n-gram tables streamed from SSD (Splash 1.7.6+); `off` loads the whole table into RAM. |
+| `--splash-sparse-kv-memory-gb` | positive decimal GB (≤4096) | RAM cache for SSD-backed block-sparse KV blocks (Splash 1.7.6+). |
+| `--splash-weights` | `original`, `auto` | Weight loading format (Splash 1.7.6+): `original` keeps stored precision; `auto` loads BF16/F16 projections, experts, and output head as Q8_0. |
 | `--splash-chat-template` | file | A local Jinja chat template used in place of the model's own. |
 
 A named project cache requires JIT, an API key file or digest, and explicit positive disk and write caps. Use a dedicated keyed endpoint for the project and give its key only to profiles joining that project. Persisted cache state can include conversation data. Start the endpoint from a receipts location whose directory path is protected against changes by other users. On macOS, the cache path must also be free of ACL entries that grant access. Splash's native defaults apply to options left unset.
@@ -428,7 +652,9 @@ The gateway starts Splash's own Python launcher with a fresh worker key in
 `SPLASH_API_KEY` and its process ID in `SPLASH_APP_PID`, so Splash stops when
 the gateway exits. Requests reach Splash under its served name. Memory
 admission reserves `--splash-max-memory-gb` when it is set, otherwise the
-target and draft weights plus 10% and 1.5 GB.
+target and draft weight estimate described under cold-load admission. With
+`--admission-basis estimate`, a set limit stays Splash's memory limit and
+admission reserves the weight estimate, bounded by that limit.
 
 ## Load on request
 
@@ -484,14 +710,29 @@ precedence. Typed task endpoints do not accept these defaults.
 SHA-256 instead of its text. Its `inference_telemetry` schema 1 reports counters
 for that gateway process: accepted, completed, failed and measured requests;
 reported input/output tokens; and the latest response duration and output rate.
-The duration includes admission, loading and response time, so this rate is
-end-to-end response throughput rather than the model's decode speed.
-`last_request` also splits the response into stages: `wait_seconds` (loading and
-queueing until a worker accepts the request) and, for streamed replies,
-`first_token_seconds`, `prompt_tokens_per_second` (input tokens over the time from
-acceptance to the first generated text) and `decode_tokens_per_second` (output
-tokens after the first, over the remaining time). Unstreamed replies report `null`
-for the streamed fields.
+For admitted requests, `response_seconds` starts at queue entry and includes
+worker loading and response time. The output rate uses this whole duration.
+Requests rejected or cancelled before admission leave the counters unchanged.
+
+In `last_request`, `wait_seconds` runs from queue entry until a worker accepts
+the request. For streams, `first_token_seconds` runs from the same queue entry
+until the first generated text. The prompt and decode rates measure separate
+stages. `prompt_tokens_per_second` uses the time from worker acceptance to
+first output, and `decode_tokens_per_second` counts subsequent tokens over
+the remaining time. Unstreamed replies report `null` for these streamed fields.
+Queue wait stays out of the service duration used to estimate future waits.
+
+`queue.prefix_promotions` counts changes in dispatch order. To check actual
+reuse, inspect `inference_telemetry`. Only successful replies with a valid
+`usage.prompt_tokens_details.cached_tokens` count toward
+`cache_measured_requests`. For that subset, `cache_hits` counts requests with
+positive reuse and `cached_tokens` and `uncached_tokens` sum prompt tokens.
+Those three totals are `null` until a worker reports cache usage.
+
+`last_request` includes both token counts and, for measured streams,
+`uncached_tokens_per_second`. The prefill estimate uses the uncached count
+when available and falls back to the full prompt count for workers that
+omit cache usage. A fully cached prompt adds no prefill speed sample.
 
 Token totals include only completed replies with valid worker-reported usage.
 `measured_requests` identifies that subset; missing usage is `null`, not an estimate
@@ -579,7 +820,9 @@ and endpoint when starting. Strata profiles can also include a model budget,
 context and decoding settings. Splash profiles can include `--splash-max-memory-gb`
 and `--splash-max-context` startup limits and every Splash tuning option except
 `--splash-chat-template`; they cannot be combined with a model budget or Strata
-settings. Options given at start override the profile. Settings stay under the
+settings. SSD-MoE profiles can include `--ssd-moe-expert-memory-gb` (`0.1`–`4096` GB)
+for JIT MLX-LM endpoints and workflow members; they cannot be combined with
+Splash or Strata settings. Options given at start override the profile. Settings stay under the
 selected receipts directory.
 
 ```bash
@@ -659,7 +902,25 @@ reclamation. Omitting `--unload-under-pressure` in a policy replacement disables
 both the loaded-request guard and pressure unloading.
 
 Before a guarded cold load, fresh OS headroom must cover estimated local weight
-bytes × 1.10, a 1.5 GB runtime allowance, and the requested reserve in decimal GB.
+bytes × (1 + weight overhead), a runtime allowance, and the requested reserve in
+decimal GB. These are policy settings, accepted by `serve start`, `serve policy`
+and `serve profile save`; omitted settings use the defaults below, and a policy
+replacement that omits one returns it to its default.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--weight-overhead` | `0.10` | Fraction (0–1) added to weight bytes |
+| `--runtime-allowance-gb` | `1.5`; Strata `5` | Runtime workspace (0–1024 GB) |
+| `--admission-basis` | `limit` | With a runtime memory limit such as `--splash-max-memory-gb`: `limit` reserves the limit; `estimate` reserves the weight estimate, bounded by the limit |
+| `--available-pages` | `free,inactive` | macOS `vm_stat` page classes counted as available, from `free`, `inactive` and `speculative`; Linux uses `MemAvailable` |
+
+```bash
+python3 scripts/mlx-agent serve policy --port 8080 --expected-pid <gateway-pid> --idle-timeout 0 --unload-under-pressure --min-headroom-gb 16 --admission-basis estimate --json
+```
+
+With `--admission-basis estimate`, growth above the estimate is bounded by the
+runtime's own memory limit and protected after loading by
+`--unload-under-pressure`.
 
 Add `--context-tokens N` (1024–1048576, with `--min-headroom-gb`) to also cover
 the KV cache for N tokens: 2 × layers × KV heads × head dimension × 2 bytes per
@@ -702,15 +963,34 @@ printed `launchctl bootstrap` command yourself. JIT does not support direct
 
 ## API key authentication
 
+Use `serve key create` for a new key or `serve key inspect` for an existing
+file. To bring an existing key from a credential manager into a new file,
+pipe it to `serve key import` on standard input. For an existing service,
+provide its reviewed SHA-256 digest to guard against importing the wrong key.
+
+```bash
+mlx-agent serve key import --api-key-file "$key_file" --expected-sha256 "$digest" --json < "$private_source"
+mlx-agent serve key inspect --api-key-file "$key_file" --expected-sha256 "$digest" --json
+```
+
+Creation and import write a new owner-only file with mode `0600` and refuse
+to replace any entry. Import requires redirected or piped input. All three
+commands return only the file path and `api_key_sha256` in their result data.
+An optional frontend can use this digest for its launch request. Clients still
+need the original key to authenticate. A digest cannot recover the secret.
+
+To rotate, create a separate file, review the new route previews, and switch
+the routes, front door and clients together. Creating or importing a file
+leaves running services unchanged.
+
 Add `--api-key-file /absolute/private/key` to both preview and confirmation
 for a supervised loopback endpoint. The file must be an owned regular file
 readable only by its owner, containing a 32–256 character URL-safe API key.
 Keep it outside the model directory. Clients send `Authorization: Bearer KEY`
 or `x-api-key: KEY`; never put the key in URLs or command arguments.
 
-The native app instead keeps generated keys in Keychain and passes the
-verification digest with `--api-key-sha256`. Select one credential source.
-Plans, receipts and process arguments contain the digest, never the API key.
+Select one credential source per launch. Plans, receipts and process
+arguments can contain the digest or file reference. Keep the raw key private.
 Authentication requires JIT for chat runtimes and is also available for typed
 model endpoints. Omitting it preserves existing local access.
 
@@ -761,6 +1041,10 @@ raw model listener before claiming backend isolation. `--describe` reports the
 ## Typed model endpoints
 
 For a supported local non-chat model, preview with `--runtime auto` or `tasks`.
+For backends that use `/v1/models` for readiness, the server must return a model
+list with an identifier before startup succeeds. An empty HTTP response leaves
+the endpoint unready. Check the server log if startup times out.
+
 The selected backend must already be installed. The endpoint binds one local
 model and advertises its supported `task_kinds` at `GET /v1/models`. It never
 executes code from a model repository or downloads weights.
@@ -772,8 +1056,10 @@ python3 scripts/mlx-agent serve start --path /absolute/local/model --runtime aut
 Confirm with the same arguments and the returned preview hash. Use
 `--keep-loaded --no-release-after-request` to retain the loaded model between
 jobs instead. The default for typed endpoints releases weights after each job.
-By default, a job that cannot acquire host compute fails with `compute_busy`;
-any retained idle model stays loaded for retry. Set `--execution-wait 30` to
+By default, a job that cannot acquire host compute fails with `compute_busy`
+while an exclusive operation such as conversion or training owns the host, and
+a job whose estimate does not fit fails with a memory admission error; any
+retained idle model stays loaded for retry. Set `--execution-wait 30` to
 wait up to 30 seconds instead. Cancelling a waiting job preserves its idle model.
 `serve policy` can change either mode on an owned endpoint. Manual `serve unload`
 releases idle weights without closing its port; active jobs must finish or be
@@ -785,9 +1071,10 @@ Text KV estimates and Strata allocation budgets apply to their own runtimes.
 JIT and typed task endpoints coordinate estimated memory admission on the host.
 Pending loads and task workspace share the largest headroom reserve configured
 by their registered endpoints. Allocated resident weights are already reflected
-in OS headroom and are not deducted again. Coding workers retain their runtime
-and configured KV/expert-cache growth allowances while loaded; task workspace
-is released after job completion.
+in OS headroom and are not deducted again. Coding workers reserve runtime and
+configured KV/expert-cache growth allowances while serving requests. They
+release those reservations when idle. Task workers release workspace after
+job completion.
 These admission estimates are not OS-enforced process memory limits.
 
 Status includes `memory_reservation` with the endpoint allocation and a shared
@@ -797,11 +1084,21 @@ cache-hit counts, load time, and MLX active, cache and peak bytes. Unavailable
 allocator measurements are `null`. Cold coding allocations remain reserved
 until inference output is observed; HTTP readiness alone does not release them.
 
+When a warm chat worker needs its workspace again, the gateway checks the
+shared budget and restores the reservation under one lock. Concurrent requests
+share that workspace. If the budget is exhausted or the registry is busy,
+the request returns HTTP 503 and the previous reservation stays intact.
+
 Submit `POST /v1/tasks` with `{"kind":"...","parameters":{...}}`, using a kind
 advertised by that endpoint and the parameters in the [task contract](tasks.md).
-The model path is bound by the endpoint, not selectable in the request. One job
-runs at a time; another submission while busy is refused. Accepted jobs have
-private durable input snapshots and validated, hashed results.
+The endpoint binds the model path. One job runs at a time and up to 32 more
+wait by default. A full queue returns HTTP 429 with `Retry-After`. Accepted
+jobs have private durable input snapshots and validated, hashed results.
+
+Submission and status responses take one queue reading for the JSON body
+and HTTP headers. The first waiting job has position 1. Position 0 means
+the job is outside the waiting queue. The body reports estimated wait in
+seconds and `X-MLX-Estimated-Wait-Ms` reports the same estimate in milliseconds.
 
 Read `GET /v1/tasks/ID` and `GET /v1/tasks/ID/result`; cancel with
 `POST /v1/tasks/ID/cancel` and `{}`. Download generated WAV, PNG, MP4 or GLB files
@@ -847,10 +1144,11 @@ endpoints `POST /v1/systemone`.
 Resident coding, vision and typed-model endpoints coordinate host execution
 ownership with other guarded model operations. Idle endpoints retain their weights without
 holding execution ownership. Requests to one text backend can use its native
-batching. Without a shared memory budget, another model waits or receives
-HTTP 503 `compute_busy`. With that budget, served text routes and capped task
-routes share execution subject to memory admission. Uncapped task routes and
-non-serving operations remain exclusive.
+batching. Served text routes, capped and uncapped task routes, idle unloads and
+allocator cache maintenance hold shared execution; memory admission decides
+whether another model runs beside them. Another model waits or receives HTTP 503
+`compute_busy` only while an exclusive operation, such as conversion, training
+or a model without a weight estimate, owns the host.
 
 `--execution-wait` accepts 0–3600 seconds and defaults to 0. It is available on
 `serve start`, `serve policy` and saved profiles. Waiting requests count toward
@@ -892,6 +1190,11 @@ python3 scripts/mlx-agent serve policy --port 8085 --expected-pid <gateway-pid> 
 python3 scripts/mlx-agent serve reclaim-cache --port 8085 --expected-pid <gateway-pid> --json
 ```
 
+With pressure reclaim and pressure unloading enabled, an idle worker uses
+the same headroom reading for both decisions while cache is available.
+Low headroom triggers cache reclaim first. Idle deadlines and budget changes
+still apply.
+
 Use `--clear-allocator-cache-limit` to restore the worker's original limit.
 The cache flags also work with `serve profile save`; explicit launch flags override
 saved values. A profile that retains weights should use `--keep-loaded
@@ -913,7 +1216,7 @@ Apply settings through the protected `POST /_mlx/policy`, for example:
 
 `POST /_mlx/cache` with an empty JSON object reclaims an idle loaded worker's
 free buffers immediately. It requires the endpoint control token. Active jobs
-return `model_busy`; host contention returns `compute_busy`. Automatic maintenance
+return `model_busy`; an exclusive host owner returns `compute_busy`. Automatic maintenance
 defers during contention. Saved changes during a job apply at its next safe
 boundary. Reclamation never starts an unloaded model.
 

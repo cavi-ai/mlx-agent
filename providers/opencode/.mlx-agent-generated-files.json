@@ -12,6 +12,7 @@
     "plugins/mlx-agent-command.ts",
     "plugins/mlx-agent-provider.ts",
     "skills/mlx-adopt/SKILL.md",
+    "skills/mlx-agent/SKILL.md",
     "skills/mlx-bench/SKILL.md",
     "skills/mlx-doctor/SKILL.md",
     "skills/mlx-fleet/SKILL.md",

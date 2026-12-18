@@ -8,11 +8,11 @@
     "license": "MIT"
   },
   "release": {
-    "version": "0.17.0",
+    "version": "0.18.0",
     "channel": "source-checkout"
   },
   "links": {
-    "repository": "https://github.com/cavi-ai/mlx-agent",
+    "repository": "https://git.cavi-ai.xyz/cavi-ai/mlx-agent",
     "installation": "docs/install/index.md",
     "documentation": "README.md"
   },
@@ -139,6 +139,13 @@
       "scopes": ["user", "project"],
       "commands": ["mlx-scout", "mlx-adopt", "mlx-wire", "mlx-bench", "mlx-doctor", "mlx-watch", "mlx-fleet", "mlx-task"]
     },
+    "pi": {
+      "install_guide": "docs/install/pi.md",
+      "minimum_version": "1.8.0",
+      "last_tested_version": "1.8.0",
+      "scopes": ["user", "project"],
+      "commands": []
+    },
     "agentskills": {
       "install_guide": "docs/install/index.md",
       "minimum_version": "not established",
@@ -149,10 +156,10 @@
   },
   "scopes": ["user", "project"],
   "lifecycle_commands": {
-    "install": "python3 scripts/mlx-agent install claude codex agy opencode openclaw hermes gemini agentskills --scope user --dry-run --json",
-    "verify": "python3 scripts/mlx-agent doctor claude codex agy opencode openclaw hermes gemini agentskills --scope user --json",
-    "update": "python3 scripts/mlx-agent update claude codex agy opencode openclaw hermes gemini agentskills --scope user --dry-run --json",
-    "uninstall": "python3 scripts/mlx-agent uninstall claude codex agy opencode openclaw hermes gemini agentskills --scope user --dry-run --json"
+    "install": "python3 scripts/mlx-agent install claude codex agy opencode openclaw hermes gemini pi agentskills --scope user --dry-run --json",
+    "verify": "python3 scripts/mlx-agent doctor claude codex agy opencode openclaw hermes gemini pi agentskills --scope user --json",
+    "update": "python3 scripts/mlx-agent update claude codex agy opencode openclaw hermes gemini pi agentskills --scope user --dry-run --json",
+    "uninstall": "python3 scripts/mlx-agent uninstall claude codex agy opencode openclaw hermes gemini pi agentskills --scope user --dry-run --json"
   },
   "verification_evidence": {
     "compatibility_matrix": "compatibility/providers.json",
@@ -191,6 +198,11 @@
         "schema_validation": "supported",
         "cli_smoke": "fixture",
         "last_tested": "2026-11-22"
+      },
+      "pi": {
+        "schema_validation": "supported",
+        "cli_smoke": "fixture",
+        "last_tested": "2026-12-04"
       },
       "agentskills": {
         "schema_validation": "supported",

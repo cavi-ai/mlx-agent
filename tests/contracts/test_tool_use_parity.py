@@ -12,7 +12,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 GENERATOR_PATH = ROOT / "scripts" / "generate_adapters.py"
-PROVIDERS = ("claude", "codex", "agy", "opencode", "agentskills")
 
 
 def load_generator():
@@ -54,7 +53,7 @@ class ToolUseGeneratedParityTests(unittest.TestCase):
         self.assertIn("automatic model downloads are disabled", canonical_guidance)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            generator.generate(PROVIDERS, root)
+            generator.generate(generator.SUPPORTED_PROVIDERS, root)
             root_targets = (
                 Path("commands/mlx-scout.md"),
                 Path("commands/mlx-adopt.md"),
@@ -73,6 +72,10 @@ class ToolUseGeneratedParityTests(unittest.TestCase):
                     "skills/mlx-adopt/SKILL.md",
                 ),
                 "agy": (
+                    "skills/mlx-scout/SKILL.md",
+                    "skills/mlx-adopt/SKILL.md",
+                ),
+                "gemini": (
                     "skills/mlx-scout/SKILL.md",
                     "skills/mlx-adopt/SKILL.md",
                 ),
@@ -117,10 +120,10 @@ class ToolUseGeneratedParityTests(unittest.TestCase):
         generator = load_generator()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            generator.generate(PROVIDERS, root)
+            generator.generate(generator.SUPPORTED_PROVIDERS, root)
             canonical_adoption = (ROOT / "src" / "mlx_agent" / "adoption.py").read_bytes()
             runtime_packages = ("codex", "agy")
-            for provider in ("opencode", "agentskills"):
+            for provider in ("opencode", "gemini", "pi", "agentskills"):
                 with self.subTest(provider=provider):
                     self.assertEqual([], [
                         path for path in inventory_paths(root / "providers" / provider)
@@ -168,12 +171,12 @@ class ToolUseGeneratedParityTests(unittest.TestCase):
         generator = load_generator()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            generator.generate(PROVIDERS, root)
+            generator.generate(generator.SUPPORTED_PROVIDERS, root)
             stale = root / "providers" / "codex" / "skills" / "mlx-adopt" / "SKILL.md"
             stale.write_text("stale\n", encoding="utf-8")
             self.assertIn(
                 stale.relative_to(root),
-                generator._check(PROVIDERS, root),
+                generator._check(generator.SUPPORTED_PROVIDERS, root),
             )
 
 

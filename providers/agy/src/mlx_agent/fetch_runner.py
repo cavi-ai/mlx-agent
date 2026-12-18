@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -154,7 +155,11 @@ def main(argv=None, download=None, opener=None):
         if arguments.allow and len(arguments.allow) == 1 and arguments.allow[0].endswith("/*"):
             result["subfolder"] = arguments.allow[0][:-2]
     result["finished_at"] = datetime.now(timezone.utc).isoformat()
-    Path(arguments.marker).write_text(json.dumps(result, sort_keys=True) + "\n", encoding="utf-8")
+    # Completion evidence is private whatever the umask; readers refuse group- or world-writable files.
+    descriptor = os.open(arguments.marker, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(json.dumps(result, sort_keys=True) + "\n")
     return code
 
 

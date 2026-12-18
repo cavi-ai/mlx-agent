@@ -15,20 +15,34 @@ class TaskKindTests(unittest.TestCase):
         self.root = Path(temporary.name)
 
     def test_each_kind_declares_its_media_input_and_output(self):
-        self.assertEqual(list(KINDS), ["image_segmentation", "embedding", "classification", "music_generation", "transcribe", "speak",
-                                       "image_generation", "image_understanding", "video_generation", "video_understanding", "mesh_generation"])
+        self.assertEqual(list(KINDS), ["image_segmentation", "embedding", "classification", "music_generation", "transcribe",
+                                       "source_separation", "speak", "image_generation", "image_understanding",
+                                       "video_generation", "video_understanding", "mesh_generation"])
         inputs = {name: (kind.input_field, kind.input_media) for name, kind in KINDS.items() if kind.input_media}
         self.assertEqual(inputs, {"image_segmentation": ("image_path", "image"), "transcribe": ("audio_path", "audio"),
+                                  "source_separation": ("audio_path", "audio"),
                                   "image_understanding": ("image_path", "image"), "video_understanding": ("video_path", "video"),
                                   "mesh_generation": ("image_path", "image")})
         outputs = {name: kind.output for name, kind in KINDS.items() if kind.output}
         self.assertEqual(outputs, {"image_segmentation": "output.png", "music_generation": "output.wav", "speak": "output.wav",
-                                   "image_generation": "output.png", "video_generation": "output.mp4", "mesh_generation": "output.glb"})
+                                   "source_separation": "output.wav", "image_generation": "output.png",
+                                   "video_generation": "output.mp4", "mesh_generation": "output.glb"})
         for kind in KINDS.values():
             with self.subTest(kind=kind.name):
                 self.assertIn(kind.input_media, (None, *MEDIA_SUFFIXES))
                 self.assertEqual(kind.output is None, kind.output_check is None)
                 self.assertEqual(kind.request_schema, REQUEST_SCHEMA if kind.legacy else MEDIA_REQUEST_SCHEMA)
+
+    def test_timed_separation_retains_rest_request_and_refuses_invalid_cues(self):
+        request = dict(schema=MEDIA_REQUEST_SCHEMA, kind="source_separation",
+                       model_path=str(self.root / "model"))
+        parameters = dict(audio_path=str(self.root / "mix.wav"), part="rest",
+                          prompt="drums", anchors=[["+", 1, 2], ["-", 0, 1]])
+        self.assertEqual(validate_request(dict(request, parameters=parameters))["parameters"], parameters)
+        for invalid in ({"anchors": None}, {"anchors": [["+", 0, 1], ["-", 0.5, 1]]},
+                        {"prompt": " "}, {"anchors": [["+", False, 2]]}):
+            with self.subTest(invalid=invalid), self.assertRaises(TaskError):
+                validate_request(dict(request, parameters={**parameters, **invalid}))
 
     def test_capabilities_list_every_kind_in_table_order(self):
         tasks = capabilities()["tasks"]

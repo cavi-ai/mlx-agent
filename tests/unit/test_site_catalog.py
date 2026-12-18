@@ -10,7 +10,9 @@ from tests.unit.site_catalog_schema import SchemaValidationError, validate_site_
 ROOT = Path(__file__).resolve().parents[2]
 CANONICAL_PRODUCT_SLUG = "mlx-agent"
 CANONICAL_PRODUCT_NAME = "MLX Agent"
-CANONICAL_REPOSITORY_URL = "https://github.com/cavi-ai/mlx-agent"
+CANONICAL_REPOSITORY_URL = "https://git.cavi-ai.xyz/cavi-ai/mlx-agent"
+# The published schema identifier is independent of the repository's current location.
+CATALOG_SCHEMA_ID = "https://github.com/cavi-ai/mlx-agent/schemas/site-catalog.schema.json"
 
 
 class SiteCatalogTests(unittest.TestCase):
@@ -76,7 +78,7 @@ class SiteCatalogTests(unittest.TestCase):
         schema = json.loads((ROOT / "schemas/site-catalog.schema.json").read_text())
 
         self.assertEqual(catalog["$schema"], "../schemas/site-catalog.schema.json")
-        self.assertEqual(schema["$id"], f"{CANONICAL_REPOSITORY_URL}/schemas/site-catalog.schema.json")
+        self.assertEqual(schema["$id"], CATALOG_SCHEMA_ID)
         self.assertEqual(schema["properties"]["product"]["properties"]["slug"]["const"], CANONICAL_PRODUCT_SLUG)
         self.assertEqual(schema["properties"]["product"]["properties"]["name"]["const"], CANONICAL_PRODUCT_NAME)
         self.assertEqual(

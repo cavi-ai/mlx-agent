@@ -1,6 +1,6 @@
 {
   "title": "mlx-agent",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "sections": [
     {
       "title": "Introduction",
@@ -43,7 +43,8 @@
       "pages": [
         { "title": "Runtimes", "path": "reference/runtimes.md" },
         { "title": "Command line", "path": "reference/cli.md" },
-        { "title": "Evidence and sizing", "path": "reference/evidence.md" }
+        { "title": "Evidence and sizing", "path": "reference/evidence.md" },
+        { "title": "SSD-tiered MoE", "path": "reference/ssd-moe-tiering.md" }
       ]
     },
     {

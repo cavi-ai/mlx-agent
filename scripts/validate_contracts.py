@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterable, List
 
 SCHEMA_VERSION = "1.1"
 RESULT_SCHEMA_VERSION = "1.0"
-PLUGIN_VERSION = "0.17.0"
+PLUGIN_VERSION = "0.18.0"
 CAPABILITIES = ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task")
 CANONICAL_ROLES = (
     "general",
@@ -31,7 +31,7 @@ CAPABILITY_ACTIONS = {
     "fleet": ("render", "apply"),
     "task": ("capabilities", "start", "status", "list", "result", "cancel", "verify-model"),
 }
-NATIVE_PROVIDERS = ("claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini")
+NATIVE_PROVIDERS = ("claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "pi")
 PROVIDERS = NATIVE_PROVIDERS + ("agentskills",)
 PROVIDER_INVOCATIONS = {
     "claude": {"kind": "command", "prefix": "/"},
@@ -41,6 +41,7 @@ PROVIDER_INVOCATIONS = {
     "openclaw": {"kind": "command", "prefix": "/"},
     "hermes": {"kind": "command", "prefix": "/"},
     "gemini": {"kind": "skill", "prefix": ""},
+    "pi": {"kind": "provider", "prefix": ""},
     "agentskills": {"kind": "skill", "prefix": ""},
 }
 PROVIDER_COMMANDS = {
@@ -51,6 +52,7 @@ PROVIDER_COMMANDS = {
     "openclaw": ["mlx-scout", "mlx-adopt", "mlx-wire", "mlx-bench", "mlx-doctor", "mlx-watch", "mlx-fleet", "mlx-task"],
     "hermes": ["mlx-scout", "mlx-adopt", "mlx-wire", "mlx-bench", "mlx-doctor", "mlx-watch", "mlx-fleet", "mlx-task"],
     "gemini": ["mlx-scout", "mlx-adopt", "mlx-wire", "mlx-bench", "mlx-doctor", "mlx-watch", "mlx-fleet", "mlx-task"],
+    "pi": [],
     "agentskills": [],
 }
 DATE_TIME_PATTERN = re.compile(
@@ -213,8 +215,10 @@ def _validate_provider(value: Any, name: str, errors: List[str]) -> None:
     )
     _require_keys(value, keys, prefix, errors)
     _unexpected_keys(value, keys, prefix, errors)
-    if value.get("capabilities") != list(CAPABILITIES):
-        errors.append("{0}.capabilities must equal {1}".format(prefix, list(CAPABILITIES)))
+    invocation = PROVIDER_INVOCATIONS[name]
+    capabilities = [] if invocation["kind"] == "provider" else list(CAPABILITIES)
+    if value.get("capabilities") != capabilities:
+        errors.append("{0}.capabilities must equal {1}".format(prefix, capabilities))
     commands = value.get("detect_commands")
     if not isinstance(commands, list) or not all(isinstance(item, str) and item for item in commands):
         errors.append("{0}.detect_commands must be an array of non-empty strings".format(prefix))

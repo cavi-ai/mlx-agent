@@ -184,7 +184,13 @@ def plan_convert(repo, q_bits=4, out=None, backend=None, manifests=None, backend
         plan["source"]["fingerprint"] = local_source_fingerprint(source)
     if model_type is not None:
         plan["model_type"] = model_type
+    config = _source_config(hf_path) if hf_path != repo else {}
+    source_precision = _source_precision_from_config(config)
     if backend in (None, "mlx-lm"):
+        advisory = _check_and_advise_quantization(source_precision, q_bits, "hf-cache")
+        if advisory is not None:
+            plan["quantization_advisory"] = advisory
+            plan["warnings"] = [advisory["message"], advisory["recommendation"]]
         plan["argv"] = [EXECUTABLE] + flags
         return _finish_source_plan(plan, primary, dependencies, require_completion)
     try:
@@ -203,15 +209,15 @@ def plan_convert(repo, q_bits=4, out=None, backend=None, manifests=None, backend
             "invalid_arguments", "ACE-Step checkpoints run as published; the ace-step backend converts nothing.",
             "Generate with mlx-agent convert music --path <ACE-Step checkpoint folder>.",
         )
-    config = _source_config(hf_path) if hf_path != repo and backend == "mlx-audio" else {}
-    for candidate in (model_type, config.get("model_type")):
+    audio_config = config if backend == "mlx-audio" else {}
+    for candidate in (model_type, audio_config.get("model_type")):
         if port_is_inference_only(candidate, backend, manifests):
             raise ConvertError(
                 "conversion_unavailable", "{0} checkpoints use published MLX weights.".format(candidate),
                 "Use a published MLX checkpoint with mlx-agent convert separate --path <checkpoint folder>.",
             )
-    requantize_music = (config.get("model_type") == "minimax_music3"
-                        and isinstance(config.get("quantization"), dict) and bool(config["quantization"]))
+    requantize_music = (audio_config.get("model_type") == "minimax_music3"
+                        and isinstance(audio_config.get("quantization"), dict) and bool(audio_config["quantization"]))
     widths = conversion_bits(model_type, backend, manifests)
     if q_bits == UNQUANTIZED_BITS and q_bits not in widths:
         raise ConvertError("invalid_arguments", "This conversion has no unquantized recipe.", _bits_hint(widths))
@@ -230,6 +236,10 @@ def plan_convert(repo, q_bits=4, out=None, backend=None, manifests=None, backend
             "Exported music checkpoints requantize at {0} bits only.".format(_joined(MUSIC_REQUANTIZE_BITS)),
             _bits_hint(MUSIC_REQUANTIZE_BITS),
         )
+    advisory = _check_and_advise_quantization(source_precision, q_bits, "hf-cache", allow_music_requantize=requantize_music)
+    if advisory is not None:
+        plan["quantization_advisory"] = advisory
+        plan["warnings"] = [advisory["message"], advisory["recommendation"]]
     python = backend_python(manifest, backends_root_dir)
     plan["backend"] = backend
     plan["backends_root"] = str(python.parent.parent.parent)
@@ -274,6 +284,105 @@ def _source_config(path):
     except (OSError, ValueError):
         return {}
     return config if isinstance(config, dict) else {}
+
+
+_QUANT_PREFIX_BITS = (
+    (re.compile(r"^(?:F32|FP32)$"), (32, False)),
+    (re.compile(r"^(?:F16|FP16|BF16)$"), (16, False)),
+    (re.compile(r"^Q8(?:_[0-9A-Z]+)*$"), (8, True)),
+    (re.compile(r"^Q6(?:_[0-9A-Z]+)*$"), (6, True)),
+    (re.compile(r"^Q5(?:_[0-9A-Z]+)*$"), (5, True)),
+    (re.compile(r"^(?:Q4(?:_[0-9A-Z]+)*|IQ4(?:_[0-9A-Z]+)*|MXFP4|NVFP4)$"), (4, True)),
+    (re.compile(r"^(?:Q3(?:_[0-9A-Z]+)*|IQ3(?:_[0-9A-Z]+)*)$"), (3, True)),
+    (re.compile(r"^(?:Q2(?:_[0-9A-Z]+)*|IQ2(?:_[0-9A-Z]+)*|TQ2(?:_[0-9A-Z]+)*)$"), (2, True)),
+    (re.compile(r"^(?:IQ1(?:_[0-9A-Z]+)*|TQ1(?:_[0-9A-Z]+)*)$"), (1, True)),
+)
+
+
+def _source_precision_from_gguf_quant(quant):
+    """Classify a GGUF quantization label into precision metadata, or None when unknown."""
+    if not isinstance(quant, str):
+        return None
+    normalized = quant.strip().upper()
+    if not normalized or normalized == "UNKNOWN":
+        return None
+    for pattern, (bits, quantized) in _QUANT_PREFIX_BITS:
+        if pattern.match(normalized):
+            return {"label": normalized, "bits": bits, "quantized": quantized, "already_mlx": False}
+    return None
+
+
+def _source_precision_from_config(config):
+    """Classify an HF or local checkpoint config.json as already quantized when declared."""
+    if not isinstance(config, dict):
+        return None
+    quant = config.get("quantization")
+    if isinstance(quant, dict) and quant:
+        raw_bits = quant.get("bits")
+        bits = raw_bits if type(raw_bits) is int and raw_bits > 0 else None
+        label = "{0}-bit MLX".format(bits) if bits is not None else "MLX quantized"
+        return {"label": label, "bits": bits, "quantized": True, "already_mlx": True}
+    qc = config.get("quantization_config")
+    if isinstance(qc, dict) and qc:
+        raw_bits = qc.get("bits")
+        bits = raw_bits if type(raw_bits) is int and raw_bits > 0 else None
+        method = str(qc.get("quant_method") or "").strip()
+        lowered = method.lower()
+        if bits is None:
+            if lowered in ("fp8", "fbgemm_fp8", "finegrained_fp8") or qc.get("load_in_8bit") is True:
+                bits = 8
+            elif lowered in ("mxfp4", "nvfp4") or qc.get("load_in_4bit") is True:
+                bits = 4
+        label = method.upper() if method else ("{0}-bit".format(bits) if bits is not None else "quantized")
+        return {"label": label, "bits": bits, "quantized": True, "already_mlx": False}
+    return None
+
+
+def _check_and_advise_quantization(source_precision, q_bits, source_kind, base_model_repo=None, allow_music_requantize=False):
+    """Reject impossible upscaling above source bits and return a double-quantization advisory when needed."""
+    _ = source_kind
+    if source_precision is None or not source_precision.get("quantized"):
+        return None
+    src_bits = source_precision.get("bits")
+    label = source_precision["label"]
+    target_label = "FP{0}".format(q_bits) if q_bits >= 16 else "{0}-bit".format(q_bits)
+    if src_bits is not None and q_bits > src_bits:
+        base_hint = " (for example, {0})".format(base_model_repo) if base_model_repo else ""
+        raise ConvertError(
+            "precision_exceeds_source",
+            "Cannot convert {0} ({1}-bit) to {2}: conversion cannot recover precision discarded by earlier quantization.".format(
+                label, src_bits, target_label
+            ),
+            "Choose {0}-bit or lower, or convert from full-precision (FP16/BF16) weights{1}.".format(src_bits, base_hint),
+        )
+    if allow_music_requantize:
+        return None
+    if source_precision.get("already_mlx"):
+        code = "already_mlx_quantized"
+        message = "This source is already a quantized MLX model ({0}). Re-quantizing to MLX {1} degrades quality.".format(
+            label, target_label
+        )
+        recommendation = "Use the existing MLX model directly, or convert from full-precision (FP16/BF16) weights to produce a clean conversion."
+    else:
+        code = "double_quantization"
+        message = "This source is already quantized ({0}). Converting it to MLX {1} dequantizes and re-quantizes weights, which compounds quality loss.".format(
+            label, target_label
+        )
+        repo_part = " ({0})".format(base_model_repo) if base_model_repo else ""
+        recommendation = "For best MLX {0} quality, convert from full-precision (FP16/BF16) weights{1} or use a published MLX build.".format(
+            target_label, repo_part
+        )
+    return {
+        "code": code,
+        "severity": "warning",
+        "source_quantization": label,
+        "source_bits": src_bits,
+        "target_bits": q_bits,
+        "already_mlx": bool(source_precision.get("already_mlx")),
+        "base_model_repo": base_model_repo,
+        "message": message,
+        "recommendation": recommendation,
+    }
 
 
 def _required_sources(repo, model_type, manifests, hf_cache, dependencies=None):
@@ -474,19 +583,25 @@ def plan_gguf_convert(gguf_path, q_bits=4, out=None, runner=None, describe=descr
         )
     if out is None:
         out = "{0}-MLX-{1}bit".format(location.stem, q_bits)
+    base_model_repo = (entry.get("identity") or {}).get("base_model_repo")
+    source_precision = _source_precision_from_gguf_quant(entry.get("quantization"))
+    advisory = _check_and_advise_quantization(source_precision, q_bits, "gguf", base_model_repo=base_model_repo)
     resolved_runner = Path(runner) if runner is not None else GGUF_RUNNER
+    source_block = {
+        "kind": "gguf",
+        "path": str(location),
+        "name": location.name,
+        "bytes": entry["bytes"],
+        "signature": entry.get("signature"),
+        "architecture": entry.get("architecture"),
+        "quantization": entry.get("quantization"),
+        "model_key": entry.get("model_key"),
+    }
+    if base_model_repo:
+        source_block["base_model_repo"] = base_model_repo
     plan = {
         "repo": str(location),
-        "source": {
-            "kind": "gguf",
-            "path": str(location),
-            "name": location.name,
-            "bytes": entry["bytes"],
-            "signature": entry.get("signature"),
-            "architecture": entry.get("architecture"),
-            "quantization": entry.get("quantization"),
-            "model_key": entry.get("model_key"),
-        },
+        "source": source_block,
         "slug": _slugify(location.stem, q_bits),
         "q_bits": q_bits,
         "out": str(out),
@@ -498,6 +613,9 @@ def plan_gguf_convert(gguf_path, q_bits=4, out=None, runner=None, describe=descr
             "--q-bits", str(q_bits),
         ],
     }
+    if advisory is not None:
+        plan["quantization_advisory"] = advisory
+        plan["warnings"] = [advisory["message"], advisory["recommendation"]]
     if entry.get("signature"):
         plan["argv"].extend(["--signature", entry["signature"]])
     if draft is not None:
@@ -581,7 +699,7 @@ def _write_receipt(root, receipt, filename, expected=None):
     from .conversion_monitor import receipt_lock
     path = Path(root) / filename
     with receipt_lock(path):
-        if expected is not None and _read_receipt(path) != expected:
+        if expected is not None and _read_receipt(path, expected.get("kind", CONVERT_RECEIPT_KIND)) != expected:
             return False
         content = (json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         _atomic_in_directory(root, filename, content, 0o600)

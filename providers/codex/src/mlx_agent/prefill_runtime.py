@@ -13,6 +13,10 @@ import sys
 from pathlib import Path
 
 VERSIONS = {"mlx": "0.31.1", "mlx-metal": "0.31.1", "mlx-lm": "0.29.1"}
+SUPPORTED_VERSIONS = (
+    VERSIONS,
+    {"mlx": "0.32.0", "mlx-metal": "0.32.0", "mlx-lm": "0.31.3"},
+)
 SOURCE_FILES = ("prefill_runtime.py", "_m5_prefill.py", "resources/m5_prefill.metal")
 
 
@@ -31,9 +35,13 @@ def identity():
     return facts
 
 
+def versions_supported(versions):
+    return versions in SUPPORTED_VERSIONS
+
+
 def runtime_supported(system, os_version, versions, architecture):
     return (system == "darwin" and os_version.split(".")[0] == "26"
-            and versions == VERSIONS and architecture == "applegpu_g17s")
+            and versions_supported(versions) and architecture == "applegpu_g17s")
 
 
 def can_wrap_runtime(executable):

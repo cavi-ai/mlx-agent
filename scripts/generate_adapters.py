@@ -15,10 +15,11 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPPORTED_PROVIDERS = ("claude", "codex", "agy", "opencode", "gemini", "agentskills")
+SUPPORTED_PROVIDERS = ("claude", "codex", "agy", "opencode", "gemini", "pi", "agentskills")
 CAPABILITIES = ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task")
 INVENTORY_NAME = ".mlx-agent-generated-files.json"
 INVENTORY_SCHEMA_VERSION = 3
+CODEX_MARKETPLACE = Path(".agents/plugins/marketplace.json")
 Content = Union[str, bytes]
 
 
@@ -466,6 +467,8 @@ def _opencode_skill_markdown(manifest: Mapping[str, object], capability: str) ->
 name: {name}
 description: {description}
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX {title}
@@ -489,6 +492,29 @@ raw command text to bash.
         title=capability.title(), identifier=_capability_id(manifest, capability), capability=capability,
         note=capability_notes[capability],
     ), capability)
+
+
+def _opencode_overview_skill_markdown(manifest: Mapping[str, object]) -> str:
+    """Render the one advertised OpenCode skill; capability skills load only through their commands."""
+
+    rows = "\n".join(
+        "- `/mlx-{0}`: {1}".format(capability, manifest["capabilities"][capability]["description"])
+        for capability in CAPABILITIES
+    )
+    return """---
+name: "mlx-agent"
+description: "Use when a task involves local MLX models: finding, adopting, wiring, benchmarking, diagnosing, watching, routing or running local inference tasks."
+compatibility: opencode
+---
+
+# MLX Agent
+
+The MLX model lifecycle is available through these commands. Each runs as the
+`mlx-advisor` agent with its own capability skill. Suggest the matching command
+instead of running the CLI directly.
+
+{rows}
+""".format(rows=rows)
 
 
 def _opencode_advisor_markdown(manifest: Mapping[str, object]) -> str:
@@ -700,8 +726,8 @@ def _plugin_metadata(manifest: Mapping[str, object]) -> str:
         "version": manifest["version"],
         "description": "Structured local MLX discovery, adoption, and wiring for Apple Silicon agents.",
         "author": _publisher(manifest),
-        "homepage": "https://github.com/cavi-ai/mlx-agent",
-        "repository": "https://github.com/cavi-ai/mlx-agent",
+        "homepage": "https://git.cavi-ai.xyz/cavi-ai/mlx-agent",
+        "repository": "https://git.cavi-ai.xyz/cavi-ai/mlx-agent",
         "license": "MIT",
         "keywords": ["mlx", "apple-silicon", "local-llm", "agent-adapter"],
     }
@@ -754,8 +780,8 @@ def _codex_plugin_metadata(manifest: Mapping[str, object]) -> str:
         "version": manifest["version"],
         "description": "Structured local MLX discovery, adoption, and wiring for Apple Silicon agents.",
         "author": {"name": publisher["name"], "url": publisher["organization_url"]},
-        "homepage": "https://github.com/cavi-ai/mlx-agent",
-        "repository": "https://github.com/cavi-ai/mlx-agent",
+        "homepage": "https://git.cavi-ai.xyz/cavi-ai/mlx-agent",
+        "repository": "https://git.cavi-ai.xyz/cavi-ai/mlx-agent",
         "license": "MIT",
         "keywords": ["mlx", "apple-silicon", "local-llm", "agent-adapter"],
         "skills": "./skills/",
@@ -845,6 +871,106 @@ def _runtime_bundle(destination: Path, source_root: Optional[Path] = None) -> Di
     return bundle
 
 
+def _pi_provider_extension() -> str:
+    return r'''import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import type { Model } from "@earendil-works/pi-ai"
+import type { Provider } from "@earendil-works/pi-ai/models"
+import { openAICompletionsApi } from "@earendil-works/pi-ai/compat"
+import { execFile } from "node:child_process"
+import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
+
+const providerId = "mlx-agent"
+const localApiKey = "mlx-agent-local"
+const runtimeRoot = fileURLToPath(new URL("../", import.meta.url))
+
+type Served = {
+  id: string
+  runtime: string
+  contextWindow?: number
+  vision?: boolean
+  settings: { baseURL: string; apiKey?: string }
+}
+type ChatModel = Model<"openai-completions">
+
+function isServed(value: unknown): value is Served {
+  const row = value as Served | null
+  const endpoint = typeof row?.settings?.baseURL === "string"
+    ? /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/v1$/.exec(row.settings.baseURL)
+    : null
+  return typeof row?.id === "string" && row.id.length > 0 && typeof row.runtime === "string"
+    && endpoint !== null && Number(endpoint[1]) <= 65535
+    && (row.settings.apiKey === undefined ||
+        (typeof row.settings.apiKey === "string" && /^[\x21-\x7e]{1,512}$/.test(row.settings.apiKey)))
+}
+
+async function discover(): Promise<Served[]> {
+  try {
+    const { stdout } = await promisify(execFile)("python3", ["-m", "mlx_agent.opencode_provider"], {
+      cwd: runtimeRoot,
+      env: { ...process.env, PYTHONPATH: runtimeRoot },
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+      encoding: "utf8",
+    })
+    const models = JSON.parse(stdout)?.models
+    return Array.isArray(models) ? models.filter(isServed) : []
+  } catch {
+    return []
+  }
+}
+
+export default async function (pi: ExtensionAPI) {
+  const routes = new Map((await discover()).map((row) => [row.id, row]))
+  const models: ChatModel[] = [...routes.values()].map((row): ChatModel => {
+    const reportedContext = row.contextWindow
+    const contextWindow = typeof reportedContext === "number" && Number.isSafeInteger(reportedContext)
+      && reportedContext > 0 ? reportedContext : 8192
+    return {
+      id: row.id,
+      name: row.id,
+      provider: providerId,
+      api: "openai-completions",
+      baseUrl: row.settings.baseURL,
+      reasoning: false,
+      input: row.runtime === "mlx-vlm" || row.vision === true ? ["text", "image"] : ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow,
+      maxTokens: Math.min(2048, contextWindow),
+      compat: { supportsStore: false, supportsStrictMode: false, maxTokensField: "max_tokens" },
+    }
+  })
+  const transport = openAICompletionsApi()
+  const route = (model: ChatModel) => {
+    const entry = routes.get(model.id)
+    if (!entry) throw new Error("MLX Agent model is no longer available. Reload Pi's provider catalog.")
+    return { model: { ...model, baseUrl: entry.settings.baseURL }, apiKey: entry.settings.apiKey ?? localApiKey }
+  }
+  const provider: Provider<"openai-completions"> = {
+    id: providerId,
+    name: "MLX Agent",
+    auth: {
+      apiKey: {
+        name: "MLX Agent local discovery",
+        check: async () => models.length ? { type: "api_key", source: "MLX Agent" } : undefined,
+        resolve: async () => models.length ? { auth: { apiKey: localApiKey }, source: "MLX Agent" } : undefined,
+      },
+    },
+    getModels: () => models,
+    stream(model, context, options) {
+      const target = route(model)
+      return transport.stream(target.model, context, { ...options, apiKey: target.apiKey })
+    },
+    streamSimple(model, context, options) {
+      const target = route(model)
+      return transport.streamSimple(target.model, context, { ...options, apiKey: target.apiKey })
+    },
+  }
+  pi.registerProvider(provider)
+}
+'''
+
+
 def _surface(path: Path) -> Optional[Path]:
     if path.parts[:2] == ("providers", "codex"):
         return Path("providers/codex")
@@ -854,6 +980,8 @@ def _surface(path: Path) -> Optional[Path]:
         return Path("providers/opencode")
     if path.parts[:2] == ("providers", "gemini"):
         return Path("providers/gemini")
+    if path.parts[:2] == ("providers", "pi"):
+        return Path("providers/pi")
     if path.parts[:2] == ("providers", "agentskills"):
         return Path("providers/agentskills")
     return None
@@ -874,19 +1002,21 @@ def _surface_id(surface: Optional[Path]) -> str:
         return "opencode-package"
     if surface == Path("providers/gemini"):
         return "gemini-extension"
+    if surface == Path("providers/pi"):
+        return "pi-provider"
     if surface == Path("providers/agentskills"):
         return "agentskills-package"
     raise ValueError("unknown generated surface: {0}".format(surface))
 
 
 def _allowed_surface_paths(surface: Optional[Path]) -> set:
-    root_paths = {
-        Path(".claude-plugin/plugin.json"), Path(".claude-plugin/marketplace.json"),
-        Path(".agents/plugins/marketplace.json"),
-        Path(".mcp.json"),
-        Path("agents/mlx-advisor.md"), Path("scripts/mlx-adopt.workflow.mjs"),
-    }
-    root_paths.update(Path("commands/mlx-{0}.md".format(capability)) for capability in CAPABILITIES)
+    if surface is None:
+        return {
+            Path(".claude-plugin/plugin.json"), Path(".claude-plugin/marketplace.json"),
+            CODEX_MARKETPLACE, Path(".mcp.json"),
+            Path("agents/mlx-advisor.md"), Path("scripts/mlx-adopt.workflow.mjs"),
+            *(Path("commands/mlx-{0}.md".format(capability)) for capability in CAPABILITIES),
+        }
     runtime = {Path("scripts/mlx-agent"), Path("scripts/mlx-agent-mcp"), Path("requirements-lab.txt"), Path("requirements-lab-inference.txt")}
     runtime.update(Path("src/mlx_agent") / source.relative_to(ROOT / "src" / "mlx_agent") for source in _production_bundle_sources())
     legacy_gemini_runtime = {
@@ -899,8 +1029,6 @@ def _allowed_surface_paths(surface: Optional[Path]) -> set:
     # `generate` removes them from an existing inventory after hash
     # verification and `--check` reports any that remain on disk.
     former_runtime = runtime | legacy_gemini_runtime
-    if surface is None:
-        return root_paths
     if surface == Path("providers/codex"):
         allowed = {Path(".codex-plugin/plugin.json")} | runtime | legacy_gemini_runtime
         for capability in CAPABILITIES:
@@ -916,7 +1044,8 @@ def _allowed_surface_paths(surface: Optional[Path]) -> set:
             allowed.update(skill / path for path in former_runtime)
         return allowed
     if surface == Path("providers/opencode"):
-        allowed = {Path("plugins/mlx-agent-command.ts"), Path("plugins/mlx-agent-provider.ts"), Path("agents/mlx-advisor.md")}
+        allowed = {Path("plugins/mlx-agent-command.ts"), Path("plugins/mlx-agent-provider.ts"), Path("agents/mlx-advisor.md"),
+                   Path("skills/mlx-agent/SKILL.md")}
         allowed.update(former_runtime)
         for capability in CAPABILITIES:
             skill = Path("skills/mlx-{0}".format(capability))
@@ -930,6 +1059,8 @@ def _allowed_surface_paths(surface: Optional[Path]) -> set:
         for capability in CAPABILITIES:
             allowed.add(Path("skills/mlx-{0}/SKILL.md".format(capability)))
         return allowed
+    if surface == Path("providers/pi"):
+        return {Path("index.ts"), Path("src/mlx_agent/pi_provider.ts")}
     if surface == Path("providers/agentskills"):
         allowed = set()
         for capability in CAPABILITIES:
@@ -952,7 +1083,7 @@ def _surface_files(rendered: Mapping[Path, Content], surface: Optional[Path]) ->
     return files
 
 
-def _inventory_content(surface: Optional[Path], files: Mapping[Path, Content]) -> str:
+def _inventory_content(surface: Optional[Path], files: Iterable[Path]) -> str:
     # Paths only: a content hash would make two branches editing one mirrored file conflict here.
     payload = {
         "schema_version": INVENTORY_SCHEMA_VERSION,
@@ -975,9 +1106,7 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
     unknown = sorted(set(selected) - set(SUPPORTED_PROVIDERS))
     if unknown:
         raise ValueError("unsupported provider IDs: {0}".format(", ".join(unknown)))
-    rendered: Dict[Path, Content] = {
-        Path(".agents/plugins/marketplace.json"): _codex_marketplace_metadata(manifest),
-    }
+    rendered: Dict[Path, Content] = {}
     if "claude" in selected:
         claude_paths = {
             Path(".claude-plugin/plugin.json"): _plugin_metadata(manifest),
@@ -990,6 +1119,7 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
             claude_paths[Path("commands/mlx-{0}.md".format(capability))] = _claude_command_markdown(manifest, capability)
         rendered.update(claude_paths)
     if "codex" in selected:
+        rendered[CODEX_MARKETPLACE] = _codex_marketplace_metadata(manifest)
         codex_root = Path("providers/codex")
         rendered[codex_root / ".codex-plugin" / "plugin.json"] = _codex_plugin_metadata(manifest)
         rendered.update(_runtime_bundle(codex_root))
@@ -1009,6 +1139,7 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
         rendered[opencode_root / "plugins" / "mlx-agent-command.ts"] = _opencode_plugin()
         rendered[opencode_root / "plugins" / "mlx-agent-provider.ts"] = _opencode_provider_plugin()
         rendered[opencode_root / "agents" / "mlx-advisor.md"] = _opencode_advisor_markdown(manifest)
+        rendered[opencode_root / "skills" / "mlx-agent" / "SKILL.md"] = _opencode_overview_skill_markdown(manifest)
         for capability in CAPABILITIES:
             skill_root = opencode_root / "skills" / "mlx-{0}".format(capability)
             rendered[opencode_root / "commands" / "mlx-{0}.md".format(capability)] = _opencode_command_markdown(manifest, capability)
@@ -1019,6 +1150,9 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
         for capability in CAPABILITIES:
             skill_root = gemini_root / "skills" / "mlx-{0}".format(capability)
             rendered[skill_root / "SKILL.md"] = _generic_skill_markdown(manifest, capability, plugin_package=True)
+    if "pi" in selected:
+        rendered[Path("providers/pi/index.ts")] = 'export { default } from "./src/mlx_agent/pi_provider.ts"\n'
+        rendered[Path("providers/pi/src/mlx_agent/pi_provider.ts")] = _pi_provider_extension()
     if "agentskills" in selected:
         for capability in CAPABILITIES:
             skill_root = Path("providers/agentskills/mlx-{0}".format(capability))
@@ -1271,14 +1405,31 @@ def _inventory_files(root: Path, relative_path: Path, surface: Optional[Path], c
     return parsed
 
 
-def _remove_stale_inventoried_files(root: Path, rendered: Mapping[Path, Content]) -> None:
+def _reconcile_inventory(root: Path, inventory: Path, rendered: Dict[Path, Content],
+                         selected: Sequence[str], component_hook=None) -> tuple[set[Path], set[Path]]:
+    """Merge the shared inventory and return stale entries and paths exempt from stale-file checks."""
+    surface = _surface(inventory)
+    previous = _inventory_files(root, inventory, surface, component_hook=component_hook)
+    desired = set(_surface_files(rendered, surface))
+    ignored = set()
+    if surface is None:
+        # Codex and Claude share a single inventory. Only carry over entries
+        # from the validated inventory, never from a walk of the working tree.
+        if "claude" not in selected:
+            ignored = _allowed_surface_paths(None) - {CODEX_MARKETPLACE}
+        if "codex" not in selected:
+            ignored.add(CODEX_MARKETPLACE)
+        desired.update(previous & ignored)
+        rendered[inventory] = _inventory_content(None, desired)
+    return previous - desired, desired | ignored
+
+
+def _remove_stale_inventoried_files(root: Path, rendered: Dict[Path, Content], selected: Sequence[str]) -> None:
     inventory_paths = [path for path in rendered if path.name == INVENTORY_NAME]
     for inventory_relative in inventory_paths:
         surface = inventory_relative.parent
-        current_surface = _surface(inventory_relative)
-        previous = _inventory_files(root, inventory_relative, current_surface)
-        desired = _surface_files(rendered, current_surface)
-        for relative in sorted(previous - set(desired), key=str):
+        stale, _ = _reconcile_inventory(root, inventory_relative, rendered, selected)
+        for relative in sorted(stale, key=str):
             target = _assert_safe_generated_path(root, surface / relative, surface)
             target_stat = _path_lstat(target)
             if target_stat is None:
@@ -1293,8 +1444,9 @@ def generate(provider_ids: Iterable[str], output_root: Path, path_race_hook=None
 
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
     root = Path(output_root)
-    rendered = _render(manifest, tuple(provider_ids))
-    _remove_stale_inventoried_files(root, rendered)
+    selected = tuple(provider_ids)
+    rendered = _render(manifest, selected)
+    _remove_stale_inventoried_files(root, rendered, selected)
     written = []
     for relative_path, content in rendered.items():
         _assert_safe_generated_path(root, relative_path, _surface(relative_path))
@@ -1322,35 +1474,20 @@ def _check(provider_ids: Sequence[str], output_root: Path = ROOT, path_race_hook
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
     root = Path(output_root)
     drift = []
-    rendered = _render(manifest, provider_ids)
+    selected = tuple(provider_ids)
+    rendered = _render(manifest, selected)
     retired = Path("providers/claude")
-    if _retired_surface_present(root / retired):
+    if "claude" in selected and _retired_surface_present(root / retired):
         drift.append(retired)
-    for relative_path, content in rendered.items():
-        expected = _content_bytes(content)
-        try:
-            _assert_safe_generated_path(root, relative_path, _surface(relative_path))
-            actual = _read_regular_no_follow(Path(root).absolute(), relative_path, component_hook=path_race_hook)
-        except (OSError, ValueError):
-            drift.append(relative_path)
-            continue
-        if actual != expected:
-            drift.append(relative_path)
     for inventory_relative in [path for path in rendered if path.name == INVENTORY_NAME]:
         surface = _surface(inventory_relative)
         try:
-            previous = _inventory_files(root, inventory_relative, surface, component_hook=path_race_hook)
+            stale, excluded = _reconcile_inventory(root, inventory_relative, rendered, selected, path_race_hook)
         except ValueError:
             drift.append(inventory_relative)
             continue
-        expected = _surface_files(rendered, surface)
-        for relative in previous:
-            if relative not in expected:
-                drift.append(inventory_relative.parent / relative)
-        for relative in sorted(
-            _allowed_surface_paths(surface) - set(expected),
-            key=str,
-        ):
+        drift.extend(inventory_relative.parent / relative for relative in stale)
+        for relative in sorted(_allowed_surface_paths(surface) - excluded, key=str):
             stale_relative = inventory_relative.parent / relative
             try:
                 target = _assert_safe_generated_path(
@@ -1363,6 +1500,16 @@ def _check(provider_ids: Sequence[str], output_root: Path = ROOT, path_race_hook
                 continue
             if _path_lstat(target) is not None:
                 drift.append(stale_relative)
+    for relative_path, content in rendered.items():
+        expected = _content_bytes(content)
+        try:
+            _assert_safe_generated_path(root, relative_path, _surface(relative_path))
+            actual = _read_regular_no_follow(Path(root).absolute(), relative_path, component_hook=path_race_hook)
+        except (OSError, ValueError):
+            drift.append(relative_path)
+            continue
+        if actual != expected:
+            drift.append(relative_path)
     return sorted(set(drift), key=str)
 
 

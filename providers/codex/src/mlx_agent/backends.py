@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import zipfile
 import sys
@@ -423,13 +424,20 @@ def _vision_marker(relative, prefix):
     if not relative.startswith(prefix):
         return None
     parts = relative[len(prefix):].split("/")
-    if len(parts) != 2 or not parts[1].endswith(".py") or parts[1] == "__init__.py":
+    if len(parts) != 2 or not parts[0] or parts[0].startswith("_"):
+        return None
+    if not parts[1].endswith(".py") or parts[1] == "__init__.py":
         return None
     return parts[0] if _VISION_FILE.search(parts[1][:-3]) else None
 
 
 def _category_prefixes(manifest):
     return [directory.strip("/") + "/" for directory in manifest["categories"].values()]
+
+
+def _vision_prefix(manifest):
+    directory = manifest["categories"].get("vision_language")
+    return directory.strip("/") + "/" if directory is not None else None
 
 
 def _remap_files(manifest):
@@ -440,6 +448,7 @@ def probe_sources_from_wheel(wheel_path, manifest):
     """Read only the files the registry probe needs from a wheel."""
     package_prefix = manifest["package"] + "/"
     prefixes = _category_prefixes(manifest)
+    vision = _vision_prefix(manifest)
     remap = _remap_files(manifest)
     sources = {}
     with zipfile.ZipFile(wheel_path) as archive:
@@ -449,51 +458,72 @@ def probe_sources_from_wheel(wheel_path, manifest):
             relative = info.filename[len(package_prefix):]
             if relative in remap or any(_module_name(relative, prefix) for prefix in prefixes):
                 sources[relative] = archive.read(info).decode("utf-8", errors="replace")
-            elif any(_vision_marker(relative, prefix) for prefix in prefixes):
+            elif vision and _vision_marker(relative, vision):
                 sources[relative] = ""
             if len(sources) >= MAX_PROBE_FILES:
                 break
     return sources
 
 
-def probe_sources_from_directory(directory, manifest):
-    """Read the same files from an installed package directory."""
-    directory = Path(directory)
-    sources = {}
-    for relative in sorted(_remap_files(manifest)):
-        _add_source(sources, directory, relative)
-    for prefix in _category_prefixes(manifest):
-        base = directory / prefix
-        if not base.is_dir():
-            continue
-        for entry in sorted(base.iterdir()):
-            if len(sources) >= MAX_PROBE_FILES:
-                break
-            if entry.is_dir():
-                _add_source(sources, directory, "{0}{1}/__init__.py".format(prefix, entry.name))
-                for child in sorted(entry.iterdir()):
-                    marker = "{0}{1}/{2}".format(prefix, entry.name, child.name)
-                    if child.is_file() and _vision_marker(marker, prefix):
-                        sources[marker] = ""
-            elif entry.suffix == ".py":
-                _add_source(sources, directory, "{0}{1}".format(prefix, entry.name))
-    return {key: sources[key] for key in sorted(sources) if any(
-        _module_name(key, prefix) or _vision_marker(key, prefix)
-        for prefix in _category_prefixes(manifest)
-    ) or key in _remap_files(manifest)}
-
-
-def _add_source(sources, directory, relative):
-    location = directory / relative
+def _probe_entries(directory):
     try:
-        if not location.is_file() or location.stat().st_size > MAX_PROBE_FILE_BYTES:
-            return
-        sources[relative] = location.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return
+        with os.scandir(directory) as entries:
+            return sorted(entries, key=lambda entry: entry.name)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def _probe_candidates(directory, manifest):
+    """Yield package-relative paths and whether only the filename matters."""
+    for relative in sorted(_remap_files(manifest)):
+        yield relative, False
+    vision = _vision_prefix(manifest)
+    for prefix in _category_prefixes(manifest):
+        for entry in _probe_entries(os.path.join(directory, prefix)):
+            if entry.name.startswith("_"):
+                continue
+            relative = prefix + entry.name
+            if entry.is_dir():
+                yield relative + "/__init__.py", False
+                if prefix == vision:
+                    for child in _probe_entries(entry.path):
+                        marker = relative + "/" + child.name
+                        if _vision_marker(marker, prefix):
+                            yield marker, True
+            elif _module_name(relative, prefix):
+                yield relative, False
+
+
+def probe_sources_from_directory(directory, manifest):
+    """Apply the same file and size limits to modules, remappings and markers."""
+    sources = {}
+    for relative, marker in _probe_candidates(directory, manifest):
+        if relative in sources:
+            continue
+        path = os.path.join(directory, relative)
+        try:
+            info = os.stat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_PROBE_FILE_BYTES:
+                continue
+            if marker:
+                sources[relative] = ""
+            else:
+                with open(path, "rb") as stream:
+                    data = stream.read(info.st_size + 1)
+                if len(data) != info.st_size:
+                    continue
+                sources[relative] = data.decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        if len(sources) >= MAX_PROBE_FILES:
+            break
+    return dict(sorted(sources.items()))
 
 
 def _binds_model(text):
+    # Non-ASCII identifiers can normalize to Model during parsing.
+    if text.isascii() and "Model" not in text:
+        return False
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -513,6 +543,8 @@ def _binds_model(text):
 
 
 def _remapping(text):
+    if text.isascii() and "MODEL_REMAPPING" not in text:
+        return {}
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -554,10 +586,18 @@ def registry_from_sources(sources, manifest):
             remapping.update(_remapping(sources.get(relative, "")))
         registry[category] = {"model_types": sorted(names), "remapping": dict(sorted(remapping.items()))}
         if category == "vision_language":
-            vision = {normalize_type(_vision_marker(relative, prefix)) for relative in sources
-                      if _vision_marker(relative, prefix)}
+            vision = {normalize_type(marker) for relative in sources
+                      if (marker := _vision_marker(relative, prefix))}
             registry[category]["vision_types"] = sorted(vision & names)
     return registry
+
+
+def task_manifests(manifests, category, *, backend=None):
+    """Restrict both live discovery and snapshot fallback to eligible task providers."""
+    return {
+        name: manifest for name, manifest in manifests.items()
+        if category in manifest["categories"] and (backend is None or name == backend)
+    }
 
 
 def load_registries(manifests, root=None, find_spec=importlib.util.find_spec):

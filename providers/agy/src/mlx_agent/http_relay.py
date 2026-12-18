@@ -16,6 +16,53 @@ class ClientDisconnected(OSError):
     pass
 
 
+class BodyFramingError(ValueError):
+    """An HTTP request violated strict Content-Length body framing."""
+
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+class BodyTooLargeError(BodyFramingError):
+    """An HTTP request body exceeded the allowed byte limit."""
+
+    def __init__(self, limit, message=None):
+        super().__init__(
+            413,
+            "body_too_large",
+            "Request exceeds {} bytes.".format(limit) if message is None else message,
+        )
+        self.limit = limit
+
+
+def read_bounded_body(headers, rfile, limit):
+    """Read an HTTP request body under RFC 9112-strict Content-Length framing."""
+    if headers.get_all("Transfer-Encoding") is not None:
+        raise BodyFramingError(400, "invalid_body", "Use a bounded Content-Length request.")
+    lengths = headers.get_all("Content-Length", [])
+    if not lengths:
+        return b""
+    if len(lengths) > 1:
+        raise BodyFramingError(400, "invalid_body", "Duplicate Content-Length header.")
+    raw_length = lengths[0].strip(" \t") if isinstance(lengths[0], str) else ""
+    if not raw_length.isascii() or not raw_length.isdigit():
+        raise BodyFramingError(400, "invalid_body", "Invalid Content-Length.")
+    digits = raw_length.lstrip("0") or "0"
+    if limit < 0 or len(digits) > len(str(limit)):
+        raise BodyTooLargeError(limit)
+    length = int(digits)
+    if length > limit:
+        raise BodyTooLargeError(limit)
+    if length == 0:
+        return b""
+    raw = rfile.read(length)
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) != length:
+        raise BodyFramingError(400, "invalid_body", "Truncated request body.")
+    return bytes(raw) if isinstance(raw, bytearray) else raw
+
+
 @dataclass(frozen=True)
 class RelayLimits:
     headers: float = 600
@@ -41,6 +88,8 @@ class RelayLimits:
 def client_closed(sock):
     try:
         return not sock.recv(1, socket.MSG_PEEK)
+    except BlockingIOError:
+        return False
     except OSError:
         return True
 

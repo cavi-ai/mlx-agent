@@ -225,6 +225,36 @@ class ModelServingTests(unittest.TestCase):
             claim.cancel_unstarted_gateway()
             self.assertEqual(model_serving._read_claims(root, claim.key), [])
 
+    def test_failed_launch_releases_only_a_stopped_service_generation(self):
+        import subprocess
+        import sys
+        from mlx_agent.compute import process_birth_identity
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / 'state'
+            model = Path(directory) / 'model'
+            model.mkdir()
+            service = {'port': 8012, 'runtime': 'tasks', 'auth_required': False}
+            claim = model_serving.acquire(str(model), root=root, kind='service', service=service,
+                                          discover=lambda: {'services': [], 'errors': []})
+            claim.update(state='launching')
+            child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                                     start_new_session=True, stdin=subprocess.PIPE)
+            try:
+                with self.assertRaises(model_serving.ModelServingError):
+                    claim.cancel_stopped_launch(child.pid)
+                claim.update(state='active', pid=child.pid, birth=process_birth_identity(child.pid),
+                             pgid=child.pid, jit=False)
+                with self.assertRaises(model_serving.ModelServingError):
+                    claim.cancel_stopped_launch(child.pid)
+            finally:
+                child.communicate(timeout=5)
+            with self.assertRaises(model_serving.ModelServingError):
+                claim.cancel_stopped_launch(child.pid + 1)
+            self.assertEqual(len(model_serving._read_claims(root, claim.key)), 1)
+            claim.cancel_stopped_launch(child.pid)
+            self.assertEqual(model_serving._read_claims(root, claim.key), [])
+
     def test_task_error_retains_safe_endpoint_details(self):
         from mlx_agent.task_runtime import _error
         service = {'origin': 'http://127.0.0.1:8013', 'api_base': 'http://127.0.0.1:8013/v1',
@@ -563,3 +593,148 @@ class ModelServingTests(unittest.TestCase):
                      'service_id': 'a' * 64, 'api_key_sha256': None}
             result = model_serving._legacy_matches(str(model), [entry])
             self.assertEqual(result[0]['origin'], 'http://127.0.0.1:8018')
+
+    def _setup_recovered_jit_dir(self, root: Path):
+        import json
+        import os
+        import sys
+        from mlx_agent import serve
+
+        model_a = root / 'model-a'
+        model_b = root / 'model-b'
+        model_a.mkdir()
+        model_b.mkdir()
+        (model_a / 'config.json').write_text('{"model_type": "qwen3"}')
+        (model_b / 'config.json').write_text('{"model_type": "qwen3"}')
+
+        receipt_root = root / '.mlx-agent-receipts' / 'serve'
+        receipt_root.mkdir(parents=True)
+        cfg_path = receipt_root / '8095.jit-config.json'
+        state_path = receipt_root / '8095.jit-state.json'
+        cfg_path.write_text(json.dumps({
+            'port': 8095,
+            'runtime': 'mlx_lm',
+            'local_path': str(model_a),
+            'control_token': 'a' * 32,
+        }))
+        live_pid = os.getpid()
+        state_path.write_text(json.dumps({
+            'gateway_pid': live_pid,
+            'worker_pid': None,
+            'model_state': 'unloaded',
+        }))
+        jit_script = str(Path(serve.__file__).with_name('jit_serve.py'))
+        fake_cmd = f'{sys.executable} {jit_script} --model {model_a} --port 8095 --config {cfg_path}'
+        return model_a, model_b, receipt_root, live_pid, fake_cmd
+
+    def test_recovered_jit_service_without_receipt_file_blocks_only_its_own_model(self):
+        import time
+        from unittest.mock import patch
+        from mlx_agent import serve
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            model_a, model_b, receipt_root, live_pid, fake_cmd = self._setup_recovered_jit_dir(root)
+            birth = 'Thu Dec 17 03:22:31 2026'
+
+            with patch('mlx_agent.serve._pid_alive', side_effect=lambda pid: pid == live_pid), \
+                 patch('mlx_agent.serve._pid_command', side_effect=lambda pid: fake_cmd if pid == live_pid else None), \
+                 patch('mlx_agent.serve._pid_start', side_effect=lambda pid: birth if pid == live_pid else None):
+                pending = list(serve.status_candidates(str(root), time.monotonic() + 5, [], pid_alive=lambda p: p == live_pid))
+                errors = []
+                entries = serve.status_entries(
+                    pending,
+                    {live_pid: (birth, fake_cmd)},
+                    time.monotonic() + 5,
+                    errors,
+                    pid_command=lambda pid: fake_cmd if pid == live_pid else None,
+                    ownership_only=True,
+                )
+                self.assertEqual(len(entries), 1)
+                recovered_item = dict(entries[0], receipts_dir=str(root))
+                self.assertFalse((receipt_root / '8095.json').exists())
+                self.assertEqual(recovered_item['process_started_at'], birth)
+
+                model_serving.attach_receipt_endpoints([recovered_item], time.monotonic() + 5, errors)
+                self.assertEqual(errors, [])
+                self.assertTrue(recovered_item.get('service_id'))
+                self.assertEqual(recovered_item['endpoint']['origin'], 'http://127.0.0.1:8095')
+
+                claim_b = model_serving.acquire(
+                    str(model_b),
+                    root=root / 'claims',
+                    discover=lambda: {'services': [recovered_item], 'errors': []},
+                )
+                claim_b.release()
+
+                with self.assertRaises(model_serving.ModelServingError) as dup:
+                    model_serving.acquire(
+                        str(model_a),
+                        root=root / 'claims',
+                        discover=lambda: {'services': [recovered_item], 'errors': []},
+                    )
+                self.assertEqual(dup.exception.code, 'model_already_served')
+
+    def test_corrupt_existing_receipt_file_still_fails_closed_even_with_jit_config(self):
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            _model_a, model_b, receipt_root, live_pid, fake_cmd = self._setup_recovered_jit_dir(root)
+            birth = 'Thu Dec 17 03:22:31 2026'
+            corrupt_path = receipt_root / '8095.json'
+            corrupt_path.write_text('{not-json')
+            item = {
+                'receipt': str(corrupt_path),
+                'receipts_dir': str(root),
+                'alive': True,
+                'argv_match': True,
+                'process_started_at': birth,
+                'pid': live_pid,
+                'port': 8095,
+                'runtime': 'mlx_lm',
+                'api_key_sha256': None,
+            }
+            with patch('mlx_agent.serve._pid_alive', side_effect=lambda pid: pid == live_pid), \
+                 patch('mlx_agent.serve._pid_command', side_effect=lambda pid: fake_cmd if pid == live_pid else None), \
+                 patch('mlx_agent.serve._pid_start', side_effect=lambda pid: birth if pid == live_pid else None):
+                with self.assertRaises(model_serving.ModelServingError) as failure:
+                    model_serving.acquire(
+                        str(model_b),
+                        root=root / 'claims',
+                        discover=lambda: {'services': [item], 'errors': []},
+                    )
+                self.assertEqual(failure.exception.code, 'model_serving_state_unknown')
+
+    def test_recovered_jit_endpoint_rechecks_its_ready_claim(self):
+        import hashlib
+        import time
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            model, _, receipt_root, pid, command = self._setup_recovered_jit_dir(root)
+            birth = 'Thu Dec 17 03:22:31 2026'
+            claims = root / 'claims'
+            claims.mkdir(mode=0o700)
+            receipt_path = receipt_root / '8095.json'
+            key = hashlib.sha256(str(model).encode()).hexdigest()
+            row = {'generation': 'a' * 64, 'pid': pid, 'birth': birth,
+                   'state': 'active', 'kind': 'service', 'jit': True, 'ready': True,
+                   'service': {'port': 8095, 'runtime': 'mlx_lm', 'auth_required': False},
+                   'receipt_path': str(receipt_path)}
+            model_serving._write_claims(claims, key, [row])
+            item = {'receipt': str(receipt_path), 'receipts_dir': str(root),
+                    'pid': pid, 'port': 8095, 'runtime': 'mlx_lm', 'api_key_sha256': None,
+                    'alive': True, 'argv_match': True, 'process_started_at': birth}
+            with patch('mlx_agent.model_serving.state_root', return_value=claims), \
+                 patch('mlx_agent.serve._pid_command', return_value=command), \
+                 patch('mlx_agent.serve._pid_start', return_value=birth), \
+                 patch('mlx_agent.compute.process_birth_identity', return_value=birth), \
+                 patch('mlx_agent.serve.process_identities', return_value={pid: (birth, command)}) as snapshot:
+                self.assertEqual(model_serving.resolve_receipt_endpoint(item)['state'], 'ready')
+                model_serving.attach_receipt_endpoints([item], time.monotonic() + 5, [])
+                self.assertEqual(item['endpoint']['state'], 'ready')
+                snapshot.return_value = {pid: ('different process', command)}
+                model_serving.attach_receipt_endpoints([item], time.monotonic() + 5, [])
+                self.assertNotIn('endpoint', item)

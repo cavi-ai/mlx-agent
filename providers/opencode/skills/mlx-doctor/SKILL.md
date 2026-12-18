@@ -2,6 +2,8 @@
 name: "mlx-doctor"
 description: "Diagnose local model inventories, wiring drift, and endpoint health."
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX Doctor

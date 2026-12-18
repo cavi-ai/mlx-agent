@@ -2,10 +2,9 @@
 
 Discover, run and manage local AI models on Apple Silicon.
 
-![Your coding agent can make the props too. Local 3D generation on Apple Silicon. A duck knight holding a croissant lance.](.github/assets/mlx-agent-hero.png)
+![Your coding agent can make the props too. Local 3D generation on Apple Silicon. A duck knight holding a croissant lance.](https://cavi-ai.xyz/docs-assets/mlx-agent/dacb9e67d5d99af51634e1592b78bc6cda24afed/.github/assets/mlx-agent-hero.png)
 
-[![PyPI version](https://img.shields.io/pypi/v/mlx-agent)](https://pypi.org/project/mlx-agent/) [![PyPI weekly downloads](https://img.shields.io/pypi/dw/mlx-agent?label=PyPI%20downloads%2Fweek)](https://pypi.org/project/mlx-agent/) [![Tests](https://img.shields.io/github/actions/workflow/status/cavi-ai/mlx-agent/test.yml?branch=main)](https://github.com/cavi-ai/mlx-agent/actions/workflows/test.yml?query=branch%3Amain)
-
+[![PyPI version](https://img.shields.io/pypi/v/mlx-agent)](https://pypi.org/project/mlx-agent/) [![PyPI weekly downloads](https://img.shields.io/pypi/dw/mlx-agent?label=PyPI%20downloads%2Fweek)](https://pypi.org/project/mlx-agent/)
 Generate images, video, music, speech and 3D assets with local models. Manage model discovery, conversion and serving, then keep task inputs and results together through the CLI or MCP.
 
 ## Get started
@@ -13,7 +12,7 @@ Generate images, video, music, speech and 3D assets with local models. Manage mo
 The core requires Python 3.11 or later and uses the standard library. Model execution needs a separately installed runtime; optional backends have their own dependencies.
 
 ```bash
-git clone --depth 1 --branch main https://github.com/cavi-ai/mlx-agent.git
+git clone --depth 1 --branch main https://git.cavi-ai.xyz/cavi-ai/mlx-agent.git
 cd mlx-agent
 python3 scripts/mlx-agent inspect-host --json
 python3 scripts/mlx-agent discover --limit 3 --json
@@ -76,6 +75,7 @@ First-class adapters are included for each provider below. The universal install
 | [OpenClaw](docs/install/openclaw.md) | Native skills | `/mlx-scout`<br>`/mlx-adopt`<br>`/mlx-wire`<br>`/mlx-bench`<br>`/mlx-doctor`<br>`/mlx-watch`<br>`/mlx-fleet`<br>`/mlx-task` |
 | [Hermes Agent](docs/install/hermes.md) | Native skills | `/mlx-scout`<br>`/mlx-adopt`<br>`/mlx-wire`<br>`/mlx-bench`<br>`/mlx-doctor`<br>`/mlx-watch`<br>`/mlx-fleet`<br>`/mlx-task` |
 | [Gemini CLI](docs/install/gemini.md) | Native extension | `mlx-scout skill`<br>`mlx-adopt skill`<br>`mlx-wire skill`<br>`mlx-bench skill`<br>`mlx-doctor skill`<br>`mlx-watch skill`<br>`mlx-fleet skill`<br>`mlx-task skill` |
+| [Pi](docs/install/pi.md) | Model provider | Select `mlx-agent` in `/model` |
 | [AgentSkills-compatible hosts](docs/install/index.md) | Portable skills | `mlx-scout skill`<br>`mlx-adopt skill`<br>`mlx-wire skill`<br>`mlx-bench skill`<br>`mlx-doctor skill`<br>`mlx-watch skill`<br>`mlx-fleet skill`<br>`mlx-task skill` |
 <!-- compatibility:end -->
 

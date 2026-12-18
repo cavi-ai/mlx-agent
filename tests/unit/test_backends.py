@@ -3,6 +3,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from mlx_agent.backends import (
     BackendError,
@@ -91,6 +92,27 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(from_wheel, from_directory)
             self.assertNotIn("stt/models/whisper/whisper.py", from_wheel)
 
+    def test_remapping_files_share_the_source_limit(self):
+        manifest = self.manifests["mlx-audio"]
+        with TemporaryDirectory() as directory, patch("mlx_agent.backends.MAX_PROBE_FILES", 1):
+            for name in ("stt", "tts"):
+                folder = Path(directory) / name
+                folder.mkdir()
+                (folder / "utils.py").write_text("MODEL_REMAPPING = {}")
+            self.assertEqual(list(probe_sources_from_directory(directory, manifest)), ["stt/utils.py"])
+
+    def test_private_modules_and_unrelated_helpers_do_not_displace_models(self):
+        manifest = self.manifests["mlx-lm"]
+        with TemporaryDirectory() as directory, patch("mlx_agent.backends.MAX_PROBE_FILES", 2):
+            models = Path(directory) / "models"
+            (models / "first").mkdir(parents=True)
+            (models / "_helper.py").write_text("class Model: pass")
+            (models / "first/__init__.py").write_text("from .layers import Model")
+            (models / "first/image.py").write_text("class Image: pass")
+            (models / "second.py").write_text("class Model: pass")
+            sources = probe_sources_from_directory(directory, manifest)
+            self.assertEqual(set(sources), {"models/first/__init__.py", "models/second.py"})
+
     def test_lookup_exact_remap_and_normalization(self):
         hits = lookup("Qwen2", self.manifests, self.registries)
         self.assertEqual(
@@ -152,6 +174,49 @@ class VisionRegistryTests(unittest.TestCase):
         entry = from_wheel["vision_language"]
         self.assertEqual(entry["model_types"], ["glm4_moe_lite", "moondream3"])
         self.assertEqual(entry["vision_types"], ["moondream3"])
+
+    def test_private_vision_helpers_do_not_use_wheel_budget(self):
+        manifest = synthetic_manifests()["mlx-vlm"]
+        with TemporaryDirectory() as directory, patch("mlx_agent.backends.MAX_PROBE_FILES", 1):
+            wheel = Path(directory) / "fixture.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("mlx_vlm/models/_utils/vision.py", "")
+                archive.writestr("mlx_vlm/models/demo.py", "class Model: pass")
+            self.assertEqual(list(probe_sources_from_wheel(wheel, manifest)), ["models/demo.py"])
+
+    def test_vision_markers_respect_remaining_budget_inside_one_directory(self):
+        manifest = synthetic_manifests()["mlx-vlm"]
+        with TemporaryDirectory() as directory, patch("mlx_agent.backends.MAX_PROBE_FILES", 2):
+            model = Path(directory) / "models/demo"
+            model.mkdir(parents=True)
+            (model / "__init__.py").write_text("class Model: pass")
+            for name in ("vision_b.py", "vision_a.py", "vision_c.py"):
+                (model / name).touch()
+            sources = probe_sources_from_directory(directory, manifest)
+            self.assertEqual(list(sources), ["models/demo/__init__.py", "models/demo/vision_a.py"])
+
+    def test_oversized_vision_marker_matches_wheel_and_is_rechecked(self):
+        manifest = synthetic_manifests()["mlx-vlm"]
+        with TemporaryDirectory() as directory, patch("mlx_agent.backends.MAX_PROBE_FILE_BYTES", 64):
+            package = Path(directory) / "mlx_vlm"
+            model = package / "models/demo"
+            model.mkdir(parents=True)
+            # Python normalizes this identifier to Model. Never execute the module.
+            (model / "__init__.py").write_text("class \u2133odel: pass\nraise RuntimeError", encoding="utf-8")
+            marker = model / "vision.py"
+            marker.write_bytes(b"x" * 65)
+            wheel = Path(directory) / "fixture.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                for file in model.iterdir():
+                    archive.write(file, file.relative_to(directory))
+            sources = probe_sources_from_directory(package, manifest)
+            self.assertEqual(sources, probe_sources_from_wheel(wheel, manifest))
+            entry = registry_from_sources(sources, manifest)["vision_language"]
+            self.assertEqual(entry["model_types"], ["demo"])
+            self.assertEqual(entry["vision_types"], [])
+            marker.write_bytes(b"x" * 64)
+            updated = registry_from_sources(probe_sources_from_directory(package, manifest), manifest)
+            self.assertEqual(updated["vision_language"]["vision_types"], ["demo"])
 
     def test_is_vision_type(self):
         manifests = synthetic_manifests()
@@ -469,7 +534,7 @@ class ClassificationPortTests(unittest.TestCase):
         self.assertEqual(conversion_bits("wan", "mlx-video", self.manifests), [4, 8])
         self.assertEqual(conversion_bits("qwen2", "mlx-lm", self.manifests), [2, 3, 4, 5, 6, 8, 16, 32])
         self.assertEqual(conversion_bits("qwen2_vl", "mlx-vlm", self.manifests), [4, 5, 6, 8])
-        self.assertEqual(conversion_bits("triposg", "mlx-3d", self.manifests), [8, 32])
+        self.assertEqual(conversion_bits("triposg", "mlx-3d", self.manifests), [4, 8, 16, 32])
 
 
 TRELLIS2_FILES = [
@@ -519,10 +584,10 @@ class MeshPortTests(unittest.TestCase):
         self.assertIsNone(port_for_files([name for name in TRELLIS2_FILES if name != "texturing_pipeline.json"], self.manifests))
         self.assertIsNone(port_for_files([name for name in PIXAL3D_FILES if "ss_dec" not in name], self.manifests))
         registries = load_registries(self.manifests, root=Path(self.directory.name), find_spec=lambda name: None)
-        for port in ("trellis2", "pixal3d"):
+        for port, bits in (("trellis2", [4, 8, 16, 32]), ("pixal3d", [8, 32])):
             with self.subTest(port=port):
                 self.assertEqual(port_converter(port, "mlx-3d", self.manifests), "mlx.mlx_agent_ports.{0}.convert".format(port))
-                self.assertEqual(conversion_bits(port, "mlx-3d", self.manifests), [8, 32])
+                self.assertEqual(conversion_bits(port, "mlx-3d", self.manifests), bits)
                 self.assertEqual([(hit["backend"], hit["category"]) for hit in lookup(port, self.manifests, registries)],
                                  [("mlx-3d", "mesh_generation")])
 

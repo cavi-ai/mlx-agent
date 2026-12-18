@@ -210,6 +210,7 @@ class AceStepMusicTests(unittest.TestCase):
         for name in ("vae", "Qwen3-Embedding-0.6B", "acestep-5Hz-lm-1.7B"):
             (checkpoints / name).mkdir()
             (checkpoints / name / "config.json").write_text("{}")
+        (checkpoints / "acestep-5Hz-lm-1.7B" / "model.safetensors").write_bytes(b"weights")
         backend = self.root / "ace-step"
         (backend / "bin").mkdir(parents=True)
         (backend / "bin/python").touch()
@@ -222,6 +223,44 @@ class AceStepMusicTests(unittest.TestCase):
     def plan(self, **kwargs):
         return plan_music(kwargs.pop("model_path", str(self.model)), "minimal tech house", kwargs.pop("lyrics", "[instrumental]"),
                           str(self.out), manifests=self.manifests, registries=self.registries, root=self.root, **kwargs)
+
+    def test_music_cli_routes_planner_and_diffusion_controls(self):
+        with mock.patch("mlx_agent.music.plan_music", return_value={}) as planned, \
+                mock.patch("mlx_agent.served.endpoint", return_value=None), \
+                mock.patch("mlx_agent.compute.admitted_run", return_value={"path": str(self.out)}), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["convert", "music", "--path", str(self.model), "--caption", "keys",
+                                       "--out", str(self.out), "--planner-mode", "auto", "--planner-temp", "0",
+                                       "--guidance", "4.5", "--shift", "2", "--json"]), 0)
+        args = planned.call_args.kwargs
+        self.assertEqual((args["planner_mode"], args["planner_temp"], args["guidance"], args["shift"]),
+                         ("auto", 0.0, 4.5, 2.0))
+
+    def test_prefers_the_local_4b_planner_and_respects_off(self):
+        larger = self.model.parent / "acestep-5Hz-lm-4B"
+        larger.mkdir()
+        self.assertEqual(self.plan(steps=8)["planner"], "acestep-5Hz-lm-1.7B")
+        (larger / "config.json").write_text("{}")
+        self.assertEqual(self.plan(steps=8)["planner"], "acestep-5Hz-lm-1.7B")
+        index = larger / "model.safetensors.index.json"
+        index.write_text("{")
+        self.assertEqual(self.plan(steps=8)["planner"], "acestep-5Hz-lm-1.7B")
+        index.write_text(json.dumps({"weight_map": {"a": "one.safetensors", "b": "two.safetensors"}}))
+        (larger / "one.safetensors").write_bytes(b"first")
+        self.assertEqual(self.plan(steps=8)["planner"], "acestep-5Hz-lm-1.7B")
+        (larger / "two.safetensors").write_bytes(b"second")
+        plan = self.plan(steps=8)
+        self.assertEqual(plan["planner"], larger.name)
+        self.assertEqual(plan["argv"][plan["argv"].index("--planner") + 1], larger.name)
+        self.assertNotIn("--planner", self.plan(steps=8, planner_mode="off")["argv"])
+
+    def test_xl_guidance_recognizes_both_backends_and_rejects_unknown_math(self):
+        from mlx_agent.acestep_runner import _apg_mode
+
+        self.assertEqual(_apg_mode(2.0, -0.75), "matched")
+        self.assertEqual(_apg_mode(0.25, -0.75), "native")
+        with self.assertRaises(RuntimeError):
+            _apg_mode(0.5, -0.75)
 
     def test_turbo_checkpoint_runs_in_the_ace_step_backend_with_its_planner(self):
         plan = self.plan(duration=120, steps=8, seed=7, bpm=120, time_signature=4)

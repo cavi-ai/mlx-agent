@@ -42,6 +42,37 @@ class _Measurement:
 
 
 class BenchCliTests(unittest.TestCase):
+    def test_mlx_lm_default_measures_only_the_selected_repo(self):
+        primary = "mlx-community/Qwen3-0.6B-4bit"
+        for args, selected in (([], primary), (["--repo", "org/other"], "org/other")):
+            runtime = FakeStreamingRuntime(["org/other", primary], include_openai_usage=True)
+            with self.subTest(args=args), patch("mlx_agent.cli._bench_runtime_client", return_value=runtime):
+                code, text = run(["bench", "run", "--runtime", "mlx_lm", "--runs", "1", "--json"] + args)
+                self.assertEqual(code, 0, text)
+                self.assertEqual(json.loads(text)["data"]["measurement"]["repo"], selected)
+
+    def test_missing_primary_never_falls_back_to_another_model(self):
+        runtime = FakeStreamingRuntime(["org/other"])
+        with patch("mlx_agent.cli._bench_runtime_client", return_value=runtime):
+            code, text = run(["bench", "run", "--runtime", "mlx_lm", "--json"])
+        self.assertNotEqual(code, 0)
+        error = json.loads(text)["error"]
+        self.assertEqual(error["code"], "model_not_serving")
+        self.assertIn("mlx-community/Qwen3-0.6B-4bit", error["message"])
+        self.assertIn("--repo", error["remediation"])
+        self.assertEqual(runtime.calls, 0)
+
+    def test_missing_repo_for_other_runtimes_stops_before_inventory(self):
+        with patch("mlx_agent.cli._bench_runtime_client") as client:
+            for name in cli._BENCH_RUNTIMES:
+                if name == "mlx_lm":
+                    continue
+                with self.subTest(runtime=name):
+                    code, text = run(["bench", "run", "--runtime", name, "--json"])
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("--repo", json.loads(text)["error"]["message"])
+            client.assert_not_called()
+
     def test_real_host_inventory_contract_reaches_the_exported_chip(self):
         def sysctl(command, **kwargs):
             return "Apple M4" if command[-1] == "machdep.cpu.brand_string" else b"8589934592"
@@ -134,3 +165,18 @@ class BenchCliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReplayCliTests(unittest.TestCase):
+    def test_replay_has_samples_without_chat_evidence(self):
+        args = ["bench", "run", "--repo", "org/model", "--runtime", "mlx_lm", "--workload", "replay",
+                "--concurrency", "2", "--turns", "2", "--seed", "41", "--runs", "1",
+                "--ttft-budget-ms", "200", "--latency-budget-ms", "1000", "--json"]
+        with patch.object(cli, "_bench_runtime_client", return_value=FakeStreamingRuntime(["org/model"])):
+            code, raw = run(args)
+        self.assertEqual(code, 0)
+        data = json.loads(raw)["data"]
+        self.assertIsNone(data["evidence"])
+        self.assertEqual(data["measurement"]["replay"]["sample_count"], 4)
+        self.assertEqual(data["measurement"]["replay"]["seed"], 41)
+        self.assertEqual(run(args + ["--export", "unexpected.jsonl"])[0], 2)

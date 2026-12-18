@@ -2,6 +2,8 @@
 name: "mlx-fleet"
 description: "Preview and confirm a one-shot per-role router configuration."
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX Fleet

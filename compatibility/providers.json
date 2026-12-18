@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "plugin_version": "0.17.0",
+  "plugin_version": "0.18.0",
   "allowed_evidence_statuses": ["supported", "not-run", "blocked", "static", "fixture"],
   "providers": {
     "claude": {
@@ -197,6 +197,26 @@
         "native_discovery": {"status": "not-run", "summary": "Live Gemini CLI discovery has not been run on this host."},
         "bundle_execution": {"status": "fixture", "summary": "The installed Gemini extension launcher returned fixture-backed Scout output from an unrelated working directory."},
         "model_backed_invocation": {"status": "not-run", "summary": "No successful model-backed invocation recorded."}
+      }
+    },
+    "pi": {
+      "id": "pi",
+      "display_name": "Pi",
+      "documentation": "docs/install/pi.md",
+      "minimum_version": "1.8.0",
+      "last_tested_version": "1.8.0",
+      "scopes": ["user", "project"],
+      "config_paths": ["~/.pi/agent/extensions/mlx-agent", "${PI_CODING_AGENT_DIR}/extensions/mlx-agent", "<project>/.pi/extensions/mlx-agent"],
+      "model_provider": "mlx-agent",
+      "capabilities": {},
+      "last_smoke_test": {"status": "fixture", "date": "2026-12-04", "summary": "Installed Pi selected mlx-agent models with skills disabled and streamed an authenticated loopback fixture."},
+      "release_evidence": {"id": "2026-12-04-pi", "status": "fixture", "date": "2026-12-04", "environment": "macOS arm64", "cli_version": "1.8.0", "scopes_tested": ["user", "project"], "native_discovery": "Pi selected mlx-agent in both installed scopes", "fixture_bundle": "passed", "uninstall": "passed"},
+      "evidence": {
+        "schema": {"status": "supported", "summary": "The canonical contracts cover Pi's native model provider extension."},
+        "install_round_trip": {"status": "supported", "summary": "Receipt-owned install, unchanged update, and uninstall covered in both scopes."},
+        "native_discovery": {"status": "supported", "summary": "Pi 1.8.0 selected the mlx-agent model in each scope and could no longer select it after uninstall."},
+        "bundle_execution": {"status": "fixture", "summary": "Pi streamed a response from an authenticated loopback OpenAI-compatible fixture through the installed model provider."},
+        "model_backed_invocation": {"status": "not-run", "summary": "No real model completion was requested during provider validation."}
       }
     },
     "agentskills": {

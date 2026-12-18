@@ -1,7 +1,6 @@
 """Bounded discovery of engine-owned services across receipt locations."""
 from __future__ import annotations
 
-import ctypes
 import errno
 import hashlib
 import json
@@ -11,6 +10,7 @@ import stat
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 from .transactions import (
@@ -24,6 +24,9 @@ from .transactions import (
 MAX_ROOTS = 32
 MAX_INDEX_FILES = 256
 MAX_RECORD_BYTES = 16_384
+MAX_PROCESS_CHARS = 2_000_000
+MAX_PROCESS_ROWS = 65_536
+VERIFY_RESERVE_SECONDS = 1
 _LIVE_GATEWAY_SCRIPTS = ('/mlx_agent/jit_serve.py', '/mlx_agent/task_serve.py')
 
 
@@ -187,60 +190,110 @@ def registered_roots(registry=None):
     return _read_roots(registry, [])
 
 
+def _decode_arguments(raw):
+    return [value.decode(errors='replace') for value in raw[:-1].split(b'\0')]
+
+
 def _process_arguments(pid):
     try:
         if sys.platform != 'darwin':
             return [value.decode(errors='replace') for value in Path('/proc/{}/cmdline'.format(pid)).read_bytes().split(b'\0') if value]
-        libc = ctypes.CDLL(None, use_errno=True)
-        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
-        size = ctypes.c_size_t()
-        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) or not 4 < size.value <= 1_048_576:
-            return None
-        buffer = ctypes.create_string_buffer(size.value)
-        if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0):
-            return None
-        raw = buffer.raw[:size.value]
-        count = int.from_bytes(raw[:4], sys.byteorder, signed=True)
-        if not 0 < count <= 4096:
-            return None
-        offset = raw.index(b'\0', 4)
-        while offset < len(raw) and raw[offset] == 0:
-            offset += 1
-        arguments = []
-        for _ in range(count):
-            end = raw.index(b'\0', offset)
-            arguments.append(raw[offset:end].decode(errors='replace'))
-            offset = end + 1
-        return arguments
-    except (OSError, ValueError):
+        from .process_table import darwin_argument_buffer, darwin_arguments
+        return _decode_arguments(darwin_arguments(pid, darwin_argument_buffer()))
+    except (AttributeError, OSError, ValueError):
         return None
 
 
-def live_receipt_roots(process_rows=None, errors=None):
-    """Locate legacy JIT receipts from explicit live gateway arguments, never a walk."""
+def _scan_error(errors, message):
+    if errors is not None:
+        errors.append({'source': 'local processes', 'message': message})
+
+
+def _darwin_gateways(deadline, errors):
+    from .process_table import darwin_argument_buffer, darwin_arguments, darwin_process_uid, darwin_user_pids
+    uid = os.getuid()
+    buffer = darwin_argument_buffer()
+    remaining = MAX_PROCESS_CHARS
+    scripts = tuple(script.encode() for script in _LIVE_GATEWAY_SCRIPTS)
+    for index, pid in enumerate(darwin_user_pids(uid, MAX_PROCESS_ROWS)):
+        if time.monotonic() >= deadline:
+            _scan_error(errors, 'Gateway process scan timed out.')
+            return
+        if index >= MAX_PROCESS_ROWS:
+            _scan_error(errors, 'Gateway process scan limit reached.')
+            return
+        try:
+            raw = darwin_arguments(pid, buffer)
+        except (OSError, ValueError):
+            if darwin_process_uid(pid) != uid:  # Exited, awaiting reaping or no longer ours.
+                continue
+            raise
+        remaining -= len(raw)
+        if remaining < 0:
+            _scan_error(errors, 'Gateway process scan limit reached.')
+            return
+        # A PID may have changed hands between enumeration and the argument read.
+        if any(script in raw for script in scripts) and darwin_process_uid(pid) == uid:
+            yield _decode_arguments(raw)
+
+
+def _ps_gateways(process_rows, deadline, errors):
     live = process_rows is None
     if live:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _scan_error(errors, 'Gateway process scan timed out.')
+            return
         try:
             result = subprocess.run(['ps', '-ww', '-axo', 'pid=,uid=,command='], capture_output=True,
-                                    text=True, timeout=2, check=True)
-            process_rows = result.stdout[:2_000_000]
-        except (OSError, subprocess.SubprocessError) as error:
-            if errors is not None:
-                errors.append({'source': 'local processes', 'message': str(error)})
-            return []
-    roots = []
-    for row in process_rows.splitlines()[:65_536]:
+                                    text=True, timeout=remaining, check=True)
+            process_rows = result.stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+            _scan_error(errors, str(error))
+            return
+    truncated = len(process_rows) > MAX_PROCESS_CHARS
+    if truncated:
+        # A cut-off command can end in the middle of a config path.
+        process_rows = process_rows[:MAX_PROCESS_CHARS].rpartition('\n')[0]
+    lines = process_rows.splitlines()
+    if truncated or len(lines) > MAX_PROCESS_ROWS:
+        _scan_error(errors, 'Gateway process scan limit reached.')
+    uid = str(os.getuid())
+    for row in lines[:MAX_PROCESS_ROWS]:
         fields = row.strip().split(None, 2)
-        if len(fields) != 3 or fields[1] != str(os.getuid()):
+        if len(fields) != 3 or fields[1] != uid:
             continue
         if not any(script in fields[2] for script in _LIVE_GATEWAY_SCRIPTS):
             continue
+        if live and time.monotonic() >= deadline:
+            _scan_error(errors, 'Gateway process scan timed out.')
+            return
         try:
-            args = _process_arguments(int(fields[0])) if live else shlex.split(fields[2])
-            if not args:
-                if errors is not None:
-                    errors.append({'source': 'local processes', 'message': 'A gateway argument list could not be read.'})
-                continue
+            yield _process_arguments(int(fields[0])) if live else shlex.split(fields[2])
+        except ValueError:
+            continue
+
+
+def _gateway_arguments(process_rows, errors):
+    deadline = time.monotonic() + 2
+    if process_rows is None and sys.platform == 'darwin':
+        try:
+            yield from _darwin_gateways(deadline, errors)
+            return
+        except (AttributeError, OSError, ValueError):
+            # Keep earlier matches if the fallback also fails. The caller deduplicates roots.
+            pass
+    yield from _ps_gateways(process_rows, deadline, errors)
+
+
+def live_receipt_roots(process_rows=None, errors=None):
+    """Locate legacy gateways using the current user's live arguments, never a walk."""
+    roots = []
+    for args in _gateway_arguments(process_rows, errors):
+        if not args:
+            _scan_error(errors, 'A gateway argument list could not be read.')
+            continue
+        try:
             if not any(value.endswith(_LIVE_GATEWAY_SCRIPTS) for value in args[:4]) or '--config' not in args:
                 continue
             config = Path(args[args.index('--config') + 1])
@@ -249,18 +302,69 @@ def live_receipt_roots(process_rows=None, errors=None):
             if not config.name.endswith('.jit-config.json'):
                 continue
             root = str(config.parent.parent.parent)
-            if root not in roots:
-                roots.append(root)
+            if root in roots:
+                continue
             if len(roots) >= MAX_ROOTS:
+                _scan_error(errors, 'Gateway location limit reached.')
                 break
+            roots.append(root)
         except (ValueError, IndexError):
             continue
     return roots
 
 
-def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspect=None, *, routing_only=False):
+def _routing_batch(groups, deadline, errors):
+    """Share one process lookup across roots, isolating a failed lookup by source."""
+    from .serve import verify_routing_receipts
+    if len(groups) > 1:
+        try:
+            return verify_routing_receipts([row for _, rows in groups for row in rows], deadline)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            pass
+    routes = []
+    for source, rows in groups:
+        try:
+            routes.extend(verify_routing_receipts(rows, deadline))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            errors.append({'source': source, 'message': str(error)})
+    return routes
+
+
+def _services(root, entries):
+    for entry in entries:
+        receipt = Path(entry['receipt'])
+        if receipt.parent.resolve() != Path(root) / '.mlx-agent-receipts/serve':
+            raise ValueError('Receipt is outside its service location')
+        yield dict(entry, receipts_dir=root)
+
+
+def _status_batch(groups, deadline, errors, *, ownership_only=False):
+    """Share process observations while keeping status and ownership checks local to each root."""
+    from .model_serving import attach_receipt_endpoints
+    from .serve import status_entries, status_identities
+    observed = status_identities((row for _, rows in groups for row in rows), deadline)
+    services = []
+    for root, rows in groups:
+        try:
+            entries = status_entries(rows, observed, deadline, errors, ownership_only=ownership_only)
+            services.extend(_services(root, entries))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            errors.append({'source': root, 'message': str(error)})
+    attach_receipt_endpoints(services, deadline, errors)
+    return services
+
+
+def discover_ownership():
+    """Include eager and stopped receipts and verify owners without contacting gateways."""
+    return discover_services(ownership_only=True)
+
+
+def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspect=None, *,
+                      routing_only=False, ownership_only=False):
     """Read authoritative receipts without adopting or changing any service."""
-    from .serve import routing_receipts, status_serve
+    from .serve import MAX_RECEIPTS, routing_candidates, status_candidates
+    if ownership_only and (routing_only or inspect is not None):
+        raise ValueError('Ownership checks require the full set of service receipts.')
     errors = []
     deadline = time.monotonic() + 8
     try:
@@ -270,41 +374,50 @@ def discover_services(receipts_dirs=(), registry=None, process_roots=None, inspe
         errors.append({'source': str(registry or registry_root()), 'message': str(error)})
     roots = list(dict.fromkeys([str(value) for value in receipts_dirs] + indexed +
                               (live_receipt_roots(errors=errors) if process_roots is None else list(process_roots))))
+    scan_deadline = deadline
+    verify_batch = _routing_batch if routing_only else partial(_status_batch, ownership_only=ownership_only)
+    if routing_only or inspect is None:
+        # Leave time for ps to verify receipts collected before a slow directory.
+        remaining = max(0, deadline - time.monotonic())
+        scan_deadline -= min(VERIFY_RESERVE_SECONDS, remaining / 2)
     if len(roots) > MAX_ROOTS:
         errors.append({'source': 'discovery', 'message': 'Service location limit reached; narrow registered locations.'})
     services = []
+    pending = []
     seen = set()
     for value in roots[:MAX_ROOTS]:
         try:
+            if time.monotonic() >= scan_deadline:
+                raise TimeoutError('Service routing discovery timed out.' if routing_only
+                                   else 'Service discovery deadline reached')
             root = str(_safe_root(value))
             if root in seen:
                 continue
             seen.add(root)
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= scan_deadline:
                 raise TimeoutError('Service discovery deadline reached')
-            if inspect is None:
+            if inspect is None or routing_only:
                 receipts = Path(root) / '.mlx-agent-receipts/serve'
                 if receipts.exists() or receipts.is_symlink():
                     _assert_safe_directory(receipts)
-            if routing_only:
-                services.extend(routing_receipts(root, deadline))
+            if inspect is not None and not routing_only:
+                from .model_serving import attach_receipt_endpoints
+                entries = list(_services(root, inspect(root)))
+                for index in range(0, len(entries), MAX_RECEIPTS):
+                    attach_receipt_endpoints(entries[index:index + MAX_RECEIPTS], deadline, errors)
+                services.extend(entries)
                 continue
-            entries = inspect(root) if inspect else status_serve(root, deadline=deadline, errors=errors)
-            for entry in entries:
-                receipt = Path(entry['receipt'])
-                if receipt.parent.resolve() != Path(root) / '.mlx-agent-receipts/serve':
-                    raise ValueError('Receipt is outside its service location')
-                item = dict(entry, receipts_dir=root)
-                from .model_serving import resolve_receipt_endpoint
-                try:
-                    endpoint = resolve_receipt_endpoint(item)
-                except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
-                    endpoint = None
-                item['service_id'] = endpoint['service_id'] if endpoint else None
-                if endpoint:
-                    item['endpoint'] = endpoint
-                services.append(item)
+            candidates = (routing_candidates(root, scan_deadline) if routing_only
+                          else list(status_candidates(root, scan_deadline, errors)))
+            if not candidates:
+                continue
+            if sum(len(rows) for _, rows in pending) + len(candidates) > MAX_RECEIPTS:
+                services.extend(verify_batch(pending, deadline, errors))
+                pending.clear()
+            pending.append((str(value) if routing_only else root, candidates))
         except (OSError, ValueError, KeyError, TypeError) as error:
             errors.append({'source': str(value), 'message': str(error)})
+    if pending:
+        services.extend(verify_batch(pending, deadline, errors))
     return {'schema_version': 1, 'services': services, 'errors': errors,
             'capabilities': {'scoped_doctor': True, 'scoped_watch': True, 'model_update_preparation': True, 'model_storage_admission': True, 'expected_pid_stop': True}}

@@ -2,6 +2,8 @@
 name: "mlx-wire"
 description: "Preview and confirm wiring a chosen MLX model."
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX Wire

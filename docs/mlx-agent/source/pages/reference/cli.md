@@ -34,11 +34,13 @@ python3 scripts/mlx-agent intake fetch --help
 | `intake fetch/status` | Review/download a model source; inspect job receipts. |
 | `intake port-analysis/port-plan` | Inspect architecture facts or draft guidance with a local model. |
 | `backend list/install/remove` | Inspect or manage optional dependencies. |
-| `convert scan` | Inventory GGUF files and candidate duplicates without deletion. |
+| `convert scan` | Inventory GGUF files and MLX folders. Storage, standalone assets and duplicate review share file identities for this scan. Quantized copies with identical configs can share a Splash architecture check. The next scan reads the folders and checks runtime support again. |
 | `convert start/status` | Quantize local checkpoints; inspect conversion jobs. |
 | `convert transcribe/separate/decide/generate/speak/music/describe/video/mesh` | Execute supported local inference tasks. |
 | `task capabilities/start/status/list/result/cancel/verify-model` | Manage durable local classification and media tasks. See [Durable inference tasks](../lifecycle/tasks.md). |
 | `serve start/status/stop` | Launch and inspect receipt-owned local servers. |
+| `serve key create/import/inspect` | Manage [private serving keys](../lifecycle/serve.md#api-key-authentication) and verify their digests. |
+| `serve front-door` | Route requests through one authenticated loopback port to models that share its key. |
 | `serve tailnet start/status/stop` | Review and supervise an authenticated Tailnet share. |
 | `serve duplication-policy` | Inspect or set exact model exceptions for duplicate serving. |
 | `serve discover` | Find services across registered receipt locations and installed runtime inventories. |

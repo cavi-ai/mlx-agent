@@ -9,6 +9,9 @@ from pathlib import Path
 
 PROVENANCE_NAME = "mlx-converter.json"
 UNQUANTIZED_BITS = 32
+QUANTIZED_BITS = (4, 8)
+SUPPORTED_Q_BITS = (4, 8, 16)
+VAE_ENCODER_PREFIXES = ("encoder.", "quant.")
 FILES = {
     "transformer": "diffusion_pytorch_model.safetensors",
     "vae": "diffusion_pytorch_model.safetensors",
@@ -40,10 +43,12 @@ def convert(hf_path, mlx_path, quantize=False, q_bits=8):
         raise ValueError("Only the TripoSG unshifted rectified-flow scheduler is supported.")
     if configs["vae"].get("embedding_type", "frequency") != "frequency":
         raise ValueError("Only the frequency positional VAE is supported.")
-    if quantize and q_bits != 8:
-        raise ValueError("TripoSG conversion supports 8-bit quantization only.")
+    if quantize and q_bits not in SUPPORTED_Q_BITS:
+        raise ValueError("TripoSG conversion supports 4-bit or 8-bit quantization (or 16-bit unquantized).")
+    do_quantize = bool(quantize and q_bits in QUANTIZED_BITS)
     import mlx.core as mx
 
+    native_floats = (mx.bfloat16, mx.float16, mx.float32)
     out.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".triposg-", dir=out.parent))
     try:
@@ -51,10 +56,12 @@ def convert(hf_path, mlx_path, quantize=False, q_bits=8):
             values = mx.load(str(base / component / filename))
             converted = {}
             for name, value in values.items():
-                # Preserve all tensors, including the VAE encoder. Inference uses
-                # only its decoder; no source Python code is imported or copied.
-                value = value.astype(mx.float32)
-                if quantize and name.endswith(".weight") and value.ndim == 2 and value.shape[-1] % 64 == 0:
+                # Inference uses only the VAE decoder (decoder.* and post_quant.*); strip unused encoder tensors.
+                if component == "vae" and name.startswith(VAE_ENCODER_PREFIXES):
+                    continue
+                if mx.issubdtype(value.dtype, mx.floating) and value.dtype not in native_floats:
+                    value = value.astype(mx.float32)
+                if do_quantize and name.endswith(".weight") and value.ndim == 2 and value.shape[-1] % 64 == 0:
                     packed, scales, biases = mx.quantize(value, group_size=64, bits=q_bits)
                     mx.eval(packed, scales, biases)
                     converted.update({name: packed, name[:-6] + "scales": scales, name[:-6] + "biases": biases})
@@ -65,7 +72,7 @@ def convert(hf_path, mlx_path, quantize=False, q_bits=8):
             del values, converted
         config = {"model_type": "triposg", "components": configs, "scheduler": scheduler,
                   "preprocessor": json.loads((base / required[-2]).read_text())}
-        if quantize:
+        if do_quantize:
             config["quantization"] = {"bits": q_bits, "group_size": 64}
         (staging / "config.json").write_text(json.dumps(config, indent=2) + "\n")
         # The marker lets scans list unquantized outputs, whose config carries no quantization block.
@@ -89,7 +96,7 @@ def main(argv=None):
     parser.add_argument("--hf-path", required=True)
     parser.add_argument("--mlx-path", required=True)
     parser.add_argument("--quantize", "-q", action="store_true")
-    parser.add_argument("--q-bits", type=int, default=8, choices=(8,))
+    parser.add_argument("--q-bits", type=int, default=8, choices=SUPPORTED_Q_BITS)
     args = parser.parse_args(argv)
     convert(args.hf_path, args.mlx_path, args.quantize, args.q_bits)
     return 0

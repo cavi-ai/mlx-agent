@@ -8,16 +8,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from . import task_kinds
+from .admission_queue import FairAdmissionQueue, QueueClosedError, QueueFullError
 from .backends import backend_environment, backend_python, load_manifests, load_registries, lookup, normalize_type
 from .compute import ComputeBusy, ComputeLease, process_identity
 from . import allocator_cache
 from .inference_runner import InferenceError
 from .identity_pass import recheck_bound_identity
 from .jit_serve import GatewayError, ModelWorker, model_fingerprint
-from .memory_policy import (PolicyRejected, TASK_CONTEXT, execution_wait_seconds, reject_task_context,
-                            releases_after_request, validate as validate_memory_policy)
+from .memory_policy import (PolicyRejected, RUNTIME_ALLOWANCE_GB, TASK_CONTEXT, execution_wait_seconds,
+                            reject_task_context, releases_after_request, validate as validate_memory_policy)
 from .resident_runner import ResidentRunner
 from .residency import MemoryAdmissionError
 from .task_contracts import TaskError, validate_request
@@ -27,6 +29,7 @@ from .task_store import TaskStore
 
 _TASK_IDENTITY_KEYS = ("model_path", "model_fingerprint", "executable", "executable_identity", "backend_manifest_hash")
 WORKER_MARGIN_BYTES = 512_000_000
+TASK_MAX_QUEUED = 32
 
 
 def same_task_identity(left, right):
@@ -74,8 +77,8 @@ def _trellis_component_budget(model_path, kind, plan, telemetry, *, warm):
     return sum(sizes.values()), math.ceil(missing * 1.10)
 
 
-TASKS = {'speech_to_text': ['transcribe'], 'text_to_speech': ['speak'], 'embedding': ['embedding'],
-         'classification': ['classification'], 'music_generation': ['music_generation'],
+TASKS = {'speech_to_text': ['transcribe'], 'text_to_speech': ['speak'], 'source_separation': ['source_separation'],
+         'embedding': ['embedding'], 'classification': ['classification'], 'music_generation': ['music_generation'],
          'image_generation': ['image_generation'], 'video_generation': ['video_generation'],
          'mesh_generation': ['mesh_generation'], 'image_segmentation': ['image_segmentation']}
 
@@ -118,7 +121,7 @@ def resolve_model(path, manifests=None, registries=None, root=None, capture=True
         raise ServeError('unsupported_runtime', str(error), 'Select a supported local model with an installed backend.') from error
 
 
-def plan_start(repo, path, port, receipts_dir, hf_cache, memory_policy):
+def plan_start(repo, path, port, receipts_dir, hf_cache, memory_policy, *, manifests=None, registries=None):
     from .convert import cached_snapshot
     from .serve import ServeError, _preview_hash, receipts_root
     has_repo, has_path = isinstance(repo, str) and bool(repo.strip()), isinstance(path, str) and bool(path.strip())
@@ -130,7 +133,7 @@ def plan_start(repo, path, port, receipts_dir, hf_cache, memory_policy):
     if local is None or not local.is_dir():
         raise ServeError('model_not_local', 'Task serving needs existing local model files.', 'Select a local model; serving never downloads weights.')
     local = local.resolve()
-    kinds, executable, identity = resolve_model(local)
+    kinds, executable, identity = resolve_model(local, manifests=manifests, registries=registries)
     port = 8085 if port is None else port
     if type(port) is not int or not 1 <= port <= 65535:
         raise ServeError('invalid_arguments', 'Port must be between 1 and 65535.', 'Choose a valid loopback port.')
@@ -154,13 +157,25 @@ def plan_start(repo, path, port, receipts_dir, hf_cache, memory_policy):
 
 
 class TaskModelWorker(ModelWorker):
+    MAX_WORKSPACE_BYTES = 16 * 1024**3
+
     def __init__(self, config):
         super().__init__(config)
+        max_queued = config.get('max_queued_tasks', TASK_MAX_QUEUED)
+        self.admission_queue = FairAdmissionQueue(
+            max_active=1,
+            max_queued=TASK_MAX_QUEUED if max_queued is None else max_queued,
+            estimator=self._estimate_queue_wait_ms,
+            track_admitted=True,
+        )
         self.store = TaskStore(config['task_state_dir'])
         self.resident = ResidentRunner(config['worker_argv'][0], config['local_path'],
             environment=dict(backend_environment(), HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_DATASETS_OFFLINE='1'),
             log_path=config.get('log_path'), port=config['port'])
         self.job_thread = None
+        self._worker_running = False
+        self._current_task_id = None
+        self._task_events = {}
 
     def _recheck_identity(self):
         from .serve import ServeError
@@ -222,6 +237,7 @@ class TaskModelWorker(ModelWorker):
     def _cache_operation(self, reason, manual=False, expected=None):
         with self.condition:
             if (self.closed or self.active_requests or self.cache_control_active
+                    or self.admission_queue.active_count > 0 or self.admission_queue.queued_count > 0
                     or self.model_state != 'loaded' or not self.resident.loaded):
                 if manual:
                     raise GatewayError(409, 'model_busy', 'Cache reclaim requires an idle loaded worker.')
@@ -233,7 +249,7 @@ class TaskModelWorker(ModelWorker):
             if reason is None and desired['cache_reclaim'] == 'idle':
                 reason = 'policy'
         try:
-            with ComputeLease('cache:' + self.config['local_path'], self.config.get('compute_state_dir')) as lease:
+            with ComputeLease('cache:' + self.config['local_path'], self.config.get('compute_state_dir'), shared=True) as lease:
                 success, settled = self._control_cache_in_lease(lease, desired, reason)
                 if success and settled:
                     self.last_error = None
@@ -271,6 +287,7 @@ class TaskModelWorker(ModelWorker):
         with self.condition:
             state = self._allocator_cache_status()
             if (self.model_state == 'loaded' and not self.active_requests and not self.cache_control_active
+                    and self.admission_queue.active_count == 0 and self.admission_queue.queued_count == 0
                     and not state['error']):
                 pending = state['pending']
                 pressure = (state['available'] and self.memory_policy.get('cache_reclaim') == 'pressure'
@@ -283,9 +300,11 @@ class TaskModelWorker(ModelWorker):
             return self._cache_operation(None, expected=expected)
         if pressure:
             available = self.memory_probe()
-            if type(available) is int and available < reserve * 1e9:
-                if self._cache_operation('pressure', expected=expected):
-                    return True
+            if type(available) is not int or not 0 <= available < reserve * 1e9:
+                # A second sample could bypass cache reclaim. Still honor idle and budget releases.
+                return self._unload_if_idle(pressure_checked=True)
+            if self._cache_operation('pressure', expected=expected):
+                return True
         return super().unload_if_idle()
 
     def _stop_worker(self):
@@ -306,7 +325,16 @@ class TaskModelWorker(ModelWorker):
         if memory['active_bytes'] is not None and memory['cache_bytes'] is not None:
             resident = memory['active_bytes'] + memory['cache_bytes']
             if memory['peak_bytes'] is not None:
-                self.workspace_bytes = max(self.workspace_bytes,memory['peak_bytes']-memory['active_bytes'])
+                observed = max(0, memory['peak_bytes'] - memory['active_bytes'])
+                baseline = math.ceil((self.memory_policy.get('runtime_allowance_gb') or RUNTIME_ALLOWANCE_GB) * 1e9)
+                budget_gb = self.memory_policy.get('model_memory_budget_gb')
+                ceiling = math.ceil(budget_gb * 1e9) if budget_gb is not None else max(baseline, self.MAX_WORKSPACE_BYTES)
+                bounded = min(max(baseline, observed), ceiling)
+                if bounded >= self.workspace_bytes:
+                    self.workspace_bytes = bounded
+                else:
+                    # Decay previous spike toward current bounded observation instead of pinning max() forever.
+                    self.workspace_bytes = max(bounded, (self.workspace_bytes + bounded) // 2)
         try:
             self.memory_reservation = self.memory_registry.settle(self.memory_token,resident_bytes=resident,telemetry=memory)
         except MemoryAdmissionError as error:
@@ -317,19 +345,183 @@ class TaskModelWorker(ModelWorker):
         self.memory_materialized = True
         return True
 
-    def submit(self, body):
+    def _queue_full_error(self, error):
+        return GatewayError(
+            429,
+            'queue_full',
+            str(error),
+            headers={
+                'Retry-After': str(error.retry_after_seconds),
+                'X-MLX-Queue-Position': str(error.depth),
+                'X-MLX-Estimated-Wait-Ms': str(error.estimated_wait_ms),
+                'X-MLX-Active-Requests': str(error.active),
+            },
+        )
+
+    def task_response(self, record):
+        """Use one queue snapshot for the task body and its HTTP headers."""
+        info = self.admission_queue.ticket_info(record['id'])
+        metadata = {
+            'position': info['position'],
+            'depth': info['depth'],
+            'estimated_wait_seconds': info['estimated_wait_seconds'],
+        }
+        headers = {
+            'X-MLX-Queue-Position': str(info['position']),
+            'X-MLX-Estimated-Wait-Ms': str(info['estimated_wait_ms']),
+            'X-MLX-Active-Requests': str(info['active_requests']),
+        }
+        return dict(record, queue=metadata), headers
+
+    def record_with_queue(self, identifier):
+        return self.task_response(self.record(identifier))
+
+    def _signal_task_done(self, identifier):
+        with self.condition:
+            event = self._task_events.pop(identifier, None)
+            if event is not None:
+                event.set()
+            self.condition.notify_all()
+
+    def wait_task(self, identifier):
+        with self.condition:
+            event = self._task_events.get(identifier)
+        if event is not None:
+            event.wait()
+        with self.condition:
+            self.condition.wait_for(lambda: self._current_task_id != identifier)
+
+    def cancel_task(self, identifier):
+        self.record(identifier)
+        record = self.store.request_cancel(identifier)
+        if self.admission_queue.cancel(identifier):
+            _finish(self.store, identifier, 'cancelled', error=None, execution_unresolved=False)
+            self._signal_task_done(identifier)
+            return self.record(identifier)
+        return record
+
+    def _stopped_task_error(self):
+        return _error(TaskError('endpoint_stopped', 'The model endpoint stopped during inference.',
+            'Inspect its status, then restart the endpoint before starting a new job.'))
+
+    def _fail_unfinished_task(self, identifier, stopped_error=None):
+        cancelled = False
+        try:
+            cancelled = self.store.cancel_requested(identifier)
+        except (TaskError, OSError, ValueError):
+            cancelled = False
+        try:
+            _finish(
+                self.store,
+                identifier,
+                'cancelled' if cancelled else 'failed',
+                error=None if cancelled else (stopped_error or self._stopped_task_error()),
+                execution_unresolved=False,
+            )
+        except (TaskError, OSError, ValueError):
+            pass
+        self._signal_task_done(identifier)
+
+    def _drain_admitted_on_close(self):
+        stopped_error = self._stopped_task_error()
+        while True:
+            ticket = self.admission_queue.next_admitted()
+            if ticket is None:
+                break
+            identifier = ticket.payload
+            self.admission_queue.release(ticket)
+            self._fail_unfinished_task(identifier, stopped_error)
+        with self.condition:
+            if self.closed and self._current_task_id is None and self.active_requests > 0:
+                self.active_requests = 0
+                self.activity_revision += 1
+                self.condition.notify_all()
+
+    def _drain_loop(self):
+        stopped = False
+        try:
+            while True:
+                with self.condition:
+                    if self.closed:
+                        return
+                    ticket = self.admission_queue.next_admitted()
+                    if ticket is None:
+                        # Publish the empty decision before a submitter can rely on this worker.
+                        self._worker_running = False
+                        stopped = True
+                        self.condition.notify_all()
+                        return
+                identifier = ticket.payload
+                executed = False
+                try:
+                    with self.condition:
+                        ready = self.condition.wait_for(
+                            lambda: self.closed or (not self.cache_control_active and self.model_state != 'unloading'),
+                            timeout=30,
+                        )
+                        if self.closed or not ready:
+                            should_execute = False
+                            if self.active_requests:
+                                self.active_requests -= 1
+                                self.activity_revision += 1
+                                self.condition.notify_all()
+                        else:
+                            should_execute = True
+                            if self.active_requests == 0:
+                                self.active_requests = 1
+                                self.activity_revision += 1
+                            self._current_task_id = identifier
+                    if should_execute:
+                        executed = True
+                        self._execute(identifier)
+                    else:
+                        error = None if ready else _error(TaskError(
+                            "maintenance_timeout", "Model maintenance did not finish in time.",
+                            "Retry after cache control or unload finishes."))
+                        self._fail_unfinished_task(identifier, error)
+                finally:
+                    with self.condition:
+                        self._current_task_id = None
+                    promoted = self.admission_queue.release(ticket)
+                    try:
+                        if executed:
+                            self.release()
+                    finally:
+                        if promoted is not None:
+                            with self.condition:
+                                if not self.closed and self.active_requests == 0:
+                                    self.active_requests = 1
+                                    self.activity_revision += 1
+                        self._signal_task_done(identifier)
+        finally:
+            if not stopped:
+                if self.closed:
+                    self._drain_admitted_on_close()
+                with self.condition:
+                    self._worker_running = False
+                    self.condition.notify_all()
+
+    def submit(self, body, caller='default'):
         if set(body) != {'kind', 'parameters'} or body['kind'] not in self.config['task_kinds']:
             raise GatewayError(400, 'unsupported_task', 'Use a kind advertised by this model endpoint and its parameters.')
         kind = task_kinds.get(body['kind'])
         request = validate_request({'schema': kind.request_schema, 'kind': kind.name,
             'model_path': self.config['local_path'], 'parameters': body['parameters']})
         with self.condition:
-            if self.closed or self.active_requests or self.cache_control_active or self.execution_unresolved or self.model_state == 'unloading':
-                raise GatewayError(409, 'model_busy', 'Finish the active model job before starting another.')
-            self.active_requests = 1
-            self.activity_revision += 1
+            if self.closed:
+                raise GatewayError(503, 'endpoint_stopping', 'Endpoint is stopping.')
+            if self.execution_unresolved:
+                raise GatewayError(503, 'worker_unavailable', 'The previous backend execution has not stopped.')
+        try:
+            self.admission_queue.check_capacity()
+        except QueueFullError as error:
+            raise self._queue_full_error(error) from None
+        except QueueClosedError:
+            raise GatewayError(503, 'endpoint_stopping', 'Endpoint is stopping.') from None
         staged = None
         record = None
+        ticket = None
+        claimed_active = False
         try:
             self._confirm_identity()
             from .task_inputs import needs_named
@@ -349,27 +541,67 @@ class TaskModelWorker(ModelWorker):
             if not owner:
                 raise TaskError('task_identity_unavailable', 'Cannot establish the serving process identity.')
             record = self.store.transition(record['id'], ('starting',), {'supervisor': {'pid': os.getpid(), 'identity': owner}})
-            self.job_thread = threading.Thread(target=self._execute, args=(record['id'],), daemon=True)
-            self.job_thread.start()
+            with self.condition:
+                if self.closed:
+                    raise GatewayError(503, 'endpoint_stopping', 'Endpoint is stopping.')
+                # Start under the condition so the loop cannot observe an empty
+                # queue until the ticket is published. Never enqueue without a consumer.
+                if not self._worker_running:
+                    thread = threading.Thread(target=self._drain_loop, daemon=True)
+                    thread.start()
+                    self.job_thread = thread
+                    self._worker_running = True
+                self._task_events[record['id']] = threading.Event()
+                try:
+                    ticket = self.admission_queue.enqueue(caller, ticket_id=record['id'], payload=record['id'])
+                except QueueFullError as error:
+                    err = self._queue_full_error(error)
+                    _finish(self.store, record['id'], 'failed', error=_error(err))
+                    raise err from None
+                except QueueClosedError:
+                    raise GatewayError(503, 'endpoint_stopping', 'Endpoint is stopping.') from None
+                if ticket.state == 'active' and self.active_requests == 0:
+                    self.active_requests = 1
+                    self.activity_revision += 1
+                    claimed_active = True
             return record
         except BaseException as error:
+            if isinstance(error, GatewayError) and error.status == 429:
+                if record is not None:
+                    self._signal_task_done(record['id'])
+                if staged:
+                    self.store.discard_staged_input(staged)
+                raise
             unresolved = False
+            should_stop_worker = False
+            with self.condition:
+                other_active = self.active_requests > (1 if claimed_active else 0) or self._worker_running
+                should_stop_worker = not other_active
             try:
-                try:
-                    self._stop_worker()
-                except (OSError, subprocess.SubprocessError):
-                    unresolved = True
-                    error = TaskError('task_stop_unconfirmed', 'The owned model worker has not stopped safely.')
-                with self.condition:
-                    self.model_state = 'failed' if unresolved else 'unloaded'
-                    self.last_error = str(error)
-                    self._persist()
+                if should_stop_worker:
+                    try:
+                        self._stop_worker()
+                    except (OSError, subprocess.SubprocessError):
+                        unresolved = True
+                        error = TaskError('task_stop_unconfirmed', 'The owned model worker has not stopped safely.')
+                    with self.condition:
+                        self.model_state = 'failed' if unresolved else 'unloaded'
+                        self.last_error = str(error)
+                        self._persist()
                 if record is not None:
                     _finish(self.store, record['id'], 'failed', error=_error(error), execution_unresolved=unresolved)
                 if staged:
                     self.store.discard_staged_input(staged)
             finally:
-                self.release()
+                if ticket is not None:
+                    if ticket.state == 'queued':
+                        self.admission_queue.cancel(ticket)
+                    else:
+                        self.admission_queue.release(ticket)
+                if record is not None:
+                    self._signal_task_done(record['id'])
+                if claimed_active:
+                    self.release()
             raise error
 
     def _admit_task_memory(self, request, plan, budget_gb, lease, check_cancelled, diagnostics=None):
@@ -391,6 +623,13 @@ class TaskModelWorker(ModelWorker):
                     raise GatewayError(503, error.code, str(error)) from error
             except GatewayError as error:
                 if attempt or error.code not in ('insufficient_headroom', 'agent_memory_budget_exceeded', 'job_memory_cap_exceeded'):
+                    raise
+                if not self.resident.loaded and error.code in ('insufficient_headroom', 'agent_memory_budget_exceeded'):
+                    check_cancelled()
+                    if self._evict_one_idle_sibling():
+                        check_cancelled()
+                        self._confirm_identity()
+                        continue
                     raise
                 with self.condition:
                     desired = allocator_cache.from_memory(self.memory_policy)
@@ -427,8 +666,9 @@ class TaskModelWorker(ModelWorker):
             with self.condition:
                 self.memory_guard_error = None
                 budget_gb = self.memory_policy.get('model_memory_budget_gb')
-            lease = ComputeLease("task:" + identifier, self.config.get('compute_state_dir'),
-                shared=budget_gb is not None and self.memory_registry.shared_execution_enabled())
+                self.execution_capped = budget_gb is not None
+            # Memory admission below decides whether this job fits beside other model jobs.
+            lease = ComputeLease("task:" + identifier, self.config.get('compute_state_dir'), shared=True)
             lease.enter_wait(execution_wait_seconds(self.memory_policy),
                 cancelled=lambda: self._task_cancelled(identifier))
             leased = True
@@ -462,11 +702,13 @@ class TaskModelWorker(ModelWorker):
                     raise InterruptedError('Endpoint stopping.')
                 self.model_state = 'loading' if not self.resident.loaded else 'loaded'
             if self.resident.process is None:
+                cold_started = time.monotonic()
                 self._launching_memory()
                 with self.condition:
                     self.worker_launch_pending = True
                     self._persist()
                 self.resident._start(cancelled=lambda: self._task_cancelled(identifier))
+                self.inference_telemetry.record_cold_load(time.monotonic() - cold_started)
             with self.condition:
                 if self.closed:
                     raise InterruptedError('Endpoint stopping.')
@@ -487,9 +729,12 @@ class TaskModelWorker(ModelWorker):
             runner = partial(self.resident.run,
                 cancelled=lambda: self._task_cancelled(identifier),
                 cache_policy=allocator_cache.from_memory(policy), memory_limit_bytes=worker_limit)
-            if kind.name == 'video_generation' and releases_after_request(policy):
+            if (kind.name == 'video_generation' and releases_after_request(policy)
+                    and self.admission_queue.queued_count == 0):
                 plan['argv'].append('--no-retain-weights')
+            exec_started = time.monotonic()
             result = kind.run(plan, runner=runner)
+            self.inference_telemetry.record_duration(time.monotonic() - exec_started)
             result['memory_admission'] = memory_admission
             self._confirm_identity(record)
             self.store.read_request(identifier)
@@ -560,17 +805,35 @@ class TaskModelWorker(ModelWorker):
         finally:
             with self.condition:
                 self.memory_guard_error = None
+                self.execution_capped = False
             if leased:
                 lease.__exit__(None, None, None)
-            self.release()
+
+    def close(self):
+        with self.condition:
+            self.shutdown_requested = True
+            self.closed = True
+            self.condition.notify_all()
+        cancelled = self.admission_queue.close()
+        stopped_error = self._stopped_task_error()
+        for ticket in cancelled:
+            self._fail_unfinished_task(ticket.payload, stopped_error)
+        super().close()
+        self._drain_admitted_on_close()
+        with self.condition:
+            remaining = list(self._task_events)
+        for identifier in remaining:
+            self._fail_unfinished_task(identifier, stopped_error)
 
     def _halt(self):
         with self.condition:
             self.closed = True
+            self.condition.notify_all()
         if self.job_thread:
             self.job_thread.join(timeout=10)
         if self.job_thread and self.job_thread.is_alive():
             raise OSError('The owned model job is still stopping.')
+        self._drain_admitted_on_close()
         super()._halt()
 
     def record(self, identifier):

@@ -1,0 +1,8 @@
+{
+  "files": [
+    "index.ts",
+    "src/mlx_agent/pi_provider.ts"
+  ],
+  "schema_version": 3,
+  "surface": "pi-provider"
+}

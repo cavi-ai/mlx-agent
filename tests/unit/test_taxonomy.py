@@ -85,7 +85,7 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual((local["type"], local["source"]), ("text_llm", "default"))
 
     def test_use_cases_are_specific_first_with_default_last(self):
-        self.assertEqual(use_cases_for("text_llm", "qwen2.5-coder-32b"), ["coding", "general_chat"])
+        self.assertEqual(use_cases_for("text_llm", "qwen3-coder-30b-a3b"), ["coding", "general_chat"])
         self.assertEqual(use_cases_for("text_llm", "deepseek-r1-distill thinking"), ["reasoning", "general_chat"])
         self.assertEqual(use_cases_for("text_llm", "some-encoder-decoder"), ["general_chat"])
         self.assertEqual(use_cases_for("text_llm", "starcoder2-15b"), ["coding", "general_chat"])
@@ -124,7 +124,7 @@ class AnnotateInventoryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             configs = {
                 "whisper-base-MLX-4bit": {"model_type": "whisper"},
-                "Qwen2.5-VL-3B-Instruct-4bit": {"model_type": "qwen2_5_vl", "vision_config": {}},
+                "Qwen3-VL-4B-Instruct-4bit": {"model_type": "qwen3_vl", "vision_config": {}},
                 "Qwen3-4B-4bit": {"model_type": "qwen3"},
                 "Kokoro-82M-bf16": {"istftnet": {}, "plbert": {}},
             }
@@ -141,7 +141,7 @@ class AnnotateInventoryTests(unittest.TestCase):
         backends = {item["name"]: item.get("backend") for item in missing["outputs"]}
         self.assertEqual(backends, {
             "whisper-base-MLX-4bit": {"id": "mlx-audio", "installed": False},
-            "Qwen2.5-VL-3B-Instruct-4bit": {"id": "mlx-vlm", "installed": False},
+            "Qwen3-VL-4B-Instruct-4bit": {"id": "mlx-vlm", "installed": False},
             "Qwen3-4B-4bit": {"id": "mlx-lm", "installed": False},
             "Kokoro-82M-bf16": {"id": "mlx-audio", "installed": False},
             "flash": None,
@@ -243,6 +243,19 @@ class ClassificationTaxonomyTests(unittest.TestCase):
         tagged = classify("Wan-AI/Wan2.1-T2V-1.3B", pipeline_tag="text-to-video")
         self.assertEqual((tagged["type"], tagged["source"], tagged["confidence"]), ("video_generation", "pipeline_tag", "confirmed"))
         self.assertIn("video_generation", TASK_TYPES)
+
+
+    def test_audio_codecs_never_classify_as_text_or_coding(self):
+        manifests = load_manifests()
+        registries = load_registries(manifests, root=Path("/nonexistent"), find_spec=lambda name: None)
+        self.assertEqual(use_cases_for("text_llm", "descript-audio-codec-44khz"), ["general_chat"])
+        codec = classify("mlx-community/descript-audio-codec-44khz", manifests=manifests, registries=registries, local=True)
+        self.assertEqual(codec["type"], "other")
+        self.assertEqual(codec["use_cases"], [])
+        coder = classify("Qwen/Qwen2.5-Coder-7B-Instruct-4bit", manifests=manifests, registries=registries, local=True)
+        self.assertEqual(coder["use_cases"], ["coding", "general_chat"])
+        devstral = classify("mistralai/Devstral-Small-2505", manifests=manifests, registries=registries, local=True)
+        self.assertEqual(devstral["use_cases"], ["coding", "general_chat"])
 
 
 if __name__ == "__main__":

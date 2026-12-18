@@ -55,6 +55,139 @@ class ServeProfileTests(unittest.TestCase):
             with self.subTest(delta=delta), self.assertRaises(ValueError):
                 profiles.save_profile('invalid', dict(settings, **delta), self.root)
 
+    def test_splash_tiering_profile_roundtrip_and_validation(self):
+        settings = dict(
+            min_headroom_gb=8, idle_timeout=300, keep_loaded=False, unload_under_pressure=True,
+            splash_expert_memory_gb="off", splash_ple_memory_gb=2.0,
+            splash_sparse_kv_memory_gb=1.2, splash_weights="auto",
+        )
+        profiles.save_profile("splash-tiering", settings, self.root)
+        self.assertEqual(profiles.load_profile("splash-tiering", self.root), settings)
+        for delta in (
+            {"splash_expert_memory_gb": True},
+            {"splash_expert_memory_gb": 0},
+            {"splash_ple_memory_gb": "auto"},
+            {"splash_sparse_kv_memory_gb": "off"},
+            {"splash_sparse_kv_memory_gb": float("nan")},
+            {"splash_weights": "q8_0"},
+        ):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                profiles.save_profile("bad-tiering", dict(settings, **delta), self.root)
+
+    def test_ssd_moe_profile_cli_roundtrip_and_validation(self):
+        import io
+        from contextlib import redirect_stdout
+        from mlx_agent.cli import main
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = main(['serve', 'profile', 'save', 'moe-tiered', '--receipts-dir', str(self.root),
+                         '--min-headroom-gb', '8', '--ssd-moe-expert-memory-gb', '12.5', '--json'])
+        self.assertEqual(code, 0, output.getvalue())
+        settings = profiles.load_profile('moe-tiered', self.root)
+        self.assertEqual(settings['ssd_moe_expert_memory_gb'], 12.5)
+        for boundary in ('0.1', '4096'):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = main(['serve', 'profile', 'save', 'moe-tiered', '--receipts-dir', str(self.root),
+                             '--min-headroom-gb', '8', '--ssd-moe-expert-memory-gb', boundary,
+                             '--replace', '--json'])
+            self.assertEqual(code, 0, output.getvalue())
+            self.assertEqual(profiles.load_profile('moe-tiered', self.root)['ssd_moe_expert_memory_gb'], float(boundary))
+        for delta in (
+            {'ssd_moe_expert_memory_gb': True},
+            {'ssd_moe_expert_memory_gb': False},
+            {'ssd_moe_expert_memory_gb': None},
+            {'ssd_moe_expert_memory_gb': '12'},
+            {'ssd_moe_expert_memory_gb': float('nan')},
+            {'ssd_moe_expert_memory_gb': float('inf')},
+            {'ssd_moe_expert_memory_gb': float('-inf')},
+            {'ssd_moe_expert_memory_gb': 0},
+            {'ssd_moe_expert_memory_gb': -1},
+            {'ssd_moe_expert_memory_gb': 0.05},
+            {'ssd_moe_expert_memory_gb': 4096.1},
+            {'splash_max_memory_gb': 54},
+            {'splash_weights': 'auto'},
+            {'strata_context_tokens': 16384, 'strata_decoding': 'plain', 'memory_budget_gb': 24},
+            {'strata_decoding': 'plain'},
+        ):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                profiles.save_profile('invalid-moe', dict(settings, **delta), self.root)
+        for bad_args in (
+            ['--ssd-moe-expert-memory-gb', '0'],
+            ['--ssd-moe-expert-memory-gb', '5000'],
+            ['--ssd-moe-expert-memory-gb', '12', '--splash-max-memory-gb', '54'],
+            ['--ssd-moe-expert-memory-gb', '12', '--strata-decoding', 'plain', '--memory-budget-gb', '24'],
+        ):
+            output = io.StringIO()
+            with self.subTest(bad_args=bad_args), redirect_stdout(output):
+                code = main(['serve', 'profile', 'save', 'bad-cli-moe', '--receipts-dir', str(self.root),
+                             '--min-headroom-gb', '8', *bad_args, '--json'])
+            self.assertNotEqual(code, 0, output.getvalue())
+        self.assertNotIn('bad-cli-moe', profiles.list_profiles(self.root))
+
+    def test_oversized_ssd_moe_profile_budget_returns_structured_error(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from mlx_agent.cli import main
+
+        settings = dict(min_headroom_gb=8, idle_timeout=300, keep_loaded=False,
+                        unload_under_pressure=True, ssd_moe_expert_memory_gb=12.5)
+        profiles.save_profile("moe", settings, self.root)
+        profile_path = next(self.root.rglob("moe.json"))
+        profile_path.write_text(json.dumps(dict(settings, ssd_moe_expert_memory_gb=10**400)))
+
+        output = StringIO()
+        with redirect_stdout(output):
+            code = main(["serve", "profile", "show", "moe", "--receipts-dir", str(self.root), "--json"])
+        self.assertEqual(code, 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["error"]["code"], "serve_failed")
+        self.assertIn("between 0.1 and 4096 GB", result["error"]["message"])
+
+    def test_ssd_moe_profile_flows_through_serve_start_with_override_and_runtime_gate(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from mlx_agent.cli import main
+        profiles.save_profile(
+            'moe-start',
+            dict(min_headroom_gb=8, idle_timeout=300, keep_loaded=False,
+                 unload_under_pressure=True, ssd_moe_expert_memory_gb=12.5),
+            self.root,
+        )
+        model = self.root / 'moe-model'
+        model.mkdir()
+        captured = []
+        def fake_plan_start(*args, **kwargs):
+            captured.append(kwargs.get('ssd_moe_expert_memory_gb'))
+            return {'repo': None, 'path': str(model), 'port': 8080, 'argv': ['mlx_lm.server'],
+                    'readiness': 'http://127.0.0.1:8080/v1/models', 'preview_hash': 'd' * 64, 'jit': True}
+        with patch('mlx_agent.serve.resolve_serve_runtime', return_value=('mlx_lm', '/usr/bin/mlx_lm')), \
+             patch('mlx_agent.serve.plan_start', side_effect=fake_plan_start):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = main(['serve', 'start', '--path', str(model), '--runtime', 'mlx_lm', '--jit',
+                             '--profile', 'moe-start', '--receipts-dir', str(self.root), '--json'])
+            self.assertEqual(code, 2, out.getvalue())
+            self.assertEqual(json.loads(out.getvalue())['status'], 'ok')
+            out2 = io.StringIO()
+            with redirect_stdout(out2):
+                code2 = main(['serve', 'start', '--path', str(model), '--runtime', 'mlx_lm', '--jit',
+                              '--profile', 'moe-start', '--ssd-moe-expert-memory-gb', '24',
+                              '--receipts-dir', str(self.root), '--json'])
+            self.assertEqual(code2, 2, out2.getvalue())
+            self.assertEqual(json.loads(out2.getvalue())['status'], 'ok')
+        self.assertEqual(captured, [12.5, 24.0])
+        with patch('mlx_agent.serve.resolve_serve_runtime', return_value=('splash', '/usr/bin/splash')):
+            out3 = io.StringIO()
+            with redirect_stdout(out3):
+                code3 = main(['serve', 'start', '--path', str(model), '--runtime', 'splash', '--jit',
+                              '--profile', 'moe-start', '--receipts-dir', str(self.root), '--json'])
+        self.assertEqual(code3, 2)
+        payload = json.loads(out3.getvalue())
+        self.assertEqual(payload['status'], 'error')
+        self.assertEqual(payload['error']['code'], 'invalid_arguments')
+
     def test_task_budget_profile_needs_no_strata_context_or_decoding(self):
         settings = dict(min_headroom_gb=2, idle_timeout=0, keep_loaded=False,
                         unload_under_pressure=False, memory_budget_gb=12)

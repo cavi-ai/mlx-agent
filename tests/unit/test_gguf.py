@@ -7,8 +7,9 @@ from contextlib import redirect_stdout
 from os.path import relpath
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from mlx_agent import cli
+from mlx_agent import cli, gguf
 from mlx_agent.gguf import (
     GGUFError,
     describe_gguf,
@@ -130,6 +131,15 @@ class ReadHeaderTests(unittest.TestCase):
         header = read_gguf_header(path)
         self.assertNotIn("tokenizer.ggml.model", header["metadata"])
         self.assertEqual(header["metadata"]["general.architecture"], "llama")
+
+    def test_skips_string_array_across_buffers_before_retained_metadata(self):
+        strings = ["item", "x" * 16385, "", "tail"] * 3
+        tokens = (_string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, _STRING, len(strings))
+                  + b"".join(_string(token) for token in strings))
+        path = write_gguf(self.root / "tokens.gguf", extra=(
+            tokens, _kv("general.name", _STRING, "Name after tokenizer metadata"),
+        ))
+        self.assertEqual(read_gguf_header(path)["metadata"]["general.name"], "Name after tokenizer metadata")
 
     def test_rejects_non_gguf(self):
         path = self.root / "c.gguf"
@@ -531,6 +541,47 @@ class MLXDuplicateTests(unittest.TestCase):
         self.assertEqual(report["totals"]["reclaimable_bytes"], exact[0]["reclaimable_bytes"])
         self.assertTrue(exact[0]["group_id"].startswith("exact:mlx:"))
 
+    def test_inventory_shares_one_walk_but_counts_hidden_files_only_for_storage(self):
+        first = write_mlx_model(self.root / "one" / "Model-4bit")
+        second = write_mlx_model(self.root / "two" / "Model-4bit")
+        for location in (first, second):
+            (location / "data").mkdir()
+            (location / "data" / "tags").write_bytes(b"tags")
+        hidden = first / ".cache"
+        hidden.mkdir()
+        (hidden / "extra.safetensors").write_bytes(b"extra")
+        (hidden / "lost").symlink_to("missing")
+        with patch.object(gguf, "_model_files", wraps=gguf._model_files) as collect:
+            report = inventory([self.root])
+        self.assertCountEqual([call.args[0] for call in collect.call_args_list], [str(first), str(second)])
+        sizes = {item["path"]: item["bytes"] for item in report["outputs"]}
+        self.assertEqual(sizes[str(first)], sizes[str(second)] + 5)
+        self.assertEqual(len([g for g in report["duplicates"] if g["kind"] == "exact"]), 1)
+
+        # A newly broken visible cache link disqualifies this folder on the next scan.
+        (first / "data" / "lost").symlink_to("missing")
+        updated = inventory([self.root])
+        self.assertFalse([g for g in updated["duplicates"] if g["kind"] == "exact"])
+        self.assertEqual(sizes, {item["path"]: item["bytes"] for item in updated["outputs"]})
+
+    def test_inventory_preserves_parent_components_after_a_symlink(self):
+        child = self.root / "real" / "child"
+        child.mkdir(parents=True)
+        link = self.root / "alias"
+        link.symlink_to(child, target_is_directory=True)
+        model = write_mlx_model(child.parent / "models" / "Model-4bit")
+        direct = self.root / "direct"
+        write_mlx_model(direct / model.name)
+        configured = link / ".." / "models"
+
+        report = inventory([], [configured, direct])
+
+        expected = sum(file.stat().st_size for file in model.iterdir())
+        sizes = {item["path"]: item["bytes"] for item in report["outputs"]}
+        self.assertEqual(sizes[str(configured / model.name)], expected)
+        self.assertEqual(sizes[str(direct / model.name)], expected)
+        self.assertEqual(len([g for g in report["duplicates"] if g["kind"] == "exact"]), 1)
+
     def test_mlx_bit_widths_of_one_model_group_as_variant(self):
         write_mlx_model(self.root / "Mu-Model-MLX-4bit", bits=4, weights=b"four")
         write_mlx_model(self.root / "Mu-Model-MLX-8bit", bits=8, weights=b"eight-bit")
@@ -735,9 +786,12 @@ class StorageTests(unittest.TestCase):
         (self.root / "comfyui" / "checkpoints" / "model.ckpt").write_bytes(b"c" * 50)
         notes = self.root / "notes.txt"
         notes.write_bytes(b"notes")
+        nested_notes = self.root / "misc" / "old" / "notes.txt"
+        nested_notes.parent.mkdir(parents=True)
+        nested_notes.write_bytes(b"appendix")
         root = inventory([self.root])["storage"]["roots"][0]
-        self.assertEqual(root["other"], [{"path": str(notes), "bytes": 5}])
-        self.assertEqual(root["total_bytes"], root["bytes"] + 5)
+        self.assertEqual(root["other"], [{"path": str(self.root / "misc"), "bytes": 8}, {"path": str(notes), "bytes": 5}])
+        self.assertEqual(root["total_bytes"], root["bytes"] + 13)
 
     def test_a_split_gguf_is_one_item_with_the_projector_beside_it(self):
         folder = self.root / "Omega-GGUF"

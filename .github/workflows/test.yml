@@ -38,6 +38,7 @@ jobs:
         env:
           TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
           GIT_TERMINAL_PROMPT: '0'
+          UV_NO_GITHUB_FAST_PATH: '1'
           GIT_CONFIG_COUNT: '2'
           GIT_CONFIG_KEY_0: credential.helper
           GIT_CONFIG_VALUE_0: ''

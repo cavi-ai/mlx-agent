@@ -123,6 +123,22 @@ class OpenCodeAdapterContractTests(unittest.TestCase):
                 self.assertIn("mlx_agent_command", skill_text)
                 self.assertNotIn("gemini", skill_text.lower())
 
+    def test_only_the_overview_skill_is_advertised_to_every_session(self):
+        generator = load_generator()
+        with tempfile.TemporaryDirectory() as directory:
+            output_root = Path(directory)
+            generator.generate(("opencode",), output_root)
+            skills = output_root / "providers" / "opencode" / "skills"
+            advertised = [path.parent.name for path in sorted(skills.glob("*/SKILL.md"))
+                          if "opencode/autoinvoke: false" not in path.read_text(encoding="utf-8")]
+            self.assertEqual(["mlx-agent"], advertised)
+            overview = (skills / "mlx-agent" / "SKILL.md").read_text(encoding="utf-8")
+            for capability in generator.CAPABILITIES:
+                self.assertIn("`/mlx-{0}`".format(capability), overview)
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        sources = {item["source"] for item in manifest["providers"]["opencode"]["artifacts"]}
+        self.assertIn("providers/opencode/skills/mlx-agent", sources)
+
     def test_custom_tool_accepts_exactly_the_capabilities_the_package_ships_commands_for(self):
         generator = load_generator()
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))

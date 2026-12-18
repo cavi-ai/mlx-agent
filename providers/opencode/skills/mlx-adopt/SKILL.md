@@ -2,6 +2,8 @@
 name: "mlx-adopt"
 description: "Verify and recommend an MLX model for a requested role."
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX Adopt

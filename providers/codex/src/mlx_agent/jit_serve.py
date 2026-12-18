@@ -185,9 +185,20 @@ class ModelWorker:
             estimator=self._estimate_queue_wait_ms,
         )
         defaults = config.get('request_defaults', {})
-        if not isinstance(defaults, dict) or set(defaults) - {'system_prompt', 'temperature', 'top_p'}:
+        allowed_defaults = {
+            'system_prompt', 'temperature', 'top_p', 'top_k', 'min_p',
+            'repetition_penalty', 'presence_penalty', 'frequency_penalty', 'seed',
+        }
+        if not isinstance(defaults, dict) or set(defaults) - allowed_defaults:
             raise ValueError('Invalid request defaults.')
-        self.request_defaults = inference_defaults.validate(defaults.get('system_prompt'), defaults.get('temperature'), defaults.get('top_p'))
+        self.request_defaults = inference_defaults.validate(
+            defaults.get('system_prompt'), defaults.get('temperature'), defaults.get('top_p'),
+            top_k=defaults.get('top_k'), min_p=defaults.get('min_p'),
+            repetition_penalty=defaults.get('repetition_penalty'),
+            presence_penalty=defaults.get('presence_penalty'),
+            frequency_penalty=defaults.get('frequency_penalty'),
+            seed=defaults.get('seed'),
+        )
         # Cold and resident memory admission decide whether this model runs beside others.
         self.execution = ExecutionAdmission("serve:" + config.get("model", config["local_path"]), config.get("compute_state_dir"),
             shared=True)

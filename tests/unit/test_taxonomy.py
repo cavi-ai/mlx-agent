@@ -245,5 +245,18 @@ class ClassificationTaxonomyTests(unittest.TestCase):
         self.assertIn("video_generation", TASK_TYPES)
 
 
+    def test_audio_codecs_never_classify_as_text_or_coding(self):
+        manifests = load_manifests()
+        registries = load_registries(manifests, root=Path("/nonexistent"), find_spec=lambda name: None)
+        self.assertEqual(use_cases_for("text_llm", "descript-audio-codec-44khz"), ["general_chat"])
+        codec = classify("mlx-community/descript-audio-codec-44khz", manifests=manifests, registries=registries, local=True)
+        self.assertEqual(codec["type"], "other")
+        self.assertEqual(codec["use_cases"], [])
+        coder = classify("Qwen/Qwen2.5-Coder-7B-Instruct-4bit", manifests=manifests, registries=registries, local=True)
+        self.assertEqual(coder["use_cases"], ["coding", "general_chat"])
+        devstral = classify("mistralai/Devstral-Small-2505", manifests=manifests, registries=registries, local=True)
+        self.assertEqual(devstral["use_cases"], ["coding", "general_chat"])
+
+
 if __name__ == "__main__":
     unittest.main()

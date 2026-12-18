@@ -2,6 +2,8 @@
 name: "mlx-scout"
 description: "Discover MLX models suitable for the current host."
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX Scout

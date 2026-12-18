@@ -2,6 +2,8 @@
 name: "mlx-task"
 description: "Run, track and collect durable local inference tasks."
 compatibility: opencode
+metadata:
+  opencode/autoinvoke: false
 ---
 
 # MLX Task

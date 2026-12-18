@@ -805,18 +805,23 @@ class StatusAndStopTests(unittest.TestCase):
         with self.assertRaises(ServeError):
             plan_start(None, "mlx_lm", recipes, port=8080, path=str(model_dir), max_tokens=1_048_577)
 
-    def test_stop_serve_kills_process_group_for_non_jit_server_and_children(self):
+    def test_stop_serve_kills_child_that_outlives_non_jit_server(self):
         import os
         import subprocess
         import sys
         import threading
         import time
+        from mlx_agent.process_table import group
+
         child_pid_file = self.root / "grandchild.pid"
         script_path = self.root / "dummy_server.py"
         script_path.write_text(
-            "import pathlib, subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid))\n"
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "if '--child' in sys.argv:\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"    pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid()))\n"
+            "else:\n"
+            "    subprocess.Popen([sys.executable, __file__, '--child'])\n"
             "time.sleep(60)\n",
             encoding="utf-8",
         )
@@ -830,13 +835,6 @@ class StatusAndStopTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(child_pid_file.is_file())
         grandchild_pid = int(child_pid_file.read_text())
-        def _pid_is_alive(pid):
-            try:
-                os.kill(pid, 0)
-                return True
-            except OSError:
-                return False
-
         receipts = self.root / ".mlx-agent-receipts" / "serve"
         receipts.mkdir(parents=True, exist_ok=True)
         (receipts / "61755.json").write_text(json.dumps({
@@ -848,11 +846,13 @@ class StatusAndStopTests(unittest.TestCase):
             "argv": argv,
             "path": model_dir,
         }), encoding="utf-8")
-        self.addCleanup(lambda: os.kill(grandchild_pid, signal.SIGKILL) if _pid_is_alive(grandchild_pid) else None)
-        outcome = stop_serve(61755, str(self.root))
+        self.addCleanup(lambda: os.kill(grandchild_pid, signal.SIGKILL) if grandchild_pid in group(proc.pid) else None)
+        with unittest.mock.patch("mlx_agent.serve.STOP_DEADLINE_SECONDS", 1):
+            outcome = stop_serve(61755, str(self.root))
         self.assertEqual(outcome["status"], "stopped")
+        self.assertTrue(outcome["forced"])
         proc.wait(timeout=5)
-        self.assertFalse(_pid_is_alive(grandchild_pid))
+        self.assertEqual(group(proc.pid), [])
 
 
 class WiredPortClaimTests(unittest.TestCase):

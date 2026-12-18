@@ -1386,6 +1386,10 @@
           "destination": "src/mlx_agent"
         },
         {
+          "source": "providers/opencode/skills/mlx-agent",
+          "destination": "skills/mlx-agent"
+        },
+        {
           "source": "providers/opencode/skills/mlx-scout",
           "destination": "skills/mlx-scout"
         },

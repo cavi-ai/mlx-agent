@@ -23,7 +23,7 @@ Restart Codex, then invoke `$mlx-agent:mlx-scout` and the other skills. Codex do
 ## Gemini CLI
 
 ```bash
-git clone --depth 1 --branch v0.4.0 https://git.cavi-ai.xyz/cavi-ai/mlx-agent.git
+git clone --depth 1 --branch v0.4.0 https://github.com/cavi-ai/mlx-agent.git
 gemini extensions install ./mlx-agent/providers/gemini
 ```
 
@@ -32,7 +32,7 @@ Restart Gemini CLI, then run `/mlx-scout` and the other commands.
 ## OpenCode
 
 ```bash
-git clone --depth 1 --branch v0.4.0 https://git.cavi-ai.xyz/cavi-ai/mlx-agent.git
+git clone --depth 1 --branch v0.4.0 https://github.com/cavi-ai/mlx-agent.git
 cd mlx-agent
 python3 scripts/mlx-agent install opencode --scope user --dry-run --json
 python3 scripts/mlx-agent install opencode --scope user --confirm --preview-hash <preview-hash> --json

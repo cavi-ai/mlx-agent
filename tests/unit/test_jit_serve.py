@@ -940,7 +940,10 @@ class JITServingTests(unittest.TestCase):
         environment = self.root / 'worker-env.json'
         config = dict(self.config, prefix_cache={'gib': 8},
                       worker_argv=self.config['worker_argv'] + ['--env-out', str(environment)])
-        self.port = self.start_gateway(config).server_port
+        server = self.start_gateway(config)
+        # The 8 GiB budget is reserved against host memory; this test checks the worker environment.
+        server.controller.memory_probe = lambda: 100_000_000_000
+        self.port = server.server_port
         with mock.patch.dict(os.environ, {'APC_DISK_ENABLED': '1'}):
             self.assertEqual(self.request('POST', '/v1/chat/completions', {'messages': []})[0], 200)
         self.assertEqual(json.loads(environment.read_text()),

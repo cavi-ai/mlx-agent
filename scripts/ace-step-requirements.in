@@ -45,7 +45,7 @@ toml==0.10.2
 torch==2.14.1
 torchmetrics==1.8.2
 tqdm==4.67.1
-transformers==5.18.0
+transformers==5.10.1
 typing-extensions==4.15.0
 urllib3==2.8.0
 vector-quantize-pytorch==1.27.20

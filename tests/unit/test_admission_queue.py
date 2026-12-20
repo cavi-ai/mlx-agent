@@ -1068,6 +1068,7 @@ class JitServeQueueTests(unittest.TestCase):
         self.worker.write_text(
             "import argparse, json, time\n"
             "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+            "from socketserver import TCPServer\n"
             "parser = argparse.ArgumentParser()\n"
             "parser.add_argument('--model')\n"
             "parser.add_argument('--port', type=int)\n"
@@ -1104,7 +1105,12 @@ class JitServeQueueTests(unittest.TestCase):
             "        self.send_header('Connection', 'close')\n"
             "        self.end_headers()\n"
             "        self.wfile.write(raw)\n"
-            "ThreadingHTTPServer(('127.0.0.1', args.port), H).serve_forever()\n"
+            # HTTPServer.server_bind performs reverse DNS, which can outlast the request timeout.
+            "class Server(ThreadingHTTPServer):\n"
+            "    def server_bind(self):\n"
+            "        TCPServer.server_bind(self)\n"
+            "        self.server_name, self.server_port = self.server_address[:2]\n"
+            "Server(('127.0.0.1', args.port), H).serve_forever()\n"
         )
         self.config = {
             "model": str(self.model),

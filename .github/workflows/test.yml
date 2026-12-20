@@ -87,7 +87,9 @@ jobs:
           PYTHONPATH=src python -m unittest -v \
             tests.unit.test_music_speed tests.unit.test_triposg_denoiser_cache \
             tests.unit.test_process_table tests.unit.test_coding_capture tests.unit.test_coding_capture_storage \
-            tests.unit.test_front_door tests.integration.test_capture_platform tests.integration.test_mcp_stdio
+            tests.unit.test_front_door tests.integration.test_capture_platform tests.integration.test_mcp_stdio \
+            tests.unit.test_admission_queue.JitServeQueueTests \
+            tests.unit.test_jit_serve.JITServingTests.test_prefix_cache_reaches_the_worker_environment
       - name: Run full unit integration and contract discovery
         if: github.event_name == 'pull_request' && runner.os == 'Linux'
         run: PYTHONPATH=src python -m unittest discover -s tests -v

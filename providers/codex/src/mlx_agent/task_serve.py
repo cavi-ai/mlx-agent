@@ -3,7 +3,6 @@ import argparse
 import base64
 import json
 import hashlib
-import os
 from pathlib import Path
 import signal
 import struct
@@ -36,11 +35,7 @@ class TaskHandler(GatewayHandler):
         if record['state'] != 'succeeded':
             error = record.get('error') or {}
             raise GatewayError(503, error.get('code', failure), error.get('message', message))
-        outcome = task_result(identifier, controller.store.root)
-        result = outcome['result']
-        if result is None:
-            result = json.loads(Path(outcome['artifact']['path']).read_bytes())
-        return result
+        return task_result(identifier, controller.store.root, include_large=True)['result']
 
     def _systemone(self, body):
         """TypeSafe System One decisions: typed questions about one state, answered synchronously."""
@@ -88,21 +83,16 @@ class TaskHandler(GatewayHandler):
 
     def _artifact(self, identifier, name):
         record = self.server.controller.record(identifier)
-        outcome = task_result(identifier, self.server.controller.store.root)
+        outcome = task_result(record['id'], self.server.controller.store.root, include_large=name == 'output')
         if name == 'result':
             reference, filename, content_type = outcome['artifact'], 'result.json', 'application/json'
         elif name == 'output' and task_kinds.get(record['kind']).output:
-            result = outcome['result']
-            if result is None:
-                result = json.loads(Path(outcome['artifact']['path']).read_bytes())
-            reference = result['output_artifact']
+            reference = outcome['result']['output_artifact']
             filename = task_kinds.get(record['kind']).output
             content_type = {'.wav': 'audio/wav', '.png': 'image/png', '.mp4': 'video/mp4', '.glb': 'model/gltf-binary'}[Path(filename).suffix]
         else:
             raise GatewayError(404, 'not_found', 'No artifact with that name.')
-        path = self.server.controller.store.artifact_path(identifier, filename)
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-        with os.fdopen(descriptor, 'rb') as stream:
+        with self.server.controller.store.open_artifact(record['id'], filename) as (_, stream):
             digest = hashlib.sha256()
             size = 0
             for chunk in iter(lambda: stream.read(65536), b''):

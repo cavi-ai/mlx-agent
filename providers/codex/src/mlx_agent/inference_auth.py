@@ -4,6 +4,11 @@ import hmac
 from pathlib import Path
 import re
 
+if __package__:
+    from .serving_access import access_key_digest, read_access_key
+else:
+    from serving_access import access_key_digest, read_access_key
+
 
 def validate_digest(value):
     if not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value):
@@ -12,10 +17,6 @@ def validate_digest(value):
 
 
 def key_file_digest(filename):
-    if __package__:
-        from .serving_access import read_access_key
-    else:
-        from serving_access import read_access_key
     return read_access_key(filename)[1]
 
 
@@ -37,9 +38,11 @@ def authorized(authorization, api_keys, digest):
             return False
     else:
         token = api_keys[0]
-    if not 1 <= len(token) <= 512 or any(b < 33 or b > 126 for b in token):
+    try:
+        candidate = access_key_digest(token)
+    except ValueError:
         return False
-    return hmac.compare_digest(hashlib.sha256(token).hexdigest(), digest)
+    return hmac.compare_digest(candidate, digest)
 
 
 def authorized_headers(headers, digest):
@@ -49,7 +52,7 @@ def authorized_headers(headers, digest):
 
 def runtime_fingerprint():
     digest = hashlib.sha256()
-    for name in ('inference_auth.py', 'protected_worker.py', 'owned_worker.py'):
+    for name in ('inference_auth.py', 'serving_access.py', 'protected_worker.py', 'owned_worker.py'):
         digest.update(Path(__file__).with_name(name).read_bytes())
     return digest.hexdigest()
 

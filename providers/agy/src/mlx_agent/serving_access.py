@@ -20,6 +20,13 @@ def read_access_key(path, expected_digest=None):
     return _parse_key(raw, expected_digest)
 
 
+def access_key_digest(raw):
+    """Fingerprint a URL-safe serving token using the CLI's api_key_sha256 contract."""
+    if re.fullmatch(rb'[A-Za-z0-9._~-]{32,256}', raw) is None:
+        raise ValueError('The serving key must contain 32–256 URL-safe ASCII characters.')
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _parse_key(raw, expected_digest):
     if len(raw) > 512:
         raise ValueError('The serving key input exceeds 512 bytes.')
@@ -27,9 +34,7 @@ def _parse_key(raw, expected_digest):
         key = raw.decode('ascii').strip()
     except UnicodeError:
         raise ValueError('Invalid serving key file.') from None
-    if re.fullmatch(r'[A-Za-z0-9._~-]{32,256}', key) is None:
-        raise ValueError('The serving key must contain 32–256 URL-safe ASCII characters.')
-    digest = hashlib.sha256(key.encode()).hexdigest()
+    digest = access_key_digest(key.encode('ascii'))
     if expected_digest is not None and not hmac.compare_digest(digest, expected_digest):
         raise ValueError('The serving key changed after review.')
     return key, digest

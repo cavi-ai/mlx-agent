@@ -28,16 +28,25 @@ def configuration_digest(key_file=None, key_sha256=None):
     return validate_digest(key_sha256) if key_sha256 is not None else None
 
 
-def authorized(authorization, api_keys, digest):
-    """Reject ambiguous credentials and compare only fixed-length verification hashes."""
-    if len(authorization) + len(api_keys) != 1:
-        return False
-    if authorization:
-        scheme, separator, token = authorization[0].partition(b' ')
-        if scheme.lower() != b'bearer' or not separator:
+_CREDENTIAL_HEADERS = (b'authorization', b'x-api-key')
+
+
+def _authorized(headers, digest):
+    """Accept exactly one serving token across both HTTP and ASGI header forms."""
+    token = None
+    for name, value in headers:
+        name = name.lower()
+        if name not in _CREDENTIAL_HEADERS:
+            continue
+        if token is not None or not isinstance(value, bytes):
             return False
-    else:
-        token = api_keys[0]
+        if name == b'authorization':
+            scheme, separator, value = value.partition(b' ')
+            if scheme.lower() != b'bearer' or not separator:
+                return False
+        token = value
+    if token is None:
+        return False
     try:
         candidate = access_key_digest(token)
     except ValueError:
@@ -46,8 +55,12 @@ def authorized(authorization, api_keys, digest):
 
 
 def authorized_headers(headers, digest):
-    return authorized([v.encode('latin-1') for v in headers.get_all('Authorization', [])],
-                      [v.encode('latin-1') for v in headers.get_all('x-api-key', [])], digest)
+    fields = ((name, value.encode('ascii')) for name in _CREDENTIAL_HEADERS
+              for value in headers.get_all(name.decode('ascii'), []))
+    try:
+        return _authorized(fields, digest)
+    except UnicodeEncodeError:
+        return False
 
 
 def runtime_fingerprint():
@@ -74,8 +87,7 @@ class AuthenticatedASGI:
     async def __call__(self, scope, receive, send):
         if scope['type'] in ('http', 'websocket'):
             headers = scope.get('headers', [])
-            if not authorized([v for k, v in headers if k.lower() == b'authorization'],
-                              [v for k, v in headers if k.lower() == b'x-api-key'], self.digest):
+            if not _authorized(headers, self.digest):
                 if scope['type'] == 'websocket':
                     await send({'type': 'websocket.close', 'code': 4401})
                 else:
@@ -87,7 +99,7 @@ class AuthenticatedASGI:
                 return
         if scope['type'] in ('http', 'websocket'):
             scope = dict(scope, headers=[(k, v) for k, v in scope.get('headers', [])
-                                        if k.lower() not in (b'authorization', b'x-api-key')])
+                                        if k.lower() not in _CREDENTIAL_HEADERS])
         await self.app(scope, receive, send)
 
 
@@ -101,8 +113,8 @@ def protect_worker(digest, asgi=False):
         if not parse(handler):
             return False
         if authorized_headers(handler.headers, digest):
-            del handler.headers['Authorization']
-            del handler.headers['x-api-key']
+            for name in _CREDENTIAL_HEADERS:
+                del handler.headers[name.decode('ascii')]
             return True
         body = b'{"error":{"code":"authentication_required","message":"A valid API key is required."}}'
         handler.send_response(401)

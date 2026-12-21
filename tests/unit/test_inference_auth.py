@@ -49,7 +49,7 @@ class InferenceAuthenticationTests(unittest.TestCase):
             headers = Message()
             headers[name] = prefix + value
             self.assertTrue(authorized_headers(headers, digest))
-            for invalid in (value[:31], value + ' ', value + '/', value * 6):
+            for invalid in (value[:31], value + ' ', value + '/', value * 6, value + '☃'):
                 headers.replace_header(name, prefix + invalid)
                 self.assertFalse(authorized_headers(headers, hashlib.sha256(invalid.encode()).hexdigest()))
 
@@ -66,6 +66,22 @@ class InferenceAuthenticationTests(unittest.TestCase):
             with self.assertRaises(ValueError): key_file_digest(key)
             key.write_text('short')
             with self.assertRaises(ValueError): key_file_digest(key)
+
+    def test_websocket_requires_one_token_and_strips_it_before_dispatch(self):
+        calls, sent = [], []
+        async def app(scope, receive, send):
+            calls.append(scope['headers'])
+        async def send(message):
+            sent.append(message)
+        value = self.auth_probe.encode()
+        protected = AuthenticatedASGI(app, hashlib.sha256(value).hexdigest())
+        field = (b'X-Api-Key', value)
+        for extra in (field, (b'Authorization', b'Bearer ' + value), (b'x-api-key', b'')):
+            asyncio.run(protected({'type': 'websocket', 'headers': [extra, field]}, None, send))
+        self.assertEqual([message['code'] for message in sent], [4401] * 3)
+        other = (b'origin', b'https://example.test')
+        asyncio.run(protected({'type': 'websocket', 'headers': [field, other]}, None, send))
+        self.assertEqual(calls, [[other]])
 
     def test_asgi_authentication_precedes_application_and_covers_websockets(self):
         calls, sent = [], []

@@ -118,11 +118,23 @@ class MCPStdioTests(unittest.TestCase):
         return json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                            "params": {"name": "mlx_agent_capabilities"}}).encode() + b"\n"
 
-    def test_capabilities_execute_through_bundled_cli(self):
-        result, = self.exchange(self.tool(1))
+    def test_capabilities_recover_and_match_the_bundled_cli(self):
+        bad = json.loads(self.tool(0))
+        bad["params"]["arguments"] = {"unexpected": "private-value"}
+        failure, result = self.exchange(json.dumps(bad).encode() + b"\n" + self.tool(1))
+        self.assertTrue(failure["result"]["isError"])
+        self.assertIn("{}", failure["result"]["structuredContent"]["error"])
+        self.assertNotIn("private-value", json.dumps(failure))
         payload = result["result"]["structuredContent"]
         self.assertEqual(payload["exit_code"], 0, payload)
-        self.assertEqual(json.loads(payload["stdout"])["operation"], "task.capabilities")
+        catalog = json.loads(payload["stdout"])
+        self.assertEqual(catalog["operation"], "task.capabilities")
+        cli = subprocess.run([sys.executable, str(ROOT / "scripts" / "mlx-agent"), "task", "capabilities", "--json"],
+                             check=True, capture_output=True, timeout=5)
+        expected = json.loads(cli.stdout)
+        self.assertTrue(catalog.pop("generated_at"))
+        self.assertTrue(expected.pop("generated_at"))
+        self.assertEqual(catalog, expected)
 
     def exercise_slow_tool(self, directory, timeout, *, signal_tool_thread=False):
         code = """

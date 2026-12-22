@@ -219,6 +219,16 @@ def _run_process(command, cancelled, timeout, env):
 
 
 def _execute_cli(argv, cancelled):
+    if argv == ["task", "capabilities", "--json"]:
+        # Only the fixed, stateless catalog may run inside the stdio process.
+        # Never redirect process-wide stdout while another request can reply.
+        stdout, stderr = _BoundedWriter(), _BoundedWriter()
+        if cancelled():
+            return _execution_result(130, stdout, stderr, "MCP tool call cancelled.")
+        from .task_cli import catalog_json
+        code, body = catalog_json()
+        stdout.write(body)
+        return _execution_result(code, stdout, stderr)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     source = str(Path(__file__).resolve().parents[1])
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, env.get("PYTHONPATH"))))
@@ -282,10 +292,15 @@ def handle_request(request, core=None, execute=None):
             if not isinstance(params, dict):
                 raise CommandArgumentError("unknown tool")
             if params.get("name") == CAPABILITIES_TOOL_NAME:
-                if params.get("arguments", {}) != {}:
-                    raise CommandArgumentError("capabilities takes no arguments")
-                result = _tool_result({"capability": "task", "arguments": "capabilities --json"},
-                                      core=core, execute=execute)
+                arguments = params.get("arguments", {})
+                if not isinstance(arguments, dict):
+                    raise CommandArgumentError("arguments must be an object")
+                if arguments:
+                    result = _execution_result(2, _BoundedWriter(), _BoundedWriter(),
+                                               "Call mlx_agent_capabilities with an empty arguments object {}.")
+                else:
+                    result = _tool_result({"capability": "task", "arguments": "capabilities --json"},
+                                          core=core, execute=execute)
             elif params.get("name") == TOOL_NAME:
                 result = _tool_result(params.get("arguments"), core=core, execute=execute)
             else:

@@ -415,6 +415,8 @@ PYTHONPATH=src python3 -m unittest tests.unit.test_answer_choices.SemanticChoice
 | Workload | Each run sends | Reports |
 |---|---|---|
 | `prefix` | About 16k tokens of shared context, then a different question | `first_ttft_ms` for the warm-up, timed `ttft_ms`, and server-reported `cached_tokens` |
+| `system-prefix` | Repeated system instructions and a different user question | First and warm time to first token, reported cache hits |
+| `mixed` | Sessions alternating shared instructions, short requests and unique instructions | Replay budgets and latency by category and overall |
 | `prefill` | About 32k tokens that share no prefix with other runs | `ttft_ms`, `prefill_toks`, `prompt_tokens` |
 | `concurrent` | `--concurrency` streams at once (2–8, default 4) | Available per-stream rates; `aggregate_end_to_end_toks`, every stream's reported tokens over the round's wall time |
 | `replay` | One, two or four synthetic multi-turn sessions | Request counts, goodput and latency percentiles |
@@ -422,6 +424,8 @@ PYTHONPATH=src python3 -m unittest tests.unit.test_answer_choices.SemanticChoice
 
 ```bash
 python3 scripts/mlx-agent bench run --repo <repo> --runtime mlx_lm --base-url http://127.0.0.1:8090 --workload prefix --json
+python3 scripts/mlx-agent bench run --runtime mlx_lm --base-url http://127.0.0.1:8090 --api-key-file /private/endpoint.key --workload system-prefix --json
+python3 scripts/mlx-agent bench run --runtime mlx_lm --base-url http://127.0.0.1:8090 --api-key-file /private/endpoint.key --workload mixed --runs 3 --turns 2 --concurrency 4 --gen-tokens 24 --ttft-budget-ms 500 --latency-budget-ms 3000 --json
 python3 scripts/mlx-agent serve unload --port 8090 --json
 python3 scripts/mlx-agent bench run --repo <repo> --runtime mlx_lm --base-url http://127.0.0.1:8090 --workload cold --runs 1 --json
 ```
@@ -432,10 +436,41 @@ invocation never reuses an earlier one's prompt cache. Token counts are
 approximate; `prompt_tokens` and `cached_tokens` are the server's counts when it
 reports them (`usage.prompt_tokens_details.cached_tokens`). `cold` needs
 `--runs 1` and the endpoint's `--receipts-dir` when it is not the current
-directory, and refuses a loaded model with `model_loaded`. To measure gateway
-overhead, run a workload against a JIT endpoint and against the `worker_port`
-that `serve status` reports while its model is loaded, with a model id that the
-worker's `/v1/models` lists. Only `chat` emits evidence and accepts `--export`.
+directory, and refuses a loaded model with `model_loaded`. For a protected
+endpoint, supply its explicit loopback origin and an owned private key file.
+Bench sends the key to that origin for inventory and streaming. Only `chat`
+emits evidence and accepts `--export`.
+
+Use `system-prefix` to check whether the instruction segment fits the cache.
+The `prefix` workload puts its shared text in the user message and serves as a
+control. A missing cache count leaves reuse unknown. In `mixed`, the seed
+controls the synthetic inputs. A generation seed would disable MLX-LM
+batching. Each category uses the full trial duration for goodput. The fraction
+within budget includes failed and skipped requests in the denominator.
+
+## Local inference measurements
+
+On an M5 Max with 128 GB, Qwen3-0.6B-4bit and a 128 MiB instruction cache
+reused 858 of 879 tokens on MLX-LM 0.31.3. The mixed command above completed
+24 requests per policy. Fixed and adaptive concurrency each met both budgets
+on 18 requests. Adaptive scheduling reduced the observed p95 time to first
+token from 828 to 633 ms. This single comparison leaves scheduling opt-in.
+
+On MLX 0.33.0 and MLX-LM 0.32.2, two five-trial runs of
+`mlx_lm.benchmark` with 2,048 prompt tokens and 64 generated tokens averaged
+26,336 and 17,066 prompt tokens/s at the default setting, and 27,657 and
+28,620 with `MLX_ENABLE_INT8_QMM=1`. The benchmark reports no kernel identity.
+The control varied too much to attribute a speedup to INT8.
+
+The same runtime served the [Cascade 3 4-bit build](https://huggingface.co/mlx-community/Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit/tree/4c140920741482913ea9cc9071387fba1395e226)
+through a protected endpoint. Streaming, direct and reasoning answers passed
+short checks. The worker peaked at 18 GB. Two matched prompts produced valid
+tool names and arguments with thinking enabled and zero valid calls with
+thinking disabled. Verify tools for the intended workload before using this
+model for actions.
+
+## Concurrent throughput
+
 Concurrent throughput is unavailable if any stream lacks completion counts.
 The older `aggregate_decode_toks` field remains `null`: round wall time does
 not establish aggregate server decode timing.

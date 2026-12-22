@@ -45,8 +45,8 @@ BENCH_PROMPT = (
 RUNS_MIN, RUNS_MAX, RUNS_DEFAULT = 1, 10, 3
 GEN_TOKENS_MIN, GEN_TOKENS_MAX, GEN_TOKENS_DEFAULT = 16, 2048, 128
 TIMEOUT_DEFAULT = 120.0
-WORKLOADS = ("chat", "prefix", "prefill", "concurrent", "cold", "replay")
-PROMPT_TOKEN_TARGETS = {"prefix": 16384, "prefill": 32768}
+WORKLOADS = ("chat", "prefix", "system-prefix", "prefill", "concurrent", "cold", "replay", "mixed")
+PROMPT_TOKEN_TARGETS = {"prefix": 16384, "prefill": 32768, "system-prefix": 768}
 CONCURRENCY_MIN, CONCURRENCY_MAX, CONCURRENCY_DEFAULT = 2, 8, 4
 # About 20 tokens a line with common tokenizers; results report the server's own prompt count.
 _FILLER_LINE = "Record {0:05d}: unified memory bandwidth, quantization, KV cache growth and decode speed.\n"
@@ -159,7 +159,7 @@ def validate_bench_bounds(runs, gen_tokens, timeout):
 def validate_workload(workload, runs, concurrency):
     if workload not in WORKLOADS:
         raise ValueError("workload must be one of: {0}".format(", ".join(WORKLOADS)))
-    if workload == "replay":
+    if workload in ("replay", "mixed"):
         if type(concurrency) is not int or concurrency not in (1, 2, 4):
             raise ValueError("replay concurrency must be 1, 2 or 4")
         return
@@ -175,6 +175,9 @@ def workload_prompt(workload, index, session):
 
     The session text starts every long prompt, so a later invocation never reuses this one's cache.
     """
+    if workload == "system-prefix":
+        return [{"role": "system", "content": "Session {0}. Use these records.\n{1}".format(session, _filler(PROMPT_TOKEN_TARGETS["system-prefix"]))},
+                {"role": "user", "content": "Describe record {0:05d} in one sentence.".format(index + 1)}]
     if workload == "prefix":
         return "Session {0}.\n{1}\nQuestion {2}: what does record {2:05d} describe? Answer in one sentence.".format(
             session, _filler(PROMPT_TOKEN_TARGETS["prefix"]), index + 1)
@@ -196,7 +199,7 @@ def measure_runtime(repo, runtime, runs=RUNS_DEFAULT, gen_tokens=GEN_TOKENS_DEFA
     """Measure one already-served model; never starts or downloads anything."""
     validate_bench_bounds(runs, gen_tokens, timeout)
     validate_workload(workload, runs, concurrency)
-    if workload == "replay":
+    if workload in ("replay", "mixed"):
         if type(seed) is not int or not 0 <= seed <= 2147483647 or type(turns) is not int or not 1 <= turns <= 8:
             raise ValueError("Use a nonnegative 31-bit seed and 1 to 8 replay turns")
         if any(type(value) not in (int, float) or not 1 <= value <= 600000
@@ -208,13 +211,18 @@ def measure_runtime(repo, runtime, runs=RUNS_DEFAULT, gen_tokens=GEN_TOKENS_DEFA
             "bench requires a non-empty model repository identifier.",
             "Pass --repo as publisher/model exactly as the runtime serves it.",
         )
-    stream_generate = getattr(runtime, "stream_generate", None)
+    uses_messages = workload in ("system-prefix", "mixed")
+    stream_generate = getattr(runtime, "stream_chat" if uses_messages else "stream_generate", None)
     if not callable(stream_generate):
         raise BenchError(
             "unsupported_runtime",
             "This runtime does not support the bounded streaming measurement.",
             "Serve the model with a runtime that supports streaming generation.",
         )
+    if uses_messages:
+        # MLX-LM serves seeded requests individually, bypassing segment caching.
+        from functools import partial
+        stream_generate = partial(stream_generate, seed=None)
     runtime_name = _runtime_name(runtime)
     try:
         installed = installed_model_ids(runtime.list_models())
@@ -231,9 +239,9 @@ def measure_runtime(repo, runtime, runs=RUNS_DEFAULT, gen_tokens=GEN_TOKENS_DEFA
             "Load the model in the runtime first; bench never downloads models.",
         )
 
-    if workload == "replay":
+    if workload in ("replay", "mixed"):
         return _replay(repo, runtime_name, stream_generate, runs, gen_tokens, timeout, concurrency, seed,
-                       turns, ttft_budget_ms, latency_budget_ms, chip, host_ram_gib, clock, now)
+                       turns, ttft_budget_ms, latency_budget_ms, chip, host_ram_gib, clock, now, workload)
 
     deadline = clock() + float(timeout)
     session = secrets.token_hex(4)
@@ -316,7 +324,7 @@ def measure_runtime(repo, runtime, runs=RUNS_DEFAULT, gen_tokens=GEN_TOKENS_DEFA
         measured_at=measured_at,
         samples=rounds,
         workload=workload,
-        first_ttft_ms=first["ttft_ms"] if workload == "prefix" else None,
+        first_ttft_ms=first["ttft_ms"] if workload in ("prefix", "system-prefix") else None,
         cached_tokens=int(round(median("cached_tokens"))) if median("cached_tokens") is not None else None,
         concurrency=concurrency if workload == "concurrent" else None,
         aggregate_end_to_end_toks=(round(statistics.median(item["aggregate_end_to_end_toks"] for item in rounds), 1)
@@ -344,16 +352,27 @@ def replay_summary(samples, elapsed, ttft_budget_ms, latency_budget_ms):
             "successes": len(complete), "failures": len(samples) - skipped - len(complete),
             "timeouts": sum(s["status"] == "timeout" for s in samples),
             "ttft_budget_ms": ttft_budget_ms, "latency_budget_ms": latency_budget_ms,
-            "within_budget": eligible, "wall_ms": round(elapsed * 1000, 3),
+            "within_budget": eligible, "within_budget_fraction": eligible / len(samples) if samples else None,
+            "wall_ms": round(elapsed * 1000, 3),
             "goodput_requests_per_second": round(eligible / elapsed, 6) if elapsed > 0 else None,
             "p50_ms": p50, "p95_ms": p95, "ttft_p50_ms": first_p50, "ttft_p95_ms": first_p95}
 
 
+def mixed_summary(samples, elapsed, ttft_budget, latency_budget):
+    summary = replay_summary(samples, elapsed, ttft_budget, latency_budget)
+    summary["categories"] = {
+        category: replay_summary([s for s in samples if s["category"] == category], elapsed, ttft_budget, latency_budget)
+        for category in sorted({s["category"] for s in samples})
+    }
+    return summary
+
+
 def _replay(repo, runtime_name, stream, runs, gen_tokens, timeout, concurrency, seed, turns,
-            ttft_budget, latency_budget, chip, host_ram_gib, clock, now):
+            ttft_budget, latency_budget, chip, host_ram_gib, clock, now, workload):
     """Run bounded synthetic conversations. Keep response history only inside its session."""
     start = clock()
     deadline = start + timeout
+    shared = secrets.token_hex(4) if workload == "mixed" else None
 
     def conversation(session):
         rng = random.Random(seed + session)
@@ -362,6 +381,8 @@ def _replay(repo, runtime_name, stream, runs, gen_tokens, timeout, concurrency, 
         failed = False
         for turn in range(turns):
             row = {"session": session, "turn": turn, "status": "skipped"}
+            if shared:
+                row["category"] = ("shared", "short", "shared", "unique")[(session + turn) % 4]
             rows.append(row)
             remaining = deadline - clock()
             if failed or remaining <= 0:
@@ -369,7 +390,10 @@ def _replay(repo, runtime_name, stream, runs, gen_tokens, timeout, concurrency, 
             history += "User: Queue depth {0}. Describe the trend in one sentence.\nAssistant:".format(rng.randrange(100))
             answer = []
             try:
-                sample = _timed_run(stream, repo, gen_tokens, remaining, clock, history, answer=answer)
+                prompt = history
+                if shared:
+                    prompt = mixed_messages(shared, row["category"], session, turn, history)
+                sample = _timed_run(stream, repo, gen_tokens, remaining, clock, prompt, answer=answer)
                 if sample["ttft_ms"] is None:
                     raise ValueError("No response text")
                 row.update(sample, status="success")
@@ -387,15 +411,25 @@ def _replay(repo, runtime_name, stream, runs, gen_tokens, timeout, concurrency, 
             sessions = range(run * concurrency, (run + 1) * concurrency)
             for rows in pool.map(conversation, sessions):
                 samples.extend(rows)
-    summary = replay_summary(samples, clock() - start, ttft_budget, latency_budget)
+    summarize = mixed_summary if shared else replay_summary
+    summary = summarize(samples, clock() - start, ttft_budget, latency_budget)
     summary.update(seed=seed, turns=turns, host_ram_gib=host_ram_gib,
                    host_memory_source="hw.memsize" if host_ram_gib is not None else None,
                    peak_memory_source=None)
     return BenchMeasurement(repo=repo, runtime=runtime_name, runs=runs, prompt_tokens=None, gen_tokens=gen_tokens,
                             ttft_ms=summary["ttft_p50_ms"], elapsed_ms=summary["p50_ms"], decode_toks=None,
                             prefill_toks=None, spread_pct=None, chip=chip, samples=samples, replay=summary,
-                            workload="replay", concurrency=concurrency, measurement_method="client_wall_clock",
+                            workload=workload, concurrency=concurrency, measurement_method="client_wall_clock",
                             measured_at=now() if callable(now) else _utc_now())
+
+
+def mixed_messages(shared, category, session, turn, history):
+    messages = []
+    if category != "short":
+        scope = shared if category == "shared" else f"{shared}-{session}-{turn}"
+        records = _filler(PROMPT_TOKEN_TARGETS["system-prefix"])
+        messages.append({"role": "system", "content": f"Session {scope}. Summarize queue changes.\n{records}"})
+    return messages + [{"role": "user", "content": history}]
 
 
 def _measurement_timeout():

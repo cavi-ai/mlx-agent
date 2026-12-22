@@ -32,6 +32,19 @@ WORKER_MARGIN_BYTES = 512_000_000
 TASK_MAX_QUEUED = 32
 
 
+def submission_kind(body, supported):
+    """Validate the worker envelope after any routing selectors have been consumed."""
+    if set(body) != {'kind', 'parameters'} or body['kind'] not in supported:
+        raise GatewayError(400, 'unsupported_task', 'Use a kind advertised by this model endpoint and its parameters.')
+    return task_kinds.get(body['kind'])
+
+
+def submission_request(body, config):
+    kind = submission_kind(body, config['task_kinds'])
+    return kind, validate_request({'schema': kind.request_schema, 'kind': kind.name,
+        'model_path': config['local_path'], 'parameters': body['parameters']})
+
+
 def same_task_identity(left, right):
     """True when both records name the same checked model, executable and backend."""
     return isinstance(left, dict) and isinstance(right, dict) and all(
@@ -502,11 +515,7 @@ class TaskModelWorker(ModelWorker):
                     self.condition.notify_all()
 
     def submit(self, body, caller='default'):
-        if set(body) != {'kind', 'parameters'} or body['kind'] not in self.config['task_kinds']:
-            raise GatewayError(400, 'unsupported_task', 'Use a kind advertised by this model endpoint and its parameters.')
-        kind = task_kinds.get(body['kind'])
-        request = validate_request({'schema': kind.request_schema, 'kind': kind.name,
-            'model_path': self.config['local_path'], 'parameters': body['parameters']})
+        kind, request = submission_request(body, self.config)
         with self.condition:
             if self.closed:
                 raise GatewayError(503, 'endpoint_stopping', 'Endpoint is stopping.')

@@ -137,6 +137,21 @@ class MCPStdioTests(unittest.TestCase):
         self.assertTrue(expected.pop("generated_at"))
         self.assertEqual(catalog, expected)
 
+    def test_immediate_cancel_suppresses_warm_catalog_reply(self):
+        with subprocess.Popen([sys.executable, str(ROOT / "scripts" / "mlx-agent-mcp")],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, bufsize=0) as process:
+            process.stdin.write(self.tool(1))
+            self.assertFalse(self.reply(process)["result"]["isError"])
+            # The client writes the cancellation in a separate frame after the call.
+            process.stdin.write(self.tool(2))
+            process.stdin.write(cancel(2))
+            output, errors = process.communicate(self.tool(3), timeout=5)
+            self.assertEqual(0, process.returncode, errors)
+            replies = [json.loads(line) for line in output.splitlines()]
+            self.assertEqual([3], [reply["id"] for reply in replies])
+            self.assertFalse(replies[0]["result"]["isError"])
+
     def exercise_slow_tool(self, directory, timeout, *, signal_tool_thread=False):
         code = """
 import os, signal, sys

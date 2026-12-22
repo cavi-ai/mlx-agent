@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from mlx_agent import fetch_runner
 from mlx_agent import cli
-from mlx_agent.intake_fetch import FetchError, plan_fetch, start_fetch
+from mlx_agent.intake_fetch import FetchError, plan_fetch, start_fetch, status_fetch
 
 
 COMMIT = "a" * 40
@@ -163,6 +163,23 @@ class FetchStorageTests(unittest.TestCase):
         with self.assertRaises(FetchError):
             self.plan("copy")
         self.assertEqual(len(self.launched), 1)
+
+    def test_missing_executable_releases_only_the_original_destination(self):
+        plan = self.plan(python=str(self.root / "missing-python"))
+        receipts = self.root / "receipts"
+        with self.assertRaises(FetchError) as caught:
+            start_fetch(plan, receipts_dir=receipts, confirm=True,
+                        preview_hash=plan["preview_hash"], module_present=lambda _: [])
+        self.assertEqual(caught.exception.code, "launch_failed")
+        entry, = status_fetch(receipts)
+        self.assertEqual((entry["state"], entry["exit_status"]), ("failed", "launch_failed"))
+        self.assertTrue(entry["processes_quiescent"])
+        retry = self.plan("copy")
+        self.assertEqual(retry["local_dir"], plan["local_dir"])
+        self.assertEqual(retry["storage"]["mode"], "download")
+        Path(plan["local_dir"]).mkdir()
+        with self.assertRaises(FetchError):
+            self.plan("copy")
 
     def test_registration_survives_an_interrupted_launcher(self):
         def interrupted(*_):

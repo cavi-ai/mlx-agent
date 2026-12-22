@@ -409,7 +409,8 @@ class BackendConvertTests(unittest.TestCase):
                                 spawn=lambda argv, log: spawned.append(argv) or 99, model_present=lambda repo: True)
         self.assertEqual(outcome["receipt"]["backend"], "mlx-audio")
         RECEIPT_SCHEMA.validate(outcome["receipt"])
-        self.assertEqual(spawned[0], plan["argv"])
+        self.assertEqual(spawned[0], outcome["receipt"]["monitor_argv"])
+        self.assertEqual(json.loads(Path(spawned[0][-1]).read_text())["plan"]["argv"], plan["argv"])
         self.assertTrue((models / "audio8_asr_infinite" / "__init__.py").is_file())
         self.assertTrue((models / "audio8_asr_infinite" / ".mlx-agent-port.json").is_file())
 
@@ -491,8 +492,8 @@ class StartConvertTests(unittest.TestCase):
         receipt = outcome["receipt"]
         self.assertEqual(receipt["pid"], 7777)
         self.assertEqual(receipt["kind"], "convert")
-        receipts = list((self.root / ".mlx-agent-receipts" / "convert").glob("*.json"))
-        self.assertEqual(len(receipts), 1)
+        self.assertEqual(json.loads(Path(outcome["receipt_path"]).read_text()), receipt)
+        self.assertEqual(len(load_receipts(self.root)), 1)
 
     def test_running_job_blocks_second_start(self):
         plan = plan_convert("pub/model", out=str(self.root / "out-new"))
@@ -529,15 +530,13 @@ class StatusConvertTests(unittest.TestCase):
             now=lambda: "2026-07-26T00:00:00+00:00",
         )
 
-    _COMMAND = "mlx_lm.convert --hf-path pub/model --mlx-path out-new --quantize --q-bits 4"
-
     def test_running_job(self):
         out = self.root / "out-new"
-        self._start_one(out)
+        launch = self._start_one(out)
         entries = status_convert(
             str(self.root),
             pid_alive=lambda pid: True,
-            pid_command=lambda pid: self._COMMAND,
+            pid_command=lambda pid: " ".join(launch["receipt"]["monitor_argv"]),
         )
         self.assertEqual(entries[0]["state"], "running")
 
@@ -551,15 +550,18 @@ class StatusConvertTests(unittest.TestCase):
         )
         self.assertEqual(entries[0]["state"], "unknown")
 
-    def test_completed_job_marks_done_once(self):
+    def test_empty_directory_never_proves_success(self):
         out = self.root / "out-new"
-        self._start_one(out)
+        launch = self._start_one(out)
         out.mkdir()
-        entries = status_convert(str(self.root), pid_alive=lambda pid: False)
-        self.assertEqual(entries[0]["state"], "done")
-        self.assertIsNotNone(entries[0]["completed_at"])
-        again = status_convert(str(self.root), pid_alive=lambda pid: False)
-        self.assertEqual(again[0]["state"], "done")
+        self.assertTrue(launch["receipt"]["require_completion"])
+        for monitored in (True, False):
+            path = Path(launch["receipt_path"])
+            path.write_text(json.dumps(dict(launch["receipt"], require_completion=monitored)))
+            for _ in range(2):
+                entry, = status_convert(str(self.root), pid_alive=lambda pid: False)
+                self.assertEqual(entry["state"], "failed")
+                self.assertFalse(entry["completion_observed"])
 
     def test_missing_output_marks_failed(self):
         out = self.root / "out-new"
@@ -805,7 +807,8 @@ class StartGGUFConvertTests(unittest.TestCase):
         asked = []
         self._start(plan, module_present=lambda names: asked.append(names) or [])
         self.assertEqual(asked, [("gguf", "mlx")])
-        self.assertEqual(self.spawned[0][-2:], ["--port", "deepseek_v4_dspark"])
+        request = json.loads(Path(self.spawned[0][-1]).read_text())
+        self.assertEqual(request["plan"]["argv"][-2:], ["--port", "deepseek_v4_dspark"])
         with self.assertRaises(ConvertError) as caught:
             self._start(plan_gguf_convert(source, out=str(self.root / "drafter-two"), runner=self.runner),
                         module_present=lambda names: ["mlx"], pid_alive=lambda pid: False)
@@ -823,9 +826,9 @@ class StartGGUFConvertTests(unittest.TestCase):
         receipt = outcome["receipt"]
         self.assertEqual(receipt["source"]["kind"], "gguf")
         self.assertEqual(receipt["source"]["path"], str(self.source))
-        self.assertEqual(receipt["slug"], "delta-model-Q4_K_M-4bit")
-        written = sorted((self.root / ".mlx-agent-receipts" / "convert").glob("*.json"))
-        self.assertEqual([path.name for path in written], ["delta-model-Q4_K_M-4bit.json"])
+        self.assertEqual(receipt["slug"], "delta-model-Q4_K_M-4bit-" + receipt["launch_id"])
+        self.assertEqual(Path(outcome["receipt_path"]).name, receipt["slug"] + ".json")
+        self.assertEqual(json.loads(Path(outcome["receipt_path"]).read_text()), receipt)
         self.assertEqual(len(self.spawned), 1)
 
     def test_load_receipts_round_trip(self):

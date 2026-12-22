@@ -15,7 +15,7 @@ python3 scripts/mlx-agent convert status
 - Fresh output path (never overwrites).
 - Conversion receipt checks and a shared compute lease prevent conflicting heavy jobs.
 
-The preview renders the exact `mlx_lm.convert` argv before anything runs. Legacy `convert status` cross-checks the receipt against the live process and infers `done` from an output directory. Managed updates use `--require-completion` to record the worker's observed exit and output provenance instead.
+The preview shows the exact converter command. Every launch records the worker’s exit and checks its output before reporting success. An empty directory or an interrupted monitor cannot establish completion.
 
 MLX-LM, MLX-VLM, MLX-Audio and MLX-Embeddings conversions and GGUF files without a port accept 4, 5, 6 and 8 bits.
 MLX-Video and mflux converters, exported music checkpoints and the GGUF ports
@@ -312,7 +312,7 @@ base from a matching pinned dependency receipt. It does not fall back to the
 Hugging Face cache. Dependency choices and fingerprints are included in the
 preview and receipt.
 
-With `--require-completion`, `convert status` reports `done` only after the worker
+`convert status` reports `done` only after the worker
 exits successfully, its owned descendants finish and output provenance is saved. It adds `completion_observed`,
 `exit_code`, `preview_hash`, `backend`, `model_type` and structured
 `source_details`; the existing `source` string remains available. An interrupted

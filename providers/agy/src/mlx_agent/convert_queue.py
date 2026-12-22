@@ -285,11 +285,9 @@ class ConvertQueue:
             "state": "queued",
             "failure": None,
         }
-        if q_bits in (2, 3, 16, 32):
-            require_completion = True
         additions = dict(backend=backend, model_type=model_type, subfolder=subfolder, source_path=source_path,
                          projector=projector, require_projector=require_projector, fetch_receipt=fetch_receipt,
-                         dependency_fetch_receipts=dependency_fetch_receipts, require_completion=require_completion, downloads_dir=downloads_dir)
+                         dependency_fetch_receipts=dependency_fetch_receipts, require_completion=True, downloads_dir=downloads_dir)
         item.update({key: value for key, value in additions.items() if value not in (None, False, [])})
         with self._lock:
             self._publish_locked(self._items + [item])

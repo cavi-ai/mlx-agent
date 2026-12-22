@@ -474,6 +474,7 @@ class ConvertQueueTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, "job_status_invalid")
         self.assertEqual(self.queue.snapshot(), [{
+            "require_completion": True,
             "id": "cq-1",
             "kind": "gguf",
             "preview_hash": "a" * 64,
@@ -677,9 +678,10 @@ class ConvertQueueTests(unittest.TestCase):
             "gguf", "b" * 64, 4, path="/starting.gguf", out="/out",
         )
         items = queue.snapshot()
-        items[1] = dict(items[1], state="starting")
+        items[1] = dict(items[1], state="starting", attempt_id="a" * 32)
         convert_queue.QueueStore(state_path).save(items)
         receipt_path.write_text(json.dumps({
+            "require_completion": True, "attempt_id": "a" * 32,
             "preview_hash": "b" * 64,
             "source": {"kind": "gguf", "path": "/starting.gguf"},
             "q_bits": 4,

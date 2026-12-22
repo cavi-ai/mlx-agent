@@ -811,32 +811,27 @@ def _projector_matches(current, recorded):
     return path is not None and path == recorded_path
 
 
-def _projector_receipt_output(receipt):
-    out = receipt.get("out")
-    if not isinstance(out, str) or not out or receipt.get("exit_status") == "failed":
-        return None
+def _receipt_has_output(receipt, directory):
     try:
-        directory = Path(out).expanduser()
-        if (directory / "config.json").is_file() and _mlx_output_markers(directory, os.listdir(directory)) is not None:
-            return out
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return None
+        if receipt.get("require_completion"):
+            if not receipt.get("completed_at") or receipt.get("exit_status") != "done":
+                return False
+            from .convert import _check_completed_output
+            _check_completed_output(receipt)
+            return True
+        return (receipt.get("exit_status") != "failed" and (directory / "config.json").is_file()
+                and _mlx_output_markers(directory, os.listdir(directory)) is not None)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return False
 
 
 def _pair_companion(entry, projector_outputs, projector_receipts):
     """A projector is converted once its base model's conversion attached it to an output."""
     identity = _projector_identity(entry)
     matches = [out for projector, out in projector_outputs if _projector_matches(identity, projector)]
-    if matches:
-        evidence = "provenance"
-    else:
-        for projector, receipt in projector_receipts:
-            if _projector_matches(identity, projector):
-                out = _projector_receipt_output(receipt)
-                if out is not None:
-                    matches.append(out)
-        evidence = "receipt" if matches else "companion"
+    receipts = [out for projector, out in projector_receipts if _projector_matches(identity, projector)]
+    evidence = "provenance" if matches else "receipt" if receipts else "companion"
+    matches.extend(receipts)
     return dict(entry, status="converted" if matches else "companion", outputs=sorted(set(matches)), evidence=evidence)
 
 
@@ -846,17 +841,41 @@ def pair_conversions(entries, outputs, receipts=()):
     Projectors pair with the output their base model's conversion attached them to; drafters no
     port converts stay companions of their target instead of pending conversions.
     """
-    receipt_sources = {}
+    receipt_signatures = {}
+    receipt_paths = {}
     projector_receipts = []
+    monitored_outputs = {}
+    completed_receipts = []
     for receipt in receipts:
+        out = receipt.get("out")
+        if not isinstance(out, str) or not out:
+            continue
+        directory = Path(os.path.expanduser(out))
+        try:
+            location = os.path.realpath(directory)
+        except (OSError, ValueError):
+            continue
+        valid = _receipt_has_output(receipt, directory)
+        if receipt.get("require_completion"):
+            monitored_outputs[location] = monitored_outputs.get(location, False) or valid
+        if valid:
+            completed_receipts.append((receipt, location))
+
+    scanned_paths = {os.path.realpath(output["path"]): output["path"] for output in outputs}
+    for receipt, location in completed_receipts:
+        if location in monitored_outputs and not receipt.get("require_completion"):
+            continue
+        out = scanned_paths.get(location, receipt["out"])
         source = receipt.get("source") or {}
         projector = source.get("projector")
         if isinstance(projector, dict):
-            projector_receipts.append((_projector_identity(projector), receipt))
-        for key in ("signature", "path"):
-            value = source.get(key)
-            if isinstance(value, str) and value:
-                receipt_sources.setdefault(value, receipt)
+            projector_receipts.append((_projector_identity(projector), out))
+        signature, path = source.get("signature"), source.get("path")
+        if isinstance(signature, str) and signature:
+            receipt_signatures.setdefault(signature, set()).add(out)
+        if isinstance(path, str) and path:
+            receipt_paths.setdefault(path, []).append((signature, out))
+    outputs = [output for output in outputs if monitored_outputs.get(os.path.realpath(output["path"]), True)]
     projector_outputs = []
     for output in outputs:
         projector = _attached_projector(output)
@@ -879,12 +898,14 @@ def pair_conversions(entries, outputs, receipts=()):
                 continue
             matches.append(output["path"])
             evidence = "provenance" if match == "provenance" else evidence or "name"
-        receipt = receipt_sources.get(entry.get("signature")) or receipt_sources.get(entry["path"])
-        if receipt is not None and not matches:
-            out = receipt.get("out")
-            if isinstance(out, str) and Path(out).is_dir():
-                matches.append(out)
-                evidence = "receipt"
+        signature = entry.get("signature")
+        by_path = [out for recorded, out in receipt_paths.get(entry["path"], ())
+                   if not signature or not recorded or signature == recorded]
+        by_signature = receipt_signatures.get(signature, ())
+        if by_path or by_signature:
+            matches.extend(by_path)
+            matches.extend(by_signature)
+            evidence = evidence or "receipt"
         status = "converted" if matches else "pending"
         draft = entry.get("draft")
         if not matches and draft is not None and draft.get("port") is None:

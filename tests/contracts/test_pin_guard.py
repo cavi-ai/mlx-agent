@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from textwrap import dedent
+
+from scripts.pin_guard import job
 
 ROOT = Path(__file__).resolve().parents[2]
 COPIED = ("scripts/pin_guard.py", ".github/workflows/test.yml", "pyproject.toml",
@@ -55,9 +58,9 @@ class PinGuardTests(unittest.TestCase):
         self.git("add", "-A", "--", ".", ":(exclude)vendor")
         self.git("commit", "-q", "-m", "change")
         workflow = (ROOT / ".github/workflows/test.yml").read_text()
-        block = workflow.split("  pin-guard:\n", 1)[1].split("        run: |\n", 1)[1]
-        script = "\n".join(line[10:] for line in
-                           block.split("\n\n  contracts-and-install-lifecycle:", 1)[0].splitlines())
+        guard = job(workflow, "pin-guard")
+        self.assertIsNotNone(guard)
+        script = dedent("\n".join(guard[guard.index("        run: |") + 1:]))
         runner = self.root / "runner"
         runner.mkdir(exist_ok=True)
         head = self.git("rev-parse", "HEAD")
@@ -100,8 +103,8 @@ class PinGuardTests(unittest.TestCase):
     def test_version_range_and_other_jobs_pass(self):
         def update():
             self.edit("requirements-dev.txt", "coverage>=7.16,<8", "coverage>=7.17,<8")
-            self.edit(".github/workflows/test.yml", "    name: Coverage / Python 3.12\n",
-                      "    name: Coverage fixture\n")
+            self.edit(".github/workflows/test.yml", "    name: Optional experiment engine / Python 3.12\n",
+                      "    name: Optional experiment fixture\n")
         result = self.change(update)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

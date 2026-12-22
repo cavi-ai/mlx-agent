@@ -47,12 +47,16 @@ class MountListingTests(unittest.TestCase):
                 self.assertEqual(self.root / "mounted", mounted)
 
     def test_mount_reads_again_when_the_listing_lags_the_attach(self):
-        self.mount([{"images": []}, {"images": []}, self.listing(), self.listing()])
-        self.assertEqual("detach", self.calls[-1])
+        self.mount([{"images": []}, {"images": []}, self.listing(), self.listing(), {"images": []}])
+        self.assertEqual(["detach", "info"], self.calls[-2:])
 
     def test_half_listed_image_is_read_again_before_mounting(self):
-        self.mount([self.listing(mounted=False), {"images": []}, self.listing(), self.listing()])
-        self.assertEqual("detach", self.calls[-1])
+        self.mount([self.listing(mounted=False), {"images": []}, self.listing(), self.listing(), {"images": []}])
+        self.assertEqual(["detach", "info"], self.calls[-2:])
+
+    def test_detach_waits_until_the_listing_no_longer_contains_the_image(self):
+        self.mount([{"images": []}, self.listing(), self.listing(), self.listing(mounted=False), {"images": []}])
+        self.assertEqual(["detach", "info", "info"], self.calls[-3:])
 
     def test_a_listing_that_stays_inconsistent_is_still_refused(self):
         with self.assertRaises(TaskError) as failure:

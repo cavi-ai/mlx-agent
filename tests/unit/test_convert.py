@@ -825,9 +825,11 @@ class StartGGUFConvertTests(unittest.TestCase):
 
     def test_missing_modules_are_gated(self):
         with self.assertRaises(ConvertError) as caught:
-            self._start(self._plan(), module_present=lambda names: ["torch", "gguf"])
+            self._start(self._plan(), module_present=lambda names: [name for name in names if name == "accelerate"])
         self.assertEqual(caught.exception.code, "runtime_not_installed")
-        self.assertIn("torch", str(caught.exception))
+        self.assertIn("accelerate", str(caught.exception))
+        self.assertIn("accelerate", caught.exception.remediation)
+        self.assertEqual(self.spawned, [])
 
     def test_port_conversions_need_gguf_and_mlx_only(self):
         source = write_gguf(self.root / "dspark.gguf", architecture="dflash", name="DeepSeek-V4-Flash-0731",

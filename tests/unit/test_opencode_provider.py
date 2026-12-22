@@ -18,7 +18,7 @@ class ProviderModelsTests(unittest.TestCase):
         unkeyed = dict(service(8094, "/models/Unkeyed"), jit=True,
                        api_key_sha256=None, endpoint={"auth_required": False})
         keyed = dict(service(8095, "/models/Keyed"), jit=True,
-                     api_key_sha256="a" * 64, endpoint={"auth_required": True})
+                     api_key_sha256=hashlib.sha256(b"missing-test-key").hexdigest(), endpoint={"auth_required": True})
 
         def missing_key_file(entry):
             raise InferenceError("endpoint_key_unavailable", "unreadable", "run as owner")
@@ -108,7 +108,8 @@ class FrontDoorProviderTests(unittest.TestCase):
         ]
         port = self.server.server_port
         endpoint = {"api_base": self.url, "auth_required": True}
-        live = dict(service(port, None), endpoint=endpoint, api_key_sha256="a" * 64)
+        live = dict(service(port, None), endpoint=endpoint,
+                    api_key_sha256=hashlib.sha256(b"local-test-key").hexdigest())
         with patch.dict("os.environ", {}, clear=True):
             rows = provider_models(discover=lambda: {"services": [live]}, key=lambda _: "local-test-key")
         self.assertEqual([{

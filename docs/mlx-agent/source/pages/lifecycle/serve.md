@@ -462,7 +462,7 @@ Add `--vision-cache` to both preview and confirmation to reuse image features
 across questions about the same image on dense and MoE Qwen3-VL models.
 It preserves all DeepStack features and uses the installed MLX-VLM
 0.8.0+111ac66 backend with MLX/MLX-metal 0.32.4, MLX-LM 0.32.2, NumPy 2.5.3 and
-Transformers 5.18.0.
+Transformers 5.25.0.
 The image encoder and model processor keep their native calculations and
 resolution; text embeddings, position data, KV caches and generation remain
 request-specific.

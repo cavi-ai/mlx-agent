@@ -238,7 +238,7 @@ no calls. Missing counts remain unknown. Use a separate model run covering
 every ID to measure gains, losses and requests saved.
 
 ```bash
-python3 scripts/answer_quality.py --suite choices --score --baseline baseline.jsonl < checked.jsonl
+python3 scripts/answer_quality.py --suite choices --score --baseline baseline.jsonl < verified.jsonl
 ```
 
 With `--compare-variants`, pass three baseline files in wording order.

@@ -41,8 +41,15 @@ writing files. Both commands leave unselected adapters alone, including the
 Claude and Codex files that share the root inventory. Omit `--provider` to check
 or regenerate all adapters.
 
-Pull request CI compiles the core Python sources and runs tests on Apple Silicon
-with Python 3.12. The manual **Experiment regressions** workflow covers the
+Pull requests run the full Python 3.12 suite on Linux and native checks on
+Apple Silicon. If GitHub cannot allocate a macOS runner, rerun the failed job.
+Retries select the macOS 15 ARM64 image and retain the required check name.
+
+CI audits every backend lock. [The Pillow ImageMath advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+warns only for Pillow 13.0.0 while the audit reports no fix and project sources
+avoid ImageMath. All other findings and incomplete audits fail the check.
+
+The manual **Experiment regressions** workflow covers the
 optional `_lab` engine. See [Experiments and training](../lifecycle/laboratory.md).
 Fixture tests check contracts. Measuring model behavior requires a live runtime.
 

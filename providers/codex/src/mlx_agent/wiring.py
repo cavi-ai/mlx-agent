@@ -23,7 +23,9 @@ _ASSIGNMENT_SECRET = re.compile(
     r"[a-z0-9_-]*(?:token|secret|passw(?:or)?d|authorization|credentials?|auth)|"
     r"[a-z0-9_-]*(?:api|access|private)[_-]?key"
     r")[\"']?\s*[:=]\s*(?:(?:bearer|basic|digest|token)\s+(?=[^\s,}\]\r\n]))?)"
-    r"([^\s,}\]\r\n]+|\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*')"
+    # Consume escapes and ordinary characters separately. Unclosed quotes
+    # still hide the rest of the line, including spaces and commas.
+    r"""("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|[^\s,}\]]+)"""
 )
 # Provider tokens recognizable without a key: Hugging Face, GitHub, OpenAI-style and Slack.
 _PREFIXED_TOKEN = re.compile(
@@ -183,11 +185,7 @@ def _redact_json(value):
 
 def _redact_text(text):
     text = _URL_USERINFO.sub(r"\1<redacted>@", text)
-    def redact_assignment(match):
-        value = match.group(3)
-        replacement = value if "<redacted>" in value else "<redacted>"
-        return match.group(1) + match.group(2) + replacement
-    text = _ASSIGNMENT_SECRET.sub(redact_assignment, text)
+    text = _ASSIGNMENT_SECRET.sub(r"\1\2<redacted>", text)
     text = _PREFIXED_TOKEN.sub("<redacted>", text)
     return re.sub(r"https?://[^\s\"']+", lambda match: redact_endpoint(match.group(0)), text)
 

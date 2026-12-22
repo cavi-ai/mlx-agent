@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mlx_agent.task_contracts import TaskError
+from mlx_agent.task_runtime import task_result
 from mlx_agent.task_store import TaskStore, ensure_private
 from tests.task_fixtures import identity_evidence
 
@@ -127,7 +128,8 @@ class TaskStoreTests(unittest.TestCase):
             self.create()
         self.assertEqual(list(external.iterdir()), [])
         self.root.unlink()
-        self.root.mkdir(mode=0o755)
+        self.root.mkdir()
+        self.root.chmod(0o755)  # Exercise the rejection even with a private umask.
         with self.assertRaises(TaskError):
             self.create()
 
@@ -155,6 +157,38 @@ class TaskStoreTests(unittest.TestCase):
         with self.assertRaises(TaskError):
             self.store.write_result(task["id"], {"answers": {"x": 2}})
         self.assertEqual(json.loads(Path(first["path"]).read_text())["answers"], {"x": 1})
+
+    def test_artifact_access_uses_canonical_task_ids_and_plain_names(self):
+        identifier = self.create()["id"]
+        for invalid in ("../" + identifier, "{" + identifier + "}", identifier.replace("-", ""), identifier + "\0"):
+            with self.subTest(identifier=invalid), self.assertRaises(TaskError) as failure:
+                self.store.artifact_path(invalid, "request.json")
+            self.assertEqual(failure.exception.code, "invalid_task_id")
+        with self.assertRaises(TaskError) as failure:
+            self.store.artifact_path(identifier, "request.json\0")
+        self.assertEqual(failure.exception.code, "invalid_artifact")
+
+    def test_results_preserve_inline_limit_and_check_private_artifacts(self):
+        for size in (8192, 8193):
+            task = self.start_execution(self.create())
+            value = {"payload": "a" * (size - len('{"payload":""}'))}
+            reference = self.store.write_result(task["id"], value)
+            self.assertEqual(reference["bytes"], size)
+            self.store.transition(task["id"], ("running",), {"state": "succeeded", "result": reference})
+            outcome = task_result(task["id"], self.root)
+            self.assertEqual(outcome["inline"], size == 8192)
+            self.assertEqual(outcome["result"], value if size == 8192 else None)
+            self.assertEqual(task_result(task["id"], self.root, include_large=True)["result"], value)
+            path = Path(reference["path"])
+            path.write_bytes(path.read_bytes().replace(b"a", b"b"))
+            with self.assertRaises(TaskError) as failure:
+                task_result(task["id"], self.root, include_large=True)
+            self.assertEqual(failure.exception.code, "result_changed")
+            saved = path.rename(path.with_suffix(".saved"))
+            path.symlink_to(saved)
+            with self.assertRaises(TaskError) as failure:
+                task_result(task["id"], self.root)
+            self.assertEqual(failure.exception.code, "unsafe_task_storage")
 
     def test_staged_input_is_private_hashed_and_referenced_by_media_record(self):
         source = self.root.parent / "input.FLAC"

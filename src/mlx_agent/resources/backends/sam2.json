@@ -1,7 +1,7 @@
 {
   "schema": "backend/1",
   "id": "sam2",
-  "version": "5.18.0",
+  "version": "5.25.0",
   "builtin": false,
   "package": "transformers",
   "lock": "sam2.lock",

@@ -15,7 +15,7 @@ else:
     from _vision_cache import MAX_BYTES, MAX_ENTRIES
 
 VERSIONS = {"mlx": "0.32.4", "mlx-metal": "0.32.4", "mlx-lm": "0.32.2", "mlx-vlm": "0.8.0",
-            "numpy": "2.5.3", "transformers": "5.18.0"}
+            "numpy": "2.5.3", "transformers": "5.25.0"}
 UPSTREAM_SOURCES = {
     "server/generation.py": "b081479dff45da6bb36d7b3c07c15acf43f2f1fbbf76010c962d83f19381a740",
     "models/qwen3_vl/qwen3_vl.py": "40f3550f88a81090c29345c201b0c9cfc2c6e328b711f98fd496e3fe67389d66",

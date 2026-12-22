@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mlx_agent import model_serving
+from mlx_agent.serving_access import create_access_key
 from mlx_agent.cli import _run_serve, build_parser
 from mlx_agent.serve import (
     SERVE_RECEIPT_KIND,
@@ -36,10 +37,8 @@ def _make_model_dir(parent, name="model"):
     return model
 
 
-def _write_key_file(parent, name, secret):
-    path = parent / name
-    path.write_text(secret + "\n")
-    path.chmod(0o600)
+def _new_key_file(path):
+    create_access_key(path)
     return path
 
 
@@ -134,8 +133,8 @@ class ServeEnsureTests(unittest.TestCase):
         self.assertEqual(spawned, [])
 
     def test_never_reuse_mismatched_api_key_sha256(self):
-        key_a = _write_key_file(self.root, "key-a.txt", "a" * 40)
-        key_b = _write_key_file(self.root, "key-b.txt", "b" * 40)
+        key_a = _new_key_file(self.root / "key-a.txt")
+        key_b = _new_key_file(self.root / "key-b.txt")
         plan_a = plan_start(
             None, "mlx_lm", RECIPES, path=str(self.model), port=8141,
             jit=True, receipts_dir=str(self.receipts_dir), api_key_file=str(key_a),
@@ -489,8 +488,8 @@ class ServeEnsureTests(unittest.TestCase):
         self.assertEqual(json.loads(buf.getvalue())["error"]["code"], "invalid_arguments")
 
     def test_follower_refuses_when_launching_leader_finishes_with_different_api_key(self):
-        key_a = _write_key_file(self.root, "flight-key-a.txt", "c" * 40)
-        key_b = _write_key_file(self.root, "flight-key-b.txt", "d" * 40)
+        key_a = _new_key_file(self.root / "flight-key-a.txt")
+        key_b = _new_key_file(self.root / "flight-key-b.txt")
         plan_a = plan_start(
             None, "mlx_lm", RECIPES, path=str(self.model), port=8195,
             jit=True, receipts_dir=str(self.receipts_dir), api_key_file=str(key_a),

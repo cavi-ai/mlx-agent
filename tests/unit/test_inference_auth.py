@@ -15,6 +15,7 @@ import unittest
 from mlx_agent.inference_auth import AuthenticatedASGI, authorized_headers, key_file_digest, validate_digest, configuration_digest
 from mlx_agent.serve import ServeError, load_recipes, plan_start
 from mlx_agent.protected_worker import command, WORKER_DIGEST
+from mlx_agent.serving_access import create_access_key, read_access_key
 
 
 class InferenceAuthenticationTests(unittest.TestCase):
@@ -39,6 +40,19 @@ class InferenceAuthenticationTests(unittest.TestCase):
         for invalid in ('', 'plaintext-key', 'A' * 64, None):
             with self.assertRaises(ValueError): validate_digest(invalid)
 
+    def test_header_verification_uses_the_serving_key_format(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'router.key'
+            digest = create_access_key(path)
+            value, _ = read_access_key(path)
+        for name, prefix in [('Authorization', 'Bearer '), ('x-api-key', '')]:
+            headers = Message()
+            headers[name] = prefix + value
+            self.assertTrue(authorized_headers(headers, digest))
+            for invalid in (value[:31], value + ' ', value + '/', value * 6, value + '☃'):
+                headers.replace_header(name, prefix + invalid)
+                self.assertFalse(authorized_headers(headers, hashlib.sha256(invalid.encode()).hexdigest()))
+
     def test_private_key_file_is_bounded_and_never_follows_a_link(self):
         with tempfile.TemporaryDirectory() as folder:
             key = Path(folder) / 'key'
@@ -52,6 +66,22 @@ class InferenceAuthenticationTests(unittest.TestCase):
             with self.assertRaises(ValueError): key_file_digest(key)
             key.write_text('short')
             with self.assertRaises(ValueError): key_file_digest(key)
+
+    def test_websocket_requires_one_token_and_strips_it_before_dispatch(self):
+        calls, sent = [], []
+        async def app(scope, receive, send):
+            calls.append(scope['headers'])
+        async def send(message):
+            sent.append(message)
+        value = self.auth_probe.encode()
+        protected = AuthenticatedASGI(app, hashlib.sha256(value).hexdigest())
+        field = (b'X-Api-Key', value)
+        for extra in (field, (b'Authorization', b'Bearer ' + value), (b'x-api-key', b'')):
+            asyncio.run(protected({'type': 'websocket', 'headers': [extra, field]}, None, send))
+        self.assertEqual([message['code'] for message in sent], [4401] * 3)
+        other = (b'origin', b'https://example.test')
+        asyncio.run(protected({'type': 'websocket', 'headers': [field, other]}, None, send))
+        self.assertEqual(calls, [[other]])
 
     def test_asgi_authentication_precedes_application_and_covers_websockets(self):
         calls, sent = [], []

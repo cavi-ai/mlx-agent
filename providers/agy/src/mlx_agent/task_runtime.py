@@ -157,33 +157,38 @@ def verify_task_model(identifier, state_dir=None):
             "model_fingerprint": record["identity"]["model_fingerprint"], "matches": True}
 
 
-def task_result(identifier, state_dir=None):
+def task_result(identifier, state_dir=None, *, include_large=False):
     store = TaskStore(state_dir)
     record = task_status(identifier, state_dir)
     if record["state"] != "succeeded":
         raise TaskError("task_not_succeeded", "This task has no successful result.", "Inspect its status and error before retrying.")
+    identifier = record["id"]
     from .task_storage import expiry_status
     expiry = expiry_status(store, identifier)
     if expiry:
         raise TaskError("artifacts_" + ("expired" if expiry == "expired" else "expiring"),
                         "The task's media artifacts have been " + ("expired." if expiry == "expired" else "selected for expiration."))
-    path = store.artifact_path(identifier, "result.json")
     reference = record["result"]
+    kind = task_kinds.get(record["kind"])
+    media = kind.input_media or kind.output or record["schema"] == "task-run/3"
+    inline = include_large or reference["bytes"] <= 8192
+    payload = bytearray() if inline or media else None
     try:
         digest = hashlib.sha256()
         size = 0
-        with path.open("rb") as source:
+        with store.open_artifact(identifier, "result.json") as (path, source):
             for chunk in iter(lambda: source.read(65536), b""):
                 size += len(chunk)
+                if size > reference["bytes"]:
+                    raise TaskError("result_changed", "The saved task result changed.")
                 digest.update(chunk)
+                if payload is not None:
+                    payload.extend(chunk)
         if str(path) != reference.get("path") or size != reference.get("bytes") or digest.hexdigest() != reference.get("sha256"):
             raise TaskError("result_changed", "The saved task result changed.")
-        inline = size <= 8192
-        result = json.loads(path.read_bytes()) if inline else None
-        kind = task_kinds.get(record["kind"])
-        if kind.input_media or kind.output or record["schema"] == "task-run/3":
+        result = json.loads(payload) if payload is not None else None
+        if media:
             # The result names its media artifacts; each one is checked against the task directory.
-            result = result if result is not None else json.loads(path.read_bytes())
             if not isinstance(result, dict):
                 raise TaskError("result_changed", "The task result is not a JSON object.")
             if record["schema"] == "task-run/3":

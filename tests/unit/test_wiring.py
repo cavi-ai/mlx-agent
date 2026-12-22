@@ -9,6 +9,7 @@ from unittest.mock import patch
 from mlx_agent.wiring import (
     ConfigAdapter,
     _SameLoopbackOriginRedirect,
+    contains_resolved_secrets,
     redact_secrets,
     validate_health_endpoint,
 )
@@ -46,6 +47,18 @@ class WireRenderingTests(unittest.TestCase):
         self.assertNotIn("user:pass", redacted)
         self.assertNotIn("fragment-secret", redacted)
         self.assertIn('"safe": "ok"', redacted)
+
+    def test_quoted_assignments_redact_the_whole_value(self):
+        for quote in ("'", '"'):
+            with self.subTest(quote=quote):
+                value = quote + "first " + "\\" + quote + "second, third" + quote
+                text = "auth: " + value + " keep=yes"
+                self.assertTrue(contains_resolved_secrets(text))
+                self.assertEqual(redact_secrets(text), "auth: <redacted> keep=yes")
+                self.assertEqual(redact_secrets("auth: " + quote + "first second"), "auth: <redacted>")
+                self.assertEqual(redact_secrets("auth: " + quote + "<redacted> suffix" + quote),
+                                 "auth: <redacted>")
+                self.assertFalse(contains_resolved_secrets("auth: " + quote + "$ROUTE_KEY" + quote))
 
     def test_redaction_removes_scheme_tokens_and_prefixed_tokens(self):
         tokens = ("sk-live-abc123def456ghi789", "hf_" + "a" * 34, "ghp_" + "b" * 36,

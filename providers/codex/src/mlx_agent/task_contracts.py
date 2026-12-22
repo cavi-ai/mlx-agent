@@ -36,11 +36,14 @@ def encoded(value):
 
 def task_id(value):
     try:
-        if not isinstance(value, str) or str(UUID(value)) != value:
+        if not isinstance(value, str):
+            raise ValueError()
+        canonical = str(UUID(value))
+        if canonical != value:
             raise ValueError()
     except ValueError as error:
         raise TaskError("invalid_task_id", "Pass a canonical task UUID.") from error
-    return value
+    return canonical
 
 
 def validate_request(value):

@@ -6,7 +6,7 @@ import os
 import sqlite3
 import stat
 import sys
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -31,7 +31,10 @@ def ensure_private(path, directory=True):
     for item in (path, *path.parents):
         if item.is_symlink():
             raise TaskError("unsafe_task_storage", "Task storage cannot traverse symbolic links.")
-    info = path.stat()
+    _require_private(path.lstat(), directory)
+
+
+def _require_private(info, directory):
     expected_type = stat.S_ISDIR if directory else stat.S_ISREG
     if not expected_type(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise TaskError("unsafe_task_storage", "Task storage must be private and owned by the current user.")
@@ -339,8 +342,9 @@ class TaskStore:
         return record
 
     def artifact_path(self, identifier, name):
-        task_id(identifier)
-        if not isinstance(name, str) or not name or name.startswith(".") or Path(name).name != name or "/" in name or "\\" in name:
+        identifier = task_id(identifier)
+        if (not isinstance(name, str) or not name or name.startswith(".")
+                or "\0" in name or Path(name).name != name or "/" in name or "\\" in name):
             raise TaskError("invalid_artifact", "Artifact names must be plain file names.")
         try:
             for directory in (self.root, self.root / "artifacts", self.root / "artifacts" / identifier):
@@ -353,6 +357,21 @@ class TaskStore:
             return path
         except OSError as error:
             raise TaskError("task_storage_failed", "Cannot access the task artifact directory.") from error
+
+    @contextmanager
+    def open_artifact(self, identifier, name):
+        """Pin the private directory chain and check the file we actually read."""
+        path = self.artifact_path(identifier, name)
+        with ExitStack() as stack:
+            parent = None
+            for component in (self.root, "artifacts", path.parent.name):
+                parent = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, parent)
+                _require_private(os.fstat(parent), directory=True)
+            descriptor = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+            with os.fdopen(descriptor, "rb") as stream:
+                _require_private(os.fstat(stream.fileno()), directory=False)
+                yield path, stream
 
     def _write_artifact(self, identifier, name, value):
         target = self.artifact_path(identifier, name)
@@ -578,10 +597,9 @@ class TaskStore:
         if (path.parent.name != identifier or path.parent.parent != self.root / "artifacts"
                 or path.name not in names):
             raise TaskError(code + "_changed", "The task artifact is outside its owned directory.")
-        owned = self.artifact_path(identifier, path.name)
         digest, size = hashlib.sha256(), 0
         try:
-            with owned.open("rb") as stream:
+            with self.open_artifact(identifier, path.name) as (owned, stream):
                 for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(chunk)
                     size += len(chunk)
@@ -632,10 +650,10 @@ class TaskStore:
         if record["kind"] == "coding_capture":
             raise TaskError("capture_storage_required", "Read capture requests through their bounded owned volume.")
         try:
-            path = self.artifact_path(identifier, "request.json")
-            if path.stat().st_size > MAX_REQUEST_BYTES:
+            with self.open_artifact(record["id"], "request.json") as (_, source):
+                raw = source.read(MAX_REQUEST_BYTES + 1)
+            if len(raw) > MAX_REQUEST_BYTES:
                 raise TaskError("request_changed", "The saved request exceeds its size limit.")
-            raw = path.read_bytes()
             if hashlib.sha256(raw).hexdigest() != record["request"].get("sha256"):
                 raise TaskError("request_changed", "The accepted request snapshot changed.")
             return validate_request(json.loads(raw))

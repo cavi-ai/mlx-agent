@@ -14,6 +14,6 @@ Pillow>=10.3.0
 mlx-vlm
 rich>=14.2.0
 librosa>=0.10.0
-imageio>=2.37.2
+imageio>=2.38.2
 imageio-ffmpeg>=0.6.0
 ftfy

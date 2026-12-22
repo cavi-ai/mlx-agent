@@ -42,6 +42,20 @@ class _Measurement:
 
 
 class BenchCliTests(unittest.TestCase):
+    def test_key_is_bound_to_an_explicit_loopback_origin(self):
+        from mlx_agent.serving_access import create_access_key
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "key"
+            create_access_key(path)
+            for origin in (None, "https://example.org", "http://127.0.0.1:9999/path"):
+                with self.assertRaises(ValueError):
+                    cli._bench_runtime_client("mlx_lm", origin, api_key_file=path)
+            client = cli._bench_runtime_client("mlx_lm", "http://127.0.0.1:9999", api_key_file=path)
+            self.assertNotIn(path.read_text().strip(), repr(client))
+            path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                cli._bench_runtime_client("mlx_lm", "http://127.0.0.1:9999", api_key_file=path)
+
     def test_mlx_lm_default_measures_only_the_selected_repo(self):
         primary = "mlx-community/Qwen3-0.6B-4bit"
         for args, selected in (([], primary), (["--repo", "org/other"], "org/other")):

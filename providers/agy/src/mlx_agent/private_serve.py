@@ -287,7 +287,9 @@ def _install_private_fast_paths(server, *, system_prefix_only=False):
     except ImportError:
         BPEStreamingDetokenizer = None
 
-    if BPEStreamingDetokenizer is not None and callable(getattr(BPEStreamingDetokenizer, "__init__", None)):
+    # Only the original BPE layout can reconstruct a decoder from this pair.
+    # Newer MLX-LM releases own their byte decoder and per-stream state.
+    if callable(getattr(BPEStreamingDetokenizer, "make_byte_decoder", None)):
         bpe_cls = BPEStreamingDetokenizer
         orig_bpe_init = bpe_cls.__init__
         tokenmap_cache = weakref.WeakKeyDictionary()
@@ -300,6 +302,8 @@ def _install_private_fast_paths(server, *, system_prefix_only=False):
                 entry = None
             if entry is None:
                 orig_bpe_init(self, tokenizer)
+                if not hasattr(self, "clean_spaces") or not hasattr(self, "tokenmap"):
+                    return
                 try:
                     tokenmap_cache[tokenizer] = (self.clean_spaces, self.tokenmap)
                 except TypeError:

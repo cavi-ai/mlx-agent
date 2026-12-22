@@ -57,6 +57,72 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         self.wfile.write(value)
 
 
+class RouteContractTests(unittest.TestCase):
+    def test_routed_embedding_payload_fits_worker_body_limit(self):
+        from mlx_agent.front_door import TASKS_PATH, _worker_payload
+        from mlx_agent.task_serving import submission_request
+
+        route = {'path': '/models/Embed-4B', 'task_kinds': ['embedding']}
+        worker_body = {'kind': 'embedding', 'parameters': {'input': ['文' * 32768] * 6}}
+        original = dict(worker_body, model='Embed-4B')
+        raw = json.dumps(original, ensure_ascii=False).encode()
+        routed = _worker_payload(TASKS_PATH, original, raw, 'Embed-4B', route)
+        self.assertLessEqual(len(raw), 1024 * 1024)
+        self.assertLessEqual(len(routed), 1024 * 1024)
+        self.assertEqual(json.loads(routed), worker_body)
+        submission_request(json.loads(routed), dict(route, local_path=route['path']))
+
+    def test_task_selection_matches_the_worker_contract(self):
+        from mlx_agent.front_door import TASKS_PATH, _worker_payload
+        from mlx_agent.task_serving import submission_request
+        from mlx_agent.jit_serve import GatewayError
+
+        route = {'path': '/models/Embed-4B', 'task_kinds': ['embedding']}
+        config = dict(route, local_path=route['path'])
+        body = {'kind': 'embedding', 'parameters': {'input': ['hello']}}
+        direct = submission_request(body, config)
+        for selector in ({}, {'model': 'Embed-4B'}, {'role': 'search'}, {'model': 'auto'}):
+            original = dict(body, **selector)
+            raw = json.dumps(original).encode()
+            routed = _worker_payload(TASKS_PATH, original, raw, 'Embed-4B', route)
+            self.assertEqual(submission_request(json.loads(routed), config), direct)
+            self.assertEqual(json.loads(raw), original)
+        alias = {'task_kind': 'embedding', 'parameters': body['parameters']}
+        self.assertEqual(json.loads(_worker_payload(TASKS_PATH, alias, b'', 'Embed-4B', route)), body)
+        for bad in (dict(body, extra=True), dict(body, task_kind='other'), {'kind': 'embedding'}):
+            with self.assertRaises(GatewayError):
+                _worker_payload(TASKS_PATH, bad, b'', 'Embed-4B', route)
+
+    def test_roles_are_router_only_but_message_roles_survive(self):
+        from mlx_agent.front_door import _worker_payload
+        messages = [{'role': 'user', 'content': 'one'}]
+        body = {'role': 'assistant', 'messages': messages}
+        for path in ('/v1/messages', '/v1/responses', '/v1/chat/completions', '/v1/embeddings'):
+            routed = _worker_payload(path, body, b'', 'Chat', {'path': '/models/Chat'})
+            self.assertEqual(json.loads(routed), {'model': '/models/Chat', 'messages': messages})
+
+    def test_roles_resolve_once_per_fleet_read(self):
+        from mlx_agent.front_door import _load_role_aliases, _roles_for_entry
+        with tempfile.TemporaryDirectory() as root:
+            fleet = Path(root) / 'fleet.json'
+            slots = []
+            for index in range(32):
+                path = Path(root) / str(index)
+                path.mkdir()
+                slots.append({'enabled': True, 'role': str(index), 'modelPath': str(path)})
+            fleet.write_text(json.dumps({'slots': slots}))
+            roles = _load_role_aliases(fleet)
+            for slot in slots:
+                self.assertEqual(_roles_for_entry({'path': slot['modelPath']}, roles), [slot['role']])
+
+    def test_status_headers_are_filtered_and_unique(self):
+        from mlx_agent.front_door import _response_headers
+        fields = [('X-MLX-Queue-Position', '3'), ('x-mlx-queue-position', '5'),
+                  ('X-MLX-Estimated-Wait-Ms', '250'), ('X-MLX-Active-Requests', '2'),
+                  ('Set-Cookie', 'ignored'), ('Retry-After', '1\r\n')]
+        self.assertEqual(list(_response_headers(fields)), [fields[0], fields[2], fields[3]])
+
+
 class RefreshRecoveryTests(unittest.TestCase):
     def test_worker_start_failure_recovers_and_respects_cache_expiry(self):
         import time
@@ -70,6 +136,7 @@ class RefreshRecoveryTests(unittest.TestCase):
         front.digest = DIGEST
         front.discover = lambda: {"services": []}
         front.table = {"cached": {}}
+        front.task_workers = ()
         front.loaded_at = front.attempted_at = time.monotonic() - REFRESH_SECONDS - 1
         front.refreshing = front.degraded = False
         with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
@@ -139,14 +206,50 @@ class FrontDoorTests(unittest.TestCase):
         self.assertEqual([model['id'] for model in models], ['Chat-9B-4bit', 'Embed-4B'])
         self.assertEqual(models[1]['task_kinds'], ['embedding'])
 
+    def test_unverified_task_owner_is_not_a_definitive_miss(self):
+        task = '/v1/tasks/40c93dd2-4aa5-4037-829c-9fb698410a20'
+        self.assertEqual(self.request('GET', task)[0], 503)
+        self.assertEqual(self.request('POST', task + '/cancel', {})[0], 503)
+        self.assertEqual(self.forwarded(), 0)
+
+    def test_ambiguous_model_keeps_both_task_workers_in_the_lookup(self):
+        worker = self.services[1]
+        twin = dict(worker, path='/other/Embed-4B', port=self.upstreams['decide'].server_port)
+        self.services.append(twin)
+
+        status, _ = self.request('GET', '/v1/tasks/unknown')
+        self.assertEqual(status, 503)
+        table, workers, _ = self.server.route_snapshot()
+        self.assertIsNone(table['Embed-4B'])
+        self.assertEqual(workers, (worker, twin))
+
+    def test_task_lookup_uses_discovery_completeness_from_the_table_it_searched(self):
+        from collections import deque
+        from unittest.mock import patch
+
+        chat = self.services[0]
+        discoveries = deque([{'services': [chat], 'errors': ['unavailable registry']},
+                             {'services': [chat], 'errors': []}])
+        self.server.discover = discoveries.popleft
+        self.server.routes(wait=True)
+
+        def finish_refresh_during_verification(candidates, deadline):
+            self.server._refresh_routes()
+            return []
+
+        with patch('mlx_agent.serve.verify_routing_receipts', finish_refresh_during_verification):
+            self.assertEqual(self.request('GET', '/v1/tasks/unknown')[0], 503)
+        self.assertEqual(self.request('GET', '/v1/tasks/unknown')[0], 404)
+
     def test_task_kind_fallback_does_not_replace_an_explicit_model(self):
         status, raw = self.request('POST', '/v1/tasks', {'model': 'Missing-4B', 'kind': 'embedding'})
         self.assertEqual(status, 404, raw)
         self.assertEqual(self.forwarded(), 0)
 
-        status, raw = self.request('POST', '/v1/tasks', {'model': 'auto', 'kind': 'embedding'})
+        body = {'kind': 'embedding', 'parameters': {'input': ['hello']}}
+        status, raw = self.request('POST', '/v1/tasks', dict(body, model='auto'))
         self.assertEqual(status, 200, raw)
-        self.assertEqual(json.loads(self.upstreams['embed'].seen[0]['body'])['model'], '/models/Embed-4B')
+        self.assertEqual(json.loads(self.upstreams['embed'].seen[0]['body']), body)
         self.assertNotIn(b'/models/', raw)
 
     def test_routes_by_model_and_forwards_the_client_credential_to_the_route_port(self):

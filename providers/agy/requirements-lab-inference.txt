@@ -1,7 +1,6 @@
--r src/mlx_agent/resources/requirements-lab-common.txt
+-r requirements-lab.txt
 accelerate==1.15.0
 diffusers==0.42.1
-huggingface-hub==2.4.0
 peft==0.21.2
 protobuf==7.36.2
 safetensors==0.8.0

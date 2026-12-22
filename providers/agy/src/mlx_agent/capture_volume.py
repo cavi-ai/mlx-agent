@@ -160,6 +160,13 @@ def _detach(root, expected):
     except TaskError as error:
         raise TaskError("capture_volume_unresolved", "The owned capture mount could not be detached.",
                         "Keep its ownership metadata and retry recovery; do not force-detach another volume.") from error
+    # hdiutil can return while its listing still contains the unmounting image.
+    for delay in (*LISTING_DELAYS, 1.6, 3.2):
+        time.sleep(delay)
+        if _listing(root) is None:
+            return
+    raise TaskError("capture_volume_unresolved", "The detached capture image is still listed.",
+                    "Keep its ownership metadata and retry recovery; do not force-detach another volume.")
 
 
 @contextmanager

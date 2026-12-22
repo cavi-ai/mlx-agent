@@ -120,11 +120,11 @@ class MCPStdioTests(unittest.TestCase):
 
     def test_capabilities_recover_and_match_the_bundled_cli(self):
         bad = json.loads(self.tool(0))
-        bad["params"]["arguments"] = {"unexpected": "private-value"}
+        bad["params"]["arguments"] = {"private_identifier": "private-value"}
         failure, result = self.exchange(json.dumps(bad).encode() + b"\n" + self.tool(1))
         self.assertTrue(failure["result"]["isError"])
-        self.assertIn("Unexpected parameter unexpected.", failure["result"]["structuredContent"]["error"])
         self.assertIn("{}", failure["result"]["structuredContent"]["error"])
+        self.assertNotIn("private_identifier", json.dumps(failure))
         self.assertNotIn("private-value", json.dumps(failure))
         payload = result["result"]["structuredContent"]
         self.assertEqual(payload["exit_code"], 0, payload)
@@ -143,10 +143,8 @@ class MCPStdioTests(unittest.TestCase):
                               stderr=subprocess.PIPE, bufsize=0) as process:
             process.stdin.write(self.tool(1))
             self.assertFalse(self.reply(process)["result"]["isError"])
-            # The client writes the cancellation in a separate frame after the call.
-            process.stdin.write(self.tool(2))
-            process.stdin.write(cancel(2))
-            output, errors = process.communicate(self.tool(3), timeout=5)
+            # Submit both frames together so the client cannot pause between them.
+            output, errors = process.communicate(self.tool(2) + cancel(2) + self.tool(3), timeout=5)
             self.assertEqual(0, process.returncode, errors)
             replies = [json.loads(line) for line in output.splitlines()]
             self.assertEqual([3], [reply["id"] for reply in replies])

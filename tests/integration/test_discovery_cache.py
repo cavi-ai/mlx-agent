@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from mlx_agent.contextfit import extract_architecture
 from mlx_agent.discovery import DiscoveryRequest, DiscoveryService
 from mlx_agent.host import HostInventory
 
@@ -22,6 +23,17 @@ class CountingHub:
 
 
 class DiscoveryCacheTests(unittest.TestCase):
+    def test_non_object_cache_root_is_a_miss_and_refresh_repairs_it(self):
+        request = DiscoveryRequest(role="coding")
+        service = self._service()
+        path = service._cache_path(request)
+        for value in ([], None, 1, "text"):
+            path.write_text(json.dumps(value))
+            offline = service.discover(DiscoveryRequest(role="coding", offline=True)).to_dict()
+            self.assertEqual(offline["error"]["code"], "offline_cache_missing")
+            self.assertEqual(service.discover(request).to_dict()["status"], "ok")
+            self.assertIsInstance(json.loads(path.read_text()), dict)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -30,6 +42,25 @@ class DiscoveryCacheTests(unittest.TestCase):
 
     def _service(self, hub=None):
         return DiscoveryService(host=self.host, huggingface=hub or self.hub, state_dir=self.directory.name)
+
+    def test_context_fit_preserves_large_model_limits_and_exact_byte_boundaries(self):
+        for limit, budget, tokens, weights, expected in (
+            (2_097_152, 32, 32_768, 12_847_475_712, True),
+            (4_096, 16.06, 1_024, 12_847_475_712, True),
+            (4_096, 16.06, 1_024, 12_847_475_713, False),
+        ):
+            with self.subTest(limit=limit, budget=budget, weights=weights):
+                architecture = extract_architecture({
+                    "num_hidden_layers": 1, "num_key_value_heads": 1,
+                    "head_dim": 128, "max_position_embeddings": limit,
+                })
+                enrichment = dict(self.hub.inspect_model(None), architecture=architecture, weight_bytes=weights)
+                request = DiscoveryRequest(role="coding", memory_gb=budget, context_tokens=tokens, refresh=True)
+                with patch.object(self.hub, "inspect_model", return_value=enrichment):
+                    data = self._service().discover(request).to_dict()["data"]
+                self.assertEqual(bool(data["roles"].get("coding")), expected)
+                if expected:
+                    self.assertIs(data["roles"]["coding"][0]["fits"], True)
 
     def test_fresh_cache_is_reused_and_refresh_bypasses_it(self):
         request = DiscoveryRequest(role="coding")

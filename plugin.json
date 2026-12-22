@@ -572,6 +572,13 @@
               "required": false
             },
             {
+              "name": "api_key_file",
+              "flag": "--api-key-file",
+              "kind": "option",
+              "type": "string",
+              "required": false
+            },
+            {
               "name": "workload",
               "flag": "--workload",
               "kind": "option",

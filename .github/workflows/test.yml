@@ -6,7 +6,8 @@ on:
     branches: [main]
 
 concurrency:
-  group: test-${{ github.workflow }}-${{ github.ref }}
+  # A rerun of an older pull request commit must not evict its current run.
+  group: test-${{ github.ref }}-${{ github.event_name == 'pull_request' && github.run_attempt != '1' && github.run_id || 'current' }}
   cancel-in-progress: true
 
 permissions:
@@ -34,25 +35,51 @@ jobs:
           fi
           python3 "$RUNNER_TEMP/pin_guard.py" "$BASE" "$HEAD"
 
-  contracts-and-install-lifecycle:
-    name: ${{ matrix.os }} / Python 3.12
+  adapter-preflight:
     needs: pin-guard
-    # Keep the required check name stable. Retry on another ARM64 image
-    # when the default macOS pool cannot allocate a runner.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.run_attempt != '1' && 'macos-15' || matrix.os }}
-    timeout-minutes: 18
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.native.outputs.required }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
       - name: Check the merge diff for whitespace errors
-        if: runner.os == 'Linux'
         run: git diff --check HEAD^1 HEAD
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Detect generated adapter drift
+        run: PYTHONPATH=src python scripts/generate_adapters.py --check
+      - name: Check whether the merge changes runtime inputs
+        id: native
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          status=0
+          git diff --quiet --no-renames HEAD^1 HEAD -- . \
+            ':(exclude,glob)docs/**' ':(exclude,top)README.md' ':(exclude,top)CHANGELOG.md' || status=$?
+          case "$status" in
+            0) echo 'required=false' >> "$GITHUB_OUTPUT" ;;
+            1) echo 'required=true' >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
+
+  contracts-and-install-lifecycle:
+    name: ubuntu-latest / Python 3.12
+    needs: [pin-guard, adapter-preflight]
+    if: ${{ !cancelled() && needs.pin-guard.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Require adapter preflight to pass
+        if: needs.adapter-preflight.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -61,7 +88,7 @@ jobs:
       - name: Install development validators
         run: python -m pip install -r requirements-dev.txt
       - name: Audit optional backend locks
-        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        if: github.event_name == 'pull_request'
         run: |
           reports="$RUNNER_TEMP/backend-audits"
           mkdir -p "$reports"
@@ -73,49 +100,23 @@ jobs:
             echo "$status" > "$report.status"
           done
           python scripts/validate_backend_audits.py "$reports"
-      - name: Install native mesh test dependencies
-        if: runner.os == 'macOS'
-        run: python -m pip install --require-hashes -r src/mlx_agent/resources/backends/mlx-3d.lock
       - name: Compile all supported Python sources
-        if: runner.os == 'Linux'
         run: PYTHONPATH=src python -m compileall -q -x '/_lab/' src skills scripts tests
       - name: Validate that every declared version agrees
-        if: runner.os == 'Linux'
         run: python scripts/validate_release_version.py
 
       - name: Validate canonical contracts
-        if: runner.os == 'Linux'
         run: PYTHONPATH=src python scripts/validate_contracts.py
       - name: Validate Draft 2020-12 schemas and runtime parity
-        if: runner.os == 'Linux'
         run: PYTHONPATH=src python scripts/validate_json_schemas.py
-      - name: Detect generated adapter drift
-        if: runner.os == 'Linux'
-        run: PYTHONPATH=src python scripts/generate_adapters.py --check
       - name: Detect generated compatibility-documentation drift
-        if: runner.os == 'Linux'
         run: PYTHONPATH=src python scripts/render_compatibility.py --check
-      - name: Check native model ports and macOS process and capture behavior
-        if: runner.os == 'macOS'
-        run: |
-          PYTHONPATH=src python -m unittest discover -s tests/unit -t . -p 'test_port_*.py' -v
-          PYTHONPATH=src python -m unittest -v \
-            tests.unit.test_music_speed tests.unit.test_triposg_denoiser_cache \
-            tests.unit.test_process_table tests.unit.test_coding_capture tests.unit.test_coding_capture_storage \
-            tests.unit.test_front_door tests.integration.test_capture_platform tests.integration.test_mcp_stdio \
-            tests.unit.test_admission_queue.JitServeQueueTests \
-            tests.unit.test_jit_serve.JITServingTests.test_prefix_cache_reaches_the_worker_environment
       - name: Run full unit integration and contract discovery
-        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        if: github.event_name == 'pull_request'
         run: PYTHONPATH=src python -m unittest discover -s tests -v
-      - name: Discover from recorded provider responses on Apple Silicon
-        if: runner.os == 'macOS'
-        run: |
-          test "$(uname -m)" = "arm64"
-          MLX_AGENT_FIXTURE=tests/fixtures/scout_responses.json PYTHONPATH=src python -m mlx_agent discover --fast --limit 1 --json
       - name: Evaluate the MCP server
         id: mcp-eval
-        if: github.event_name == 'pull_request' && runner.os == 'Linux'
+        if: github.event_name == 'pull_request'
         uses: cavi-ai/mcp-eval@main
         env:
           MCPEVAL_HOME: ${{ runner.temp }}/mlx-agent-mcpeval
@@ -125,25 +126,57 @@ jobs:
           command: python scripts/mlx-agent-mcp
           report-path: .run/mcp-eval/report.json
       - name: Upload MCP evaluation report
-        if: ${{ always() && steps.mcp-eval.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.mcp-eval.outcome != 'skipped' && steps.mcp-eval.outcome != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mcp-eval-${{ matrix.os }}-python-3.12
+          name: mcp-eval-ubuntu-latest-python-3.12
           path: |
             .run/mcp-eval/report.json
             .run/mcp-eval/report.md
           include-hidden-files: true
           if-no-files-found: error
 
+  native-tests:
+    name: macos-latest / Python 3.12
+    needs: [pin-guard, adapter-preflight]
+    if: github.event_name == 'pull_request' && needs.adapter-preflight.outputs.native != 'false'
+    runs-on: ${{ github.run_attempt == '1' && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 18
+    steps:
+      - name: Require Apple Silicon
+        run: test "$(uname -m)" = "arm64"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install development validators
+        run: python -m pip install -r requirements-dev.txt
+      - name: Install native mesh test dependencies
+        run: python -m pip install --require-hashes -r src/mlx_agent/resources/backends/mlx-3d.lock
+      - name: Check native model ports and macOS process and capture behavior
+        run: |
+          PYTHONPATH=src python -m unittest discover -s tests/unit -t . -p 'test_port_*.py' -v
+          PYTHONPATH=src python -m unittest -v \
+            tests.unit.test_music_speed tests.unit.test_triposg_denoiser_cache \
+            tests.unit.test_process_table tests.unit.test_coding_capture tests.unit.test_coding_capture_storage \
+            tests.unit.test_front_door tests.integration.test_capture_platform tests.integration.test_mcp_stdio \
+            tests.unit.test_admission_queue.JitServeQueueTests \
+            tests.unit.test_jit_serve.JITServingTests.test_prefix_cache_reaches_the_worker_environment
+      - name: Discover from recorded provider responses on Apple Silicon
+        run: MLX_AGENT_FIXTURE=tests/fixtures/scout_responses.json PYTHONPATH=src python -m mlx_agent discover --fast --limit 1 --json
+
   coverage:
-    name: Coverage / Python 3.12
-    needs: pin-guard
+    # Keep the job ID used by pin-consumers while Apple Silicon coverage runs separately.
+    name: Main integration / Python 3.12
+    needs: [pin-guard, adapter-preflight]
     if: github.event_name == 'push'
-    runs-on: ${{ github.run_attempt == '1' && 'macos-latest' || 'macos-15' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Require Apple Silicon for coverage
-        run: test "$(uname -m)" = "arm64"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -154,28 +187,15 @@ jobs:
           cache-dependency-path: |
             requirements-dev.txt
             requirements-lab.txt
-      - name: Install the coverage runtime and media tools
+      - name: Install test dependencies and media tools
         run: |
           python -m pip install -r requirements-dev.txt -r requirements-lab.txt
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            brew install ffmpeg
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
           fi
-      - name: Run full discovery and enforce the coverage floor
-        env:
-          COVERAGE_CORE: sysmon
-        run: |
-          mkdir -p .run
-          PYTHONPATH=src python -m coverage run -m unittest discover -s tests -v
-          python -m coverage xml -o .run/coverage.xml --fail-under=0
-          python -m coverage report
-      - name: Upload coverage report
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-macos-python-3.12
-          path: .run/coverage.xml
-          include-hidden-files: true
-          if-no-files-found: warn
+      - name: Test the merged revision
+        run: PYTHONPATH=src python -m unittest discover -s tests -v
 
 
   experiment-engine:

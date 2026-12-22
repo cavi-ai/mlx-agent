@@ -169,7 +169,9 @@ class ModelWorker:
             max_active = 1
         prefix_budget = 0
         if self.prefix_scheduling == "capacity":
-            per_token = kv_bytes_per_token(model_architecture(config["local_path"]))
+            architecture = model_architecture(config["local_path"])
+            # Exact prefix snapshots currently admit only plain KV layers.
+            per_token = None if architecture and architecture.get("recurrent_layers") else kv_bytes_per_token(architecture)
             if per_token:
                 # Approximate serialized bytes at four bytes per token. This is only
                 # a scheduling hint. The worker checks actual tokens and KV sizes.
@@ -184,21 +186,7 @@ class ModelWorker:
             prefix_budget=prefix_budget,
             estimator=self._estimate_queue_wait_ms,
         )
-        defaults = config.get('request_defaults', {})
-        allowed_defaults = {
-            'system_prompt', 'temperature', 'top_p', 'top_k', 'min_p',
-            'repetition_penalty', 'presence_penalty', 'frequency_penalty', 'seed',
-        }
-        if not isinstance(defaults, dict) or set(defaults) - allowed_defaults:
-            raise ValueError('Invalid request defaults.')
-        self.request_defaults = inference_defaults.validate(
-            defaults.get('system_prompt'), defaults.get('temperature'), defaults.get('top_p'),
-            top_k=defaults.get('top_k'), min_p=defaults.get('min_p'),
-            repetition_penalty=defaults.get('repetition_penalty'),
-            presence_penalty=defaults.get('presence_penalty'),
-            frequency_penalty=defaults.get('frequency_penalty'),
-            seed=defaults.get('seed'),
-        )
+        self.request_defaults = inference_defaults.from_config(config.get('request_defaults', {}))
         # Cold and resident memory admission decide whether this model runs beside others.
         self.execution = ExecutionAdmission("serve:" + config.get("model", config["local_path"]), config.get("compute_state_dir"),
             shared=True)

@@ -806,9 +806,14 @@ def backend_environment(env=None):
     return {key: env[key] for key in _ENV_ALLOWLIST if key in env}
 
 
+class LaunchError(OSError):
+    """The log or executable could not be opened before worker execution."""
+
+
 def spawn_with_env(argv, log_path, env):
-    handle = open(log_path, "ab", buffering=0)
+    handle = None
     try:
+        handle = open(log_path, "ab", buffering=0)
         process = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
@@ -817,6 +822,9 @@ def spawn_with_env(argv, log_path, env):
             start_new_session=True,
             env=env,
         )
+    except OSError as error:
+        raise LaunchError(str(error)) from error
     finally:
-        handle.close()
+        if handle is not None:
+            handle.close()
     return process.pid

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .backends import (
     backend_environment, downloads_root, load_manifests, port_downloads, port_requirements, recipe_for,
-    snapshot_files, spawn_with_env,
+    LaunchError, snapshot_files, spawn_with_env,
 )
 from .convert import _default_module_present, _write_receipt, receipts_root
 from .intake_source import parse_hf_source, validate_file, validate_revision
@@ -269,7 +269,13 @@ def _launch_fetch(plan, receipts_dir, spawn, pid_alive, module_present, now, env
         # to a potentially running worker and admit a duplicate source.
         _write_receipt(root, receipt, receipt_path.name)
         fetch_storage.register(index, plan, receipt_path)
-    receipt["pid"] = (spawn or spawn_with_env)(argv, str(log_path), backend_environment(env))
+    try:
+        receipt["pid"] = (spawn or spawn_with_env)(argv, str(log_path), backend_environment(env))
+    except LaunchError as error:
+        if index is not None:
+            receipt.update(exit_status="launch_failed", completed_at=now())
+            _write_receipt(root, receipt, receipt_path.name)
+        raise FetchError("launch_failed", str(error), "Check the runtime and log path, then review a new fetch preview.") from error
     _write_receipt(root, receipt, receipt_path.name)
     return {"status": "started", "receipt": receipt}
 
@@ -283,7 +289,10 @@ def status_fetch(receipts_dir=None, pid_alive=_pid_alive):
         if path.name.endswith(".done.json"):
             continue
         receipt = _read_json(path)
-        if not receipt or receipt.get("kind") != FETCH_RECEIPT_KIND or not isinstance(receipt.get("pid"), int):
+        if not receipt or receipt.get("kind") != FETCH_RECEIPT_KIND:
+            continue
+        failed_launch = fetch_storage.failed_launch(receipt)
+        if not failed_launch and not isinstance(receipt.get("pid"), int):
             continue
         entry = {
             "receipt": str(path), "repo": receipt.get("repo"), "revision": receipt.get("revision"),
@@ -292,10 +301,14 @@ def status_fetch(receipts_dir=None, pid_alive=_pid_alive):
             "downloads_dir": receipt.get("downloads_dir"), "downloads": receipt.get("downloads", []),
             "required_dependencies": receipt.get("required_dependencies", []),
             "state": "failed",
-            "processes_quiescent": not pid_alive(receipt["pid"]),
+            "processes_quiescent": failed_launch or not pid_alive(receipt["pid"]),
             "path": None, "log_path": receipt.get("log_path"), "started_at": receipt.get("started_at"),
             "completed_at": None,
         }
+        if failed_launch:
+            entry.update(completed_at=receipt["completed_at"], exit_status="launch_failed")
+            entries.append(entry)
+            continue
         marker = _read_json(receipt.get("marker", ""))
         if marker:
             bound = not receipt.get("fresh_destination") or all(marker.get(key) == receipt.get(key) for key in (

@@ -4,7 +4,7 @@
 # Replace only the versioned dependencies in ace-step.lock with the resolved entries,
 # retain the pinned, hashed ACE-Step source entry, then remove the temporary file.
 accelerate==1.15.0
-attrs==25.4.0
+attrs==26.1.0
 brotli==1.2.1
 certifi==2026.10.23
 cffi==2.0.0
@@ -31,7 +31,7 @@ packaging==26.0
 pillow==13.0.0
 protobuf==6.33.5
 pyparsing==3.3.2
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
 pyyaml==6.0.3
 regex==2026.1.15
 requests==2.34.2

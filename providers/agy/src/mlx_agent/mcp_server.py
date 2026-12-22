@@ -252,6 +252,18 @@ def _capabilities_definition():
     }
 
 
+def _catalog_argument_error(arguments):
+    from .wiring import contains_resolved_secrets
+    field = next(iter(arguments))
+    # Identify a short field name without reflecting values, arbitrary text or tokens.
+    label = "Unexpected parameter"
+    if (isinstance(field, str) and len(field) <= 48 and field.isascii()
+            and field.replace("-", "_").isidentifier() and not contains_resolved_secrets(field)):
+        label += " " + field
+    message = label + ". Call mlx_agent_capabilities with an empty arguments object {}."
+    return _execution_result(2, _BoundedWriter(), _BoundedWriter(), message)
+
+
 def _valid_id(value):
     return value is None or isinstance(value, str) or (
         type(value) in (int, float) and (not isinstance(value, float) or math.isfinite(value))
@@ -296,8 +308,7 @@ def handle_request(request, core=None, execute=None):
                 if not isinstance(arguments, dict):
                     raise CommandArgumentError("arguments must be an object")
                 if arguments:
-                    result = _execution_result(2, _BoundedWriter(), _BoundedWriter(),
-                                               "Call mlx_agent_capabilities with an empty arguments object {}.")
+                    result = _catalog_argument_error(arguments)
                 else:
                     result = _tool_result({"capability": "task", "arguments": "capabilities --json"},
                                           core=core, execute=execute)

@@ -47,7 +47,12 @@ class McpProtocolTests(unittest.TestCase):
         self.assertEqual(invalid, handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": [1]})["error"])
         result = _call({"x": 1}, name=mcp_server.CAPABILITIES_TOOL_NAME)["result"]
         self.assertTrue(result["isError"])
+        self.assertIn("Unexpected parameter x.", result["structuredContent"]["error"])
         self.assertIn("empty arguments object {}", result["content"][0]["text"])
+        for field in ("a" * 100, "multi\nline", "user supplied text"):
+            result = _call({field: "private"}, name=mcp_server.CAPABILITIES_TOOL_NAME)["result"]
+            self.assertEqual(result["structuredContent"]["error"].split(".")[0], "Unexpected parameter")
+            self.assertNotIn("private", result["content"][0]["text"])
         self.assertEqual(invalid, _call({}, name="shell")["error"])
 
     def test_tool_arguments_are_bounded_text(self):

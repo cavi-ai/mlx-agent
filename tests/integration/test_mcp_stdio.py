@@ -123,6 +123,7 @@ class MCPStdioTests(unittest.TestCase):
         bad["params"]["arguments"] = {"unexpected": "private-value"}
         failure, result = self.exchange(json.dumps(bad).encode() + b"\n" + self.tool(1))
         self.assertTrue(failure["result"]["isError"])
+        self.assertIn("Unexpected parameter unexpected.", failure["result"]["structuredContent"]["error"])
         self.assertIn("{}", failure["result"]["structuredContent"]["error"])
         self.assertNotIn("private-value", json.dumps(failure))
         payload = result["result"]["structuredContent"]

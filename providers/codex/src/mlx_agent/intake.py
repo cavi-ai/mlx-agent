@@ -7,6 +7,7 @@ import http.client
 import json
 import math
 import re
+import subprocess
 
 from .backends import (
     CONVERSION_BITS, choose_backend, component_matches, conversion_bits, load_manifests, load_registries, lookup,
@@ -145,6 +146,40 @@ def estimate_output_bytes(client, repo, revision, files, rule, warnings, support
             if "/" not in name and name.endswith(_SUPPORT_SUFFIXES) and name != "model.safetensors.index.json"
         )
     return {str(bits): total + support for bits, total in totals.items()}
+
+
+def _runtime_features(model_type, config, matches, registry, identity):
+    """Report static evidence only. Loader names do not prove inference."""
+    from .shared_prefix_cache import supported
+    recognized = any(hit["backend"] == "mlx-lm" for hit in matches)
+    loader = registry.get("source", "snapshot") if recognized else "unrecognized"
+    cache = "unmeasured"
+    matched = identity is not None and supported(identity)
+    if model_type == "nemotron_h" or config.get("hybrid_override_pattern") is not None:
+        cache = "incompatible_state"
+    elif recognized and identity is not None:
+        cache = "runtime_match" if matched else "incompatible_runtime"
+    template = config.get("chat_template")
+    features = {
+        "loader": loader,
+        "private_transport": "unmeasured",
+        "thinking": "template_option" if isinstance(template, str) and "enable_thinking" in template else "unmeasured",
+        "shared_prefix": cache,
+    }
+    if identity is not None:
+        features["versions"] = identity["versions"]
+        if matched and recognized:
+            features["private_transport"] = "runtime_match"
+    return features
+
+
+def _local_runtime_identity():
+    from .private_serve import runtime_python
+    from .shared_prefix_cache import identity
+    try:
+        return identity(runtime_python("mlx_lm.server"), require_supported=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def components(model_type, config, manifests, registries):
@@ -393,6 +428,16 @@ def resolve(text, revision=None, client=None, manifests=None, registries=None):
     payload["cached"] = recipe is None and snapshot_cached(
         source["repo"], _text(info.get("sha")), files["names"], prefix, payload["model_type"], manifests)
     payload["components"] = components(payload["model_type"], config, manifests, registries)
+    if payload["model_type"]:
+        registry = registries.get("mlx-lm", {})
+        tokenizer = api_config.get("tokenizer_config")
+        text_config = dict(config)
+        if isinstance(tokenizer, dict):
+            text_config.setdefault("chat_template", tokenizer.get("chat_template"))
+        matches = payload["components"][0]["matches"]
+        if any(hit["backend"] == "mlx-lm" for hit in matches) or payload["model_type"] in ("nemotron_h", "dory2"):
+            identity = _local_runtime_identity()
+            payload["mlx_lm_features"] = _runtime_features(payload["model_type"], text_config, matches, registry, identity)
     payload["task"] = classify(
         source["repo"], tags=tags, pipeline_tag=payload["pipeline_tag"],
         model_type=payload["model_type"], config_keys=tuple(config),

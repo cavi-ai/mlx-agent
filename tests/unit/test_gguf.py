@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from mlx_agent import cli, gguf
+from mlx_agent.source_evidence import conversion_fingerprint
 from mlx_agent.gguf import (
     GGUFError,
     describe_gguf,
@@ -376,6 +377,28 @@ class PairingTests(unittest.TestCase):
         paired = pair_conversions([entry], [], receipts)
         self.assertEqual(paired[0]["status"], "converted")
         self.assertEqual(paired[0]["evidence"], "receipt")
+
+    def test_repeated_monitored_conversions_pair_only_completed_outputs(self):
+        source = write_gguf(self.root / "gguf" / "beta-model-Q8_0.gguf", name="Beta Model")
+        scan_root = self.root / "scan"
+        partial = write_mlx_output(scan_root / "beta-model-partial")
+        receipts = []
+        for index, out in enumerate((self.root / "deleted", partial, self.root / "first", self.root / "second")):
+            evidence = {"schema_version": "1.1", "tool": "mlx-agent.convert", "backend": "mlx-lm", "model_type": None,
+                        "source": {"kind": "gguf", "path": str(source), "signature": file_signature(source)},
+                        "q_bits": 4, "out": str(out.resolve()), "preview_hash": "a" * 64,
+                        "launch_id": str(index) * 32, "attempt_id": None}
+            receipt = dict(evidence, out=str(out), require_completion=True, completion_observed=True,
+                           completed_at="finished", exit_status="done", exit_code=0)
+            if index >= 2:
+                write_mlx_output(out)
+                evidence["output_fingerprint"] = conversion_fingerprint(out)
+                (out / gguf.PROVENANCE_NAME).write_text(json.dumps(evidence))
+            receipts.append(receipt)
+
+        model, = inventory([source.parent], [scan_root], receipts=receipts)["models"]
+        self.assertEqual((model["status"], model["evidence"]), ("converted", "receipt"))
+        self.assertEqual(model["outputs"], [str(self.root / "first"), str(self.root / "second")])
 
     def test_non_first_shards_and_companions_are_not_pending(self):
         shard = self._entry("gamma-model-Q4_K_M-00002-of-00003.gguf", name="Gamma Model")

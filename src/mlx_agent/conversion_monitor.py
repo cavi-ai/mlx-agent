@@ -16,7 +16,7 @@ import time
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from mlx_agent.source_evidence import completed_fetch, fingerprint, read_json, safe_path
+from mlx_agent.source_evidence import completed_fetch, conversion_fingerprint, fingerprint, read_json, safe_path
 from mlx_agent.transactions import _atomic_in_directory
 
 
@@ -177,9 +177,13 @@ def run(request_path, readiness_timeout=15):
                         "model_type": plan.get("model_type"), "recipe": plan.get("recipe"),
                         "launch_id": request["launch_id"], "attempt_id": request.get("attempt_id"),
                         "preview_hash": plan["preview_hash"], "out": str(output),
-                        "output_fingerprint": fingerprint(output, exclude=("mlx-converter.json",))}
+                        "output_fingerprint": conversion_fingerprint(output)}
                     if plan.get("port_converter"):
                         evidence["port"] = plan["port_converter"]
+                    try:
+                        evidence["converter_provenance"] = read_json(output / "mlx-converter.json")
+                    except FileNotFoundError:
+                        pass
                     _atomic_in_directory(output, "mlx-converter.json", (json.dumps(evidence, sort_keys=True) + "\n").encode(), 0o600)
                 except (OSError, ValueError) as failure:
                     error = "Output provenance could not be saved: " + str(failure)

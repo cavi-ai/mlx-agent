@@ -16,7 +16,7 @@ Rules of thumb:
 
 - **Spend RAM on a bigger model at 4bit, not a smaller model at 8bit.** A 32B at 4bit (~18 GB) usually beats a 14B at 8bit (~15 GB) on hard tasks.
 - **Mixed MoE quants matter.** MoE models (e.g. Qwen3-A3B) activate few parameters per token, so at the same RAM they decode much faster than dense. On memory-bandwidth-bound Apple Silicon, active parameters set decode speed.
-- **Weights are not the whole budget.** KV cache grows linearly with context: `2 × layers × kv_heads × head_dim × context × 2 bytes` (fp16). A model that "fits" can still die at long context. `mlx-agent discover --context N` computes this for you; the candidate's `estimates.kv.max_context_tokens` is the honest ceiling.
+- **Context memory.** FP16 attention uses `2 × attention layers × KV heads × head dimension × context × 2 bytes`. For Nemotron H, `mlx-agent discover --context N` also reserves fixed recurrent state. Check `estimates.fit_basis` and `estimates.kv.max_context_tokens`. A null fit means the available evidence cannot confirm the requested context.
 - **Publisher quants beat community re-quants** for quality-sensitive roles: mlx-community and the original publisher calibrate with different data and care. When both exist, prefer the publisher or `mlx-community` (trusted), then unsloth.
 - **LoRA preserves quant.** `mlx_lm.lora` trains on the quantized base and `mlx_lm.fuse` keeps the quant, so you do not need bf16 weights to fine-tune.
 

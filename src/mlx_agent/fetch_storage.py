@@ -96,6 +96,12 @@ def _overlap(source, files, other):
     return prefix.startswith(prior) or prior.startswith(prefix) or prefix == "/" or prior == "/"
 
 
+def failed_launch(receipt):
+    return (receipt.get("kind") == "fetch" and receipt.get("fresh_destination") is True
+            and receipt.get("exit_status") == "launch_failed" and receipt.get("pid", False) is None
+            and bool(receipt.get("completed_at") and receipt.get("proof_token")))
+
+
 def inspect(plan, root):
     root = _root(root)
     source, files = identity(plan), selection(plan)
@@ -120,7 +126,8 @@ def inspect(plan, root):
         raise StorageError("storage_selection_conflict", "This primary source is already registered with a different companion or fetch selection.")
     receipt_path = safe_path(entry["receipt"])
     receipt = read_json(receipt_path)
-    if identity(receipt) != source or selection(receipt) != files:
+    if (identity(receipt) != source or selection(receipt) != files
+            or str(safe_path(receipt["local_dir"])) != entry.get("directory")):
         raise ValueError("The storage index does not match its source receipt.")
     try:
         completed_fetch(receipt_path)
@@ -128,6 +135,9 @@ def inspect(plan, root):
         destination = safe_path(receipt["local_dir"])
         marker_path = receipt_path.with_name(receipt_path.stem + ".done.json")
         if not destination.exists() and receipt.get("marker") == str(marker_path):
+            if failed_launch(receipt) and not os.path.lexists(marker_path):
+                result["local_dir"] = str(destination)
+                return result
             marker = read_json(marker_path)
             bound = ("repo", "revision", "file", "subfolder", "additional_files", "local_dir", "preview_hash", "proof_token", "started_at", "downloads_dir", "downloads")
             pid = receipt.get("pid")

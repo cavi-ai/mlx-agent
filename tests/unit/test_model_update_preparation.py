@@ -206,11 +206,15 @@ class ManagedUpdatePreparationTests(unittest.TestCase):
         with self.assertRaises(ConvertError):
             plan_gguf_convert(folder / "main.gguf", require_projector=True)
 
-    def _worker_plan(self, exit_code=0, script=None):
+    def _worker_plan(self, exit_code=0, script=None, provenance=None):
         self.sequence += 1
         out = self.root / ("output-" + str(self.sequence))
         source = self.root / "source"; source.mkdir(exist_ok=True)
-        body = script or "from pathlib import Path; import sys; p=Path(sys.argv[1]); p.mkdir(); (p/'config.json').write_text('{}'); (p/'model.safetensors').write_bytes(b'weights'); sys.exit(" + str(exit_code) + ")"
+        body = script or "from pathlib import Path; import sys; p=Path(sys.argv[1]); p.mkdir(); (p/'config.json').write_text('{}'); (p/'model.safetensors').write_bytes(b'weights'); "
+        if provenance is not None:
+            body += "(p/'mlx-converter.json').write_text(" + repr(json.dumps(provenance)) + "); "
+        if script is None:
+            body += "sys.exit(" + str(exit_code) + ")"
         return _finalize_plan({"repo": "fixture/model", "source": {"kind": "hf-cache", "repo": "fixture/model", "path": str(source)},
             "slug": "fixture-" + str(self.sequence), "q_bits": 4, "out": str(out), "argv": [sys.executable, "-c", body, str(out)], "require_completion": True})
 
@@ -243,18 +247,23 @@ class ManagedUpdatePreparationTests(unittest.TestCase):
         self.assertEqual(result_a["receipt"]["preview_hash"], first["preview_hash"])
         self.assertNotIn("attempt_id", first)
 
-    def test_legacy_completed_recipe_can_convert_again_to_a_fresh_output(self):
-        first = self._worker_plan(); first["require_completion"] = False; _finalize_plan(first)
-        result_a, worker_a = self._start_worker(first)
-        self.assertEqual(worker_a.wait(timeout=10), 0)
-        self.assertEqual(status_convert(self.root)[0]["state"], "done")
-        second = self._worker_plan(); second.update(require_completion=False, slug=first["slug"]); _finalize_plan(second)
-        result_b, worker_b = self._start_worker(second)
-        self.assertEqual(worker_b.wait(timeout=10), 0)
-        self.assertEqual(result_a["receipt"]["slug"], result_b["receipt"]["slug"])
-        self.assertEqual(status_convert(self.root)[0]["out"], second["out"])
-        self.assertTrue(Path(first["out"]).is_dir())
-        self.assertTrue(Path(second["out"]).is_dir())
+    def test_unmonitored_plan_needs_a_fresh_preview(self):
+        plan = self._worker_plan()
+        plan["require_completion"] = False
+        _finalize_plan(plan)
+        with self.assertRaises(ConvertError) as caught:
+            self._start_worker(plan)
+        self.assertEqual(caught.exception.code, "preview_stale")
+
+    def test_zero_exit_without_weights_is_failed(self):
+        plan = self._worker_plan()
+        plan["argv"] = ["/bin/mkdir", plan["out"]]
+        _finalize_plan(plan)
+        _, child = self._start_worker(plan)
+        self.assertEqual(child.wait(timeout=10), 1)
+        status, = status_convert(self.root)
+        self.assertEqual((status["state"], status["exit_code"]), ("failed", 0))
+        self.assertFalse((Path(plan["out"]) / "mlx-converter.json").exists())
 
     def _historical_queue_receipt(self, item, token):
         directory = self.root / ".mlx-agent-receipts/convert"; directory.mkdir(parents=True, exist_ok=True)
@@ -403,6 +412,19 @@ class ManagedUpdatePreparationTests(unittest.TestCase):
         self.assertEqual(marker["preview_hash"], plan["preview_hash"])
         self.assertFalse(list((self.root / ".mlx-agent-receipts/convert").glob(".monitor-*.json")))
 
+    def test_monitor_preserves_converter_provenance(self):
+        provenance = {"schema_version": "1.0", "tool": "mlx-agent.pixal3d", "q_bits": 4,
+                      "source": {"kind": "pixal3d", "pipeline": "fixture-pipeline",
+                                 "requires": {"example/dependency": "/models/dependency"},
+                                 "downloads": {"asset": "/models/asset"}}}
+        plan = self._worker_plan(provenance=provenance)
+        _, child = self._start_worker(plan)
+        self.assertEqual(child.wait(timeout=10), 0)
+        marker = json.loads((Path(plan["out"]) / "mlx-converter.json").read_text())
+        self.assertEqual(marker["converter_provenance"], provenance)
+        status, = status_convert(self.root)
+        self.assertEqual(status["state"], "done")
+
     def test_real_nonzero_worker_with_output_is_failed_not_output_exists_success(self):
         plan = self._worker_plan(exit_code=7)
         _, child = self._start_worker(plan)
@@ -516,7 +538,8 @@ class ManagedUpdatePreparationTests(unittest.TestCase):
         self.assertEqual(status["state"], "running")
         self.assertFalse(status["completion_observed"])
         release.write_text("go")
-        self.assertEqual(child.wait(timeout=10), 0)
+        self.assertEqual(child.wait(timeout=10), 1)
+        self.assertEqual(status_convert(self.root)[0]["exit_code"], 0)
 
     def test_worker_source_drift_blocks_success_provenance(self):
         source, receipt, _ = self.fetch()

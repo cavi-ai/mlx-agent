@@ -44,7 +44,7 @@ from .serve import (
 )
 from .transactions import _atomic_in_directory
 from .wiring import _MODEL
-from .source_evidence import completed_fetch, fingerprint, safe_path, read_json
+from .source_evidence import completed_fetch, conversion_fingerprint, fingerprint, safe_path, read_json
 
 
 CONVERT_RECEIPT_SCHEMA_VERSION = "1.0"
@@ -160,11 +160,8 @@ def plan_convert(repo, q_bits=4, out=None, backend=None, manifests=None, backend
             )
         hf_path = str(folder)
     flags = ["--hf-path", hf_path, "--mlx-path", str(out)]
-    if q_bits in (2, 3, 16, 32):
-        require_completion = True
     if backend in (None, "mlx-lm") and q_bits in FLOAT_BITS:
         flags += ["--dtype", "float%d" % q_bits, "--dequantize"]
-        require_completion = True
     elif q_bits != UNQUANTIZED_BITS:
         flags += ["--quantize", "--q-bits", str(q_bits)]
     plan = {
@@ -192,7 +189,7 @@ def plan_convert(repo, q_bits=4, out=None, backend=None, manifests=None, backend
             plan["quantization_advisory"] = advisory
             plan["warnings"] = [advisory["message"], advisory["recommendation"]]
         plan["argv"] = [EXECUTABLE] + flags
-        return _finish_source_plan(plan, primary, dependencies, require_completion)
+        return _finish_source_plan(plan, primary, dependencies)
     try:
         manifests = load_manifests() if manifests is None else manifests
     except BackendError as error:
@@ -228,8 +225,6 @@ def plan_convert(repo, q_bits=4, out=None, backend=None, manifests=None, backend
             "The {0} converts at {1} bits only.".format(owner, _joined(widths)),
             _bits_hint(widths),
         )
-    if q_bits == UNQUANTIZED_BITS:
-        require_completion = True
     if requantize_music and q_bits not in MUSIC_REQUANTIZE_BITS:
         raise ConvertError(
             "invalid_arguments",
@@ -275,7 +270,7 @@ def plan_convert(repo, q_bits=4, out=None, backend=None, manifests=None, backend
         plan["ports"] = ports
     if converter:
         plan["port_converter"] = converter
-    return _finish_source_plan(plan, primary, dependencies, require_completion)
+    return _finish_source_plan(plan, primary, dependencies)
 
 
 def _source_config(path):
@@ -483,7 +478,7 @@ def _source_records(fetch_receipt, dependency_fetch_receipts, selected_path=None
         raise ConvertError("source_evidence_invalid", str(error), "Download the exact immutable source and dependencies into fresh managed folders.") from error
 
 
-def _finish_source_plan(plan, primary, dependencies, require_completion):
+def _finish_source_plan(plan, primary, dependencies):
     if primary:
         plan["source"].update(origin=primary["origin"], fetch_receipt=primary["fetch_receipt"], fingerprint=primary["fingerprint"])
         if primary.get("support"):
@@ -497,8 +492,7 @@ def _finish_source_plan(plan, primary, dependencies, require_completion):
         plan["source"]["projector"] = dict(plan["projector"])
     if plan.get("recipe"):
         plan["source"]["recipe"] = dict(plan["recipe"])
-    if require_completion:
-        plan["require_completion"] = True
+    plan["require_completion"] = True
     return _finalize_plan(plan)
 
 
@@ -506,6 +500,13 @@ def _finalize_plan(plan):
     canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"))
     plan["preview_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return plan
+
+
+def _legacy_preview_hash(plan):
+    if plan["q_bits"] not in (4, 5, 6, 8):
+        return None
+    previous = {key: value for key, value in plan.items() if key not in ("preview_hash", "require_completion")}
+    return _finalize_plan(previous)["preview_hash"]
 
 
 def _joined(widths):
@@ -538,8 +539,6 @@ def plan_gguf_convert(gguf_path, q_bits=4, out=None, runner=None, describe=descr
                       dependency_fetch_receipts=None, require_completion=False):
     """Render the exact GGUF to MLX conversion plan; pure and side-effect free."""
     _validate_q_bits(q_bits, FLOAT_BITS)
-    if q_bits in (2, 3, 16, 32):
-        require_completion = True
     location = Path(str(gguf_path)).expanduser()
     if location.suffix.lower() != ".gguf":
         raise ConvertError(
@@ -652,7 +651,7 @@ def plan_gguf_convert(gguf_path, q_bits=4, out=None, runner=None, describe=descr
             raise ConvertError("source_mismatch", "The projector is outside the reviewed download file set.", "Include it with --additional-file at the same immutable revision.")
         plan["projector"]["origin"] = dict(primary["origin"], file=relative, additional_files=[])
         plan["projector"]["fetch_receipt"] = primary["fetch_receipt"]
-    return _finish_source_plan(plan, primary, dependencies, require_completion)
+    return _finish_source_plan(plan, primary, dependencies)
 
 
 def _explicit_projector(model, port, projector):
@@ -721,9 +720,10 @@ def _default_module_present(names):
 
 def start_convert(plan, receipts_dir=None, confirm=False, preview_hash=None,
                   which=None, model_present=None, spawn=None, now=_utc_now,
-                  pid_alive=None, module_present=None, wait_for_compute_lease=False, attempt_id=None):
+                  pid_alive=None, module_present=None, wait_for_compute_lease=False, attempt_id=None,
+                  pid_command=_pid_command):
     """Execute a reviewed conversion plan; the only mutating entry point."""
-    from .serve import _default_spawn, _default_which
+    from .serve import _default_which
 
     which = which or _default_which
     pid_alive = pid_alive or _pid_alive
@@ -738,12 +738,17 @@ def start_convert(plan, receipts_dir=None, confirm=False, preview_hash=None,
             "Run convert start without --confirm, inspect the plan, then pass --preview-hash.",
         )
     if preview_hash != plan["preview_hash"]:
-        raise ConvertError(
-            "preview_stale",
-            "The supplied preview hash does not match this convert plan.",
-            "Re-run convert start without --confirm and review the fresh plan.",
-        )
-    if attempt_id is not None and (not plan.get("require_completion") or not isinstance(attempt_id, str)
+        if preview_hash != _legacy_preview_hash(plan):
+            raise ConvertError(
+                "preview_stale",
+                "The supplied preview hash does not match this convert plan.",
+                "Re-run convert start without --confirm and review the fresh plan.",
+            )
+        # Retain the accepted approval in the receipt so a saved queue can recover it.
+        plan = dict(plan, preview_hash=preview_hash)
+    if plan.get("require_completion") is not True:
+        raise ConvertError("preview_stale", "This plan cannot observe completion.", "Review a new conversion preview.")
+    if attempt_id is not None and (not isinstance(attempt_id, str)
                                    or re.fullmatch(r"[0-9a-f]{32}", attempt_id) is None):
         raise ConvertError("invalid_arguments", "A conversion attempt requires --require-completion and a 32-character hexadecimal token.", "Use the durable queue to create a new attempt.")
     backend = plan.get("backend")
@@ -805,7 +810,7 @@ def start_convert(plan, receipts_dir=None, confirm=False, preview_hash=None,
             raise ConvertError("attempt_exists", "This conversion attempt already has a receipt.", "Inspect its existing receipt before retrying with a new attempt.")
         if existing is None or existing.get("completed_at"):
             continue
-        if pid_alive(existing["pid"]):
+        if pid_alive(existing["pid"]) and _conversion_command_matches(existing, pid_command(existing["pid"])):
             raise ConvertError(
                 "job_in_progress",
                 "A convert job is still running (pid {0}).".format(existing["pid"]),
@@ -818,10 +823,10 @@ def start_convert(plan, receipts_dir=None, confirm=False, preview_hash=None,
         except BackendError as error:
             raise ConvertError(error.code, str(error), error.remediation) from error
     root.mkdir(parents=True, exist_ok=True)
-    launch_id = uuid.uuid4().hex if plan.get("require_completion") else None
-    slug = _slug(plan) + ("-" + launch_id if launch_id else "")
+    launch_id = uuid.uuid4().hex
+    slug = _slug(plan) + "-" + launch_id
     receipt_path = root / (slug + ".json")
-    if receipt_path.is_symlink() or (launch_id and receipt_path.exists()):
+    if receipt_path.is_symlink() or receipt_path.exists():
         raise ConvertError("receipt_exists", "This conversion launch already has a receipt.", "Inspect conversion status before retrying.")
     log_path = root / "{0}.log".format(slug)
     if spawn is None:
@@ -832,18 +837,15 @@ def start_convert(plan, receipts_dir=None, confirm=False, preview_hash=None,
         def spawn(argv, log_path):
             return spawn_with_env(argv, log_path, environment)
 
-    spawn = spawn or _default_spawn
     started_at = now()
-    monitor_argv = None
-    if launch_id:
-        request_path = root / (".monitor-" + launch_id + ".json")
-        request = {"launch_id": launch_id, "started_at": started_at,
-                   "attempt_id": attempt_id,
-                   "wait_for_compute_lease": wait_for_compute_lease,
-                   "receipt_path": str(receipt_path.absolute()), "plan": plan}
-        _atomic_in_directory(root, request_path.name, (json.dumps(request, sort_keys=True) + "\n").encode(), 0o600)
-        monitor_argv = [sys.executable, str(Path(__file__).with_name("conversion_monitor.py")), "--request", str(request_path.absolute())]
-    pid = spawn(monitor_argv or plan["argv"], str(log_path))
+    request_path = root / (".monitor-" + launch_id + ".json")
+    request = {"launch_id": launch_id, "started_at": started_at,
+               "attempt_id": attempt_id,
+               "wait_for_compute_lease": wait_for_compute_lease,
+               "receipt_path": str(receipt_path.absolute()), "plan": plan}
+    _atomic_in_directory(root, request_path.name, (json.dumps(request, sort_keys=True) + "\n").encode(), 0o600)
+    monitor_argv = [sys.executable, str(Path(__file__).with_name("conversion_monitor.py")), "--request", str(request_path.absolute())]
+    pid = spawn(monitor_argv, str(log_path))
     receipt = {
         "schema_version": CONVERT_RECEIPT_SCHEMA_VERSION,
         "kind": CONVERT_RECEIPT_KIND,
@@ -866,17 +868,13 @@ def start_convert(plan, receipts_dir=None, confirm=False, preview_hash=None,
         receipt["model_type"] = plan["model_type"]
     if plan.get("downloads_dir"):
         receipt["downloads_dir"] = plan["downloads_dir"]
-    if launch_id:
-        receipt.update(require_completion=True, launch_id=launch_id, monitor_argv=monitor_argv,
-                       wait_for_compute_lease=wait_for_compute_lease, compute_lease_registered=False,
-                       completion_observed=False, exit_code=None)
+    receipt.update(require_completion=True, launch_id=launch_id, monitor_argv=monitor_argv,
+                   wait_for_compute_lease=wait_for_compute_lease, compute_lease_registered=False,
+                   completion_observed=False, exit_code=None)
     if attempt_id is not None:
         receipt["attempt_id"] = attempt_id
     _write_receipt(root, receipt, "{0}.json".format(slug))
-    result = {"status": "started", "receipt": receipt}
-    if launch_id:
-        result["receipt_path"] = str(receipt_path.absolute())
-    return result
+    return {"status": "started", "receipt": receipt, "receipt_path": str(receipt_path.absolute())}
 
 
 def register_monitor_lease(path, expected):
@@ -918,6 +916,14 @@ def _processes_quiescent(receipt):
         return False
 
 
+def _conversion_command_matches(receipt, command):
+    monitor = receipt.get("monitor_argv")
+    # A monitored launch has a unique request path. Legacy workers carry the output path.
+    return _argv_matches({"argv": monitor or receipt["argv"],
+                          "path": monitor[-1] if monitor else receipt.get("out")},
+                         command, require_port=False)
+
+
 def _check_completed_output(receipt):
     if receipt.get("completion_observed") is not True or receipt.get("exit_code") != 0:
         raise ValueError("The conversion has no observed successful worker completion.")
@@ -930,13 +936,13 @@ def _check_completed_output(receipt):
                 "out": str(output)}
     if any(evidence.get(key) != value for key, value in expected.items()):
         raise ValueError("The output provenance does not match its completed conversion receipt.")
-    if evidence.get("output_fingerprint") != fingerprint(output, exclude=("mlx-converter.json",)):
+    if evidence.get("output_fingerprint") != conversion_fingerprint(output):
         raise ValueError("The converted output changed after observed completion.")
 
 
 def status_convert(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_command,
                    now=_utc_now):
-    """Cross-check convert receipts against live processes; marks exits once."""
+    """Cross-check convert receipts against live processes and recorded outcomes."""
     root = receipts_root(receipts_dir)
     entries = []
     if not root.is_dir():
@@ -962,8 +968,8 @@ def status_convert(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_com
             "completed_at": receipt.get("completed_at"),
         }
         if receipt.get("completed_at"):
-            entry["state"] = receipt.get("exit_status") or "done"
-            if receipt.get("require_completion") and entry["state"] == "done":
+            entry["state"] = receipt.get("exit_status") or "unknown"
+            if entry["state"] == "done":
                 try:
                     _check_completed_output(receipt)
                 except (OSError, ValueError, KeyError, TypeError) as error:
@@ -972,29 +978,10 @@ def status_convert(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_com
             entries.append(entry)
             continue
         if pid_alive(receipt["pid"]):
-            command = pid_command(receipt["pid"])
-            entry["state"] = "running" if _argv_matches(
-                {"argv": receipt.get("monitor_argv") or receipt["argv"], "port": None,
-                 "repo": receipt["monitor_argv"][-1] if receipt.get("monitor_argv") else receipt["repo"]},
-                command,
-                require_port=False,
-            ) else "unknown"
+            entry["state"] = "running" if _conversion_command_matches(receipt, pid_command(receipt["pid"])) else "unknown"
             entries.append(entry)
             continue
-        if receipt.get("require_completion"):
-            entry["state"] = "failed"
-            entry["error"] = "The conversion monitor exited without observed worker completion."
-            entries.append(entry)
-            continue
-        exit_status = "done" if Path(receipt["out"]).exists() else "failed"
-        original = dict(receipt)
-        receipt["completed_at"] = now()
-        receipt["exit_status"] = exit_status
-        if not _write_receipt(root, receipt, "{0}.json".format(_slug(receipt)), expected=original):
-            entry["state"] = "unknown"
-            entries.append(entry)
-            continue
-        entry["state"] = exit_status
-        entry["completed_at"] = receipt["completed_at"]
+        entry["state"] = "failed"
+        entry["error"] = "The conversion exited without observed worker completion."
         entries.append(entry)
     return entries

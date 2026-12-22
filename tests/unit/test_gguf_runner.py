@@ -19,10 +19,8 @@ class MLXLMConfigTests(unittest.TestCase):
         with TemporaryDirectory() as raw:
             path = Path(raw) / "config.json"
             params = {"rope_type": "linear", "rope_theta": 500000.0, "factor": 8.0}
-            path.write_text(json.dumps({"rope_parameters": params, "quantization_config": {"quant_method": "gguf"}}),
-                            encoding="utf-8")
-
-            gguf_runner._save_mlx_lm_config(path)
+            config = {"rope_parameters": params, "quantization_config": {"quant_method": "gguf"}}
+            gguf_runner._save_mlx_lm_config(path, config)
 
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {
                 "rope_parameters": params,
@@ -34,9 +32,7 @@ class MLXLMConfigTests(unittest.TestCase):
         with TemporaryDirectory() as raw:
             path = Path(raw) / "config.json"
             config = {"rope_theta": 123.0, "rope_scaling": {"type": "linear", "factor": 2.0}}
-            path.write_text(json.dumps(config), encoding="utf-8")
-
-            gguf_runner._save_mlx_lm_config(path)
+            gguf_runner._save_mlx_lm_config(path, config)
 
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), config)
 
@@ -252,9 +248,7 @@ class GGUFRunnerScriptTests(unittest.TestCase):
             "# fake torch module for gguf runner tests\n", encoding="utf-8"
         )
 
-        (site_root / "huggingface_hub.py").write_text(
-            "def save_torch_model(model, directory, shared_tensors_to_discard): pass\n", encoding="utf-8"
-        )
+        (site_root / "accelerate.py").touch()
 
         transformers_root = site_root / "transformers"
         transformers_root.mkdir()
@@ -276,9 +270,8 @@ class GGUFRunnerScriptTests(unittest.TestCase):
 
 
                 class Config:
-                    def save_pretrained(self, directory):
-                        Path(directory).mkdir(parents=True, exist_ok=True)
-                        (Path(directory) / "config.json").write_text("{}", encoding="utf-8")
+                    def to_dict(self):
+                        return {}
 
 
                 class GgufConfig:
@@ -288,7 +281,6 @@ class GGUFRunnerScriptTests(unittest.TestCase):
 
                 class AutoModelForCausalLM:
                     config = Config()
-                    _tied_weights_keys = []
 
                     @classmethod
                     def from_pretrained(cls, directory, gguf_file=None, quantization_config=None):
@@ -299,6 +291,9 @@ class GGUFRunnerScriptTests(unittest.TestCase):
                         marker_path = os.environ.get("GGUF_RUNNER_TEST_MARKER")
                         _touch(marker_path, "from_pretrained_model")
                         return cls()
+
+                    def save_pretrained(self, directory):
+                        Path(directory).mkdir(parents=True, exist_ok=True)
 
                 class AutoTokenizer:
                     @classmethod

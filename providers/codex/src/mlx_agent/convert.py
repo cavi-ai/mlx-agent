@@ -35,6 +35,10 @@ from .backends import (
     sync_ports,
 )
 from .gguf import GGUF_PORT_BITS, GGUFError, describe_gguf, find_projector, file_signature, read_gguf_header, PORT_PROJECTORS
+from .gguf_runner import (
+    PORT_REQUIRED_MODULES as GGUF_PORT_REQUIRED_MODULES,
+    REQUIRED_MODULES as GGUF_REQUIRED_MODULES,
+)
 from .intake_source import validate_subfolder
 from .serve import (
     _argv_matches,
@@ -55,8 +59,6 @@ MUSIC_REQUANTIZE_BITS = (4, 8)
 EXECUTABLE = "mlx_lm.convert"
 GGUF_RUNNER = Path(__file__).resolve().with_name("gguf_runner.py")
 MUSIC_REQUANTIZE_RUNNER = Path(__file__).resolve().with_name("music_requantize_runner.py")
-GGUF_REQUIRED_MODULES = ("torch", "transformers", "gguf")
-GGUF_PORT_REQUIRED_MODULES = ("gguf", "mlx")
 MAX_LOG_TAIL_BYTES = 64 * 1024
 _UNSAFE_SLUG = re.compile(r"[^A-Za-z0-9._-]+")
 _MODEL_TYPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")

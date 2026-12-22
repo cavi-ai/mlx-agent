@@ -29,7 +29,7 @@ class GGUFConversionRuntimeTests(unittest.TestCase):
             environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
 
             result = subprocess.run(
-                [sys.executable, gguf_runner.__file__, "--gguf", str(source), "--out", str(output), "--q-bits", "16"],
+                [sys.executable, gguf_runner.__file__, "--gguf", str(source), "--out", str(output), "--q-bits", "32"],
                 env=environment, capture_output=True, text=True, timeout=120,
             )
 

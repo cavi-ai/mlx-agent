@@ -281,14 +281,21 @@ class GGUFRunnerScriptTests(unittest.TestCase):
                         (Path(directory) / "config.json").write_text("{}", encoding="utf-8")
 
 
+                class GgufConfig:
+                    def __init__(self, *, dequantize):
+                        self.dequantize = dequantize
+
+
                 class AutoModelForCausalLM:
                     config = Config()
                     _tied_weights_keys = []
 
                     @classmethod
-                    def from_pretrained(cls, directory, gguf_file=None):
+                    def from_pretrained(cls, directory, gguf_file=None, quantization_config=None):
                         if not hasattr(gguf, "GGUFReader"):
                             raise RuntimeError("shadowed gguf package import")
+                        if not quantization_config.dequantize:
+                            raise RuntimeError("GGUF weights must be dequantized before serialization")
                         marker_path = os.environ.get("GGUF_RUNNER_TEST_MARKER")
                         _touch(marker_path, "from_pretrained_model")
                         return cls()

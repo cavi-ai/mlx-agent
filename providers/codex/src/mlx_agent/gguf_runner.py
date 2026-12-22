@@ -123,20 +123,17 @@ def _save_mlx_lm_config(path):
 
 def dequantize(gguf_path, work_dir, q_bits=4):
     """Materialize Hugging Face weights from a GGUF file."""
-    import transformers
     from huggingface_hub import save_torch_model
+    from transformers import AutoModelForCausalLM, AutoTokenizer, GgufConfig
 
     directory = str(gguf_path.parent)
     filename = gguf_path.name
     _log("dequantizing {0}".format(filename))
-    options = {"gguf_file": filename}
-    gguf_config = getattr(transformers, "GgufConfig", None)
-    if gguf_config is not None:
-        options["quantization_config"] = gguf_config(dequantize=True)
+    options = {"gguf_file": filename, "quantization_config": GgufConfig(dequantize=True)}
     if q_bits == 32:
         import torch
-        options["torch_dtype"] = torch.float32
-    model = transformers.AutoModelForCausalLM.from_pretrained(directory, **options)
+        options["dtype"] = torch.float32
+    model = AutoModelForCausalLM.from_pretrained(directory, **options)
     model.config.architectures = [type(model).__name__]
     model.config.save_pretrained(str(work_dir))
     # Transformers marks a GGUF-loaded model as non-serializable even when
@@ -144,7 +141,7 @@ def dequantize(gguf_path, work_dir, q_bits=4):
     save_torch_model(model, work_dir, shared_tensors_to_discard=list(model._tied_weights_keys or ()))
     del model
     _save_mlx_lm_config(Path(work_dir) / "config.json")
-    tokenizer = transformers.AutoTokenizer.from_pretrained(directory, gguf_file=filename)
+    tokenizer = AutoTokenizer.from_pretrained(directory, gguf_file=filename)
     tokenizer.save_pretrained(str(work_dir))
     _log("dequantized to {0}".format(work_dir))
 

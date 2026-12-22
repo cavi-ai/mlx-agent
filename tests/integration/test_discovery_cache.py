@@ -22,6 +22,17 @@ class CountingHub:
 
 
 class DiscoveryCacheTests(unittest.TestCase):
+    def test_non_object_cache_root_is_a_miss_and_refresh_repairs_it(self):
+        request = DiscoveryRequest(role="coding")
+        service = self._service()
+        path = service._cache_path(request)
+        for value in ([], None, 1, "text"):
+            path.write_text(json.dumps(value))
+            offline = service.discover(DiscoveryRequest(role="coding", offline=True)).to_dict()
+            self.assertEqual(offline["error"]["code"], "offline_cache_missing")
+            self.assertEqual(service.discover(request).to_dict()["status"], "ok")
+            self.assertIsInstance(json.loads(path.read_text()), dict)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

@@ -169,7 +169,9 @@ class ModelWorker:
             max_active = 1
         prefix_budget = 0
         if self.prefix_scheduling == "capacity":
-            per_token = kv_bytes_per_token(model_architecture(config["local_path"]))
+            architecture = model_architecture(config["local_path"])
+            # Exact prefix snapshots currently admit only plain KV layers.
+            per_token = None if architecture and architecture.get("recurrent_layers") else kv_bytes_per_token(architecture)
             if per_token:
                 # Approximate serialized bytes at four bytes per token. This is only
                 # a scheduling hint. The worker checks actual tokens and KV sizes.

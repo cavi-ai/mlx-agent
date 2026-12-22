@@ -254,7 +254,7 @@ def needs_review(confidence, draft_truncated):
 def generate(model, tokenizer, question, prepared, sampling, seed):
     prompt = prepared.prompt
     draft = []
-    extra = {}
+    extra = {"requests": 1}
     inputs = 0
     if prepared.draft_limit:
         _, draft, cut, _ = _sample(model, tokenizer, prompt, prepared.draft_limit, None,

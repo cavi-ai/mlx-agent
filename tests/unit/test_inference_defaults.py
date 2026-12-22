@@ -5,6 +5,20 @@ from mlx_agent import inference_defaults as defaults
 
 
 class InferenceDefaultsTests(unittest.TestCase):
+    def test_plan_and_gateway_share_the_same_allowed_fields(self):
+        from argparse import ArgumentParser
+        from mlx_agent.cli import _add_serve_launch_arguments
+        parser = ArgumentParser()
+        _add_serve_launch_arguments(parser, max_tokens_default=128)
+        parsed = vars(parser.parse_args(['--runtime', 'mlx_lm', '--default-seed', '0', '--default-top-p', '0.5']))
+        self.assertTrue(set(defaults.PLAN_FIELDS) <= parsed.keys())
+        selected = defaults.from_plan(defaults.plan_options(parsed))
+        self.assertEqual(selected, {'seed': 0, 'top_p': 0.5})
+        self.assertEqual(defaults.from_config(selected), selected)
+        for invalid in ([], {'unknown': 1}, {'seed': True}, {'temperature': -1}):
+            with self.assertRaises(ValueError):
+                defaults.from_config(invalid)
+
     def test_defaults_fill_missing_fields_without_mutating_input(self):
         body = {'messages': [{'role': 'user', 'content': 'Hello'}], 'temperature': 0}
         configured = defaults.validate('Be concise.', 0.7, 0.9)

@@ -357,32 +357,23 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                          "Use --runtime auto or mlx-vlm with --jit, or omit --prefix-cache-gib.")
     if port is None and reuse_existing:
         port = _pick_ephemeral_port()
+    from . import inference_defaults
+    defaults = inference_defaults.plan_options(locals())
     if runtime == "tasks":
         if (adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache
                 or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None
-                or strata_context_tokens is not None or thinking != "default" or system_prompt is not None
-                or default_temperature is not None or default_top_p is not None
-                or default_top_k is not None or default_min_p is not None
-                or default_repetition_penalty is not None or default_presence_penalty is not None
-                or default_frequency_penalty is not None or default_seed is not None):
+                or strata_context_tokens is not None or thinking != "default"
+                or any(value is not None for value in defaults.values())):
             raise ServeError("invalid_arguments", "Task endpoints accept local models and their memory policy.", "Remove chat, adapter and Strata options.")
         from .task_serving import plan_start as plan_task_endpoint
         plan = plan_task_endpoint(repo, path, port, receipts_dir, hf_cache, memory_policy,
                                   manifests=manifests, registries=registries)
         return _authenticated_plan(plan, api_key_sha256, access)
-    from . import inference_defaults
     try:
-        request_defaults = inference_defaults.validate(
-            system_prompt, default_temperature, default_top_p,
-            top_k=default_top_k, min_p=default_min_p,
-            repetition_penalty=default_repetition_penalty,
-            presence_penalty=default_presence_penalty,
-            frequency_penalty=default_frequency_penalty,
-            seed=default_seed,
-        )
+        request_defaults = inference_defaults.from_plan(defaults)
     except ValueError as error:
         raise ServeError('invalid_arguments', str(error), 'Review the request defaults.') from None
-    if request_defaults and (not jit or runtime == 'tasks'):
+    if request_defaults and not jit:
         raise ServeError('invalid_arguments', 'Request defaults require a managed chat gateway.',
                          'Use --jit with a text or vision runtime.')
     if thinking not in ("default", "off"):

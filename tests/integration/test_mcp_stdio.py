@@ -118,11 +118,37 @@ class MCPStdioTests(unittest.TestCase):
         return json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
                            "params": {"name": "mlx_agent_capabilities"}}).encode() + b"\n"
 
-    def test_capabilities_execute_through_bundled_cli(self):
-        result, = self.exchange(self.tool(1))
+    def test_capabilities_recover_and_match_the_bundled_cli(self):
+        bad = json.loads(self.tool(0))
+        bad["params"]["arguments"] = {"private_identifier": "private-value"}
+        failure, result = self.exchange(json.dumps(bad).encode() + b"\n" + self.tool(1))
+        self.assertTrue(failure["result"]["isError"])
+        self.assertIn("{}", failure["result"]["structuredContent"]["error"])
+        self.assertNotIn("private_identifier", json.dumps(failure))
+        self.assertNotIn("private-value", json.dumps(failure))
         payload = result["result"]["structuredContent"]
         self.assertEqual(payload["exit_code"], 0, payload)
-        self.assertEqual(json.loads(payload["stdout"])["operation"], "task.capabilities")
+        catalog = json.loads(payload["stdout"])
+        self.assertEqual(catalog["operation"], "task.capabilities")
+        cli = subprocess.run([sys.executable, str(ROOT / "scripts" / "mlx-agent"), "task", "capabilities", "--json"],
+                             check=True, capture_output=True, timeout=5)
+        expected = json.loads(cli.stdout)
+        self.assertTrue(catalog.pop("generated_at"))
+        self.assertTrue(expected.pop("generated_at"))
+        self.assertEqual(catalog, expected)
+
+    def test_immediate_cancel_suppresses_warm_catalog_reply(self):
+        with subprocess.Popen([sys.executable, str(ROOT / "scripts" / "mlx-agent-mcp")],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, bufsize=0) as process:
+            process.stdin.write(self.tool(1))
+            self.assertFalse(self.reply(process)["result"]["isError"])
+            # Submit both frames together so the client cannot pause between them.
+            output, errors = process.communicate(self.tool(2) + cancel(2) + self.tool(3), timeout=5)
+            self.assertEqual(0, process.returncode, errors)
+            replies = [json.loads(line) for line in output.splitlines()]
+            self.assertEqual([3], [reply["id"] for reply in replies])
+            self.assertFalse(replies[0]["result"]["isError"])
 
     def exercise_slow_tool(self, directory, timeout, *, signal_tool_thread=False):
         code = """

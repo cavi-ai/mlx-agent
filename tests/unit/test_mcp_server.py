@@ -148,11 +148,18 @@ class MCPServerTests(unittest.TestCase):
         self.assertFalse(tool["annotations"]["destructiveHint"])
         self.assertFalse(tool["annotations"]["openWorldHint"])
         calls = []
-        for arguments in ({"arguments": "cancel"}, {"capability": "task"}, [], None):
+        for arguments in ([], None):
             response = handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
                 "name": "mlx_agent_capabilities", "arguments": arguments}}, core=lambda argv: calls.append(argv))
             self.assertEqual(-32602, response["error"]["code"])
             self.assertFalse(response["error"]["data"]["retryable"])
+        for arguments in ({"arguments": "cancel"}, {"capability": "task"}):
+            response = handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "mlx_agent_capabilities", "arguments": arguments}}, core=lambda argv: calls.append(argv))
+            result = response["result"]
+            self.assertTrue(result["isError"])
+            Draft202012Validator(tool["outputSchema"]).validate(result["structuredContent"])
+            self.assertNotIn(next(iter(arguments.values())), result["structuredContent"]["error"])
         self.assertEqual([], calls)
         response = handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
             "name": "mlx_agent_capabilities", "arguments": {}}})

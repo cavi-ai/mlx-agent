@@ -392,10 +392,16 @@ process environment to change its response deadlines. Each accepts a positive
 value up to 86,400 seconds. A timeout before response
 headers returns HTTP 504. A timed-out stream closes without a completion event.
 
-The front door applies the same key, Host and Origin checks as a gateway;
-`GET /health` stays open. It runs in the foreground and loads no model; the
-routes keep their own loading, memory admission and lifecycle. Stored
-response reads and `/v1/tasks` stay on each route's own port.
+The front door applies the same key, Host and Origin checks as a gateway.
+`GET /health` stays open. Routes own model loading, memory admission and
+stored response reads.
+
+Submit `POST /v1/tasks` with `kind` and `parameters`. Choose a `model` or
+`role` when several routes support the same kind. The front door consumes
+these selectors and forwards only the task fields. Use the returned ID on
+the same port for status, results, artifacts and cancellation. Polling
+retains the worker’s queue headers. Retry an incomplete lookup after 503
+or 504. A completed search for a missing task returns 404.
 
 An application that owns the front door as a child process adds `--json` and
 `--watch-parent`:

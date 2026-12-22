@@ -475,9 +475,7 @@ class ConvertQueue:
         if any(entry.get("state") == "running" for entry in entries):
             return None
 
-        starting = dict(item, state="starting", failure=None)
-        if starting.get("require_completion"):
-            starting["attempt_id"] = uuid.uuid4().hex
+        starting = dict(item, state="starting", failure=None, require_completion=True, attempt_id=uuid.uuid4().hex)
         with self._lock:
             if not self._replace_locked(item["id"], starting):
                 return None
@@ -492,7 +490,7 @@ class ConvertQueue:
                     runner=runner,
                     receipts_dir=receipts_dir,
                     **{key: starting[key] for key in PREPARATION_FIELDS if key in starting},
-                    **({"attempt_id": starting["attempt_id"]} if "attempt_id" in starting else {}),
+                    attempt_id=starting["attempt_id"],
                 )
             else:
                 result = bridge.start_repo(
@@ -505,7 +503,7 @@ class ConvertQueue:
                     runner=runner,
                     receipts_dir=receipts_dir,
                     **{key: starting[key] for key in PREPARATION_FIELDS if key in starting},
-                    **({"attempt_id": starting["attempt_id"]} if "attempt_id" in starting else {}),
+                    attempt_id=starting["attempt_id"],
                 )
             try:
                 with self._lock:
@@ -556,7 +554,7 @@ class ConvertQueue:
     def _receipt_matches(item, receipt):
         if not isinstance(receipt, dict):
             return False
-        if item.get("require_completion") and (item.get("state") != "starting"
+        if (item.get("require_completion") or receipt.get("require_completion")) and (item.get("state") != "starting"
                 or not item.get("attempt_id") or receipt.get("attempt_id") != item["attempt_id"]):
             return False
         if receipt.get("preview_hash") != item["preview_hash"]:

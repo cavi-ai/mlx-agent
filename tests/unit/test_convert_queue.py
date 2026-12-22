@@ -727,6 +727,8 @@ class ConvertQueueTests(unittest.TestCase):
         self.assertEqual(result["status"], "started")
         starts = [command for command in runner.commands if "--confirm" in command]
         self.assertEqual(len(starts), 1)
+        self.assertIn("--require-completion", starts[0])
+        self.assertRegex(starts[0][starts[0].index("--attempt-id") + 1], r"^[0-9a-f]{32}$")
         self.assertEqual(queue.snapshot(), [])
 
     def test_unreadable_receipt_keeps_starting_item_for_recovery(self):

@@ -502,6 +502,13 @@ def _finalize_plan(plan):
     return plan
 
 
+def _legacy_preview_hash(plan):
+    if plan["q_bits"] not in (4, 5, 6, 8):
+        return None
+    previous = {key: value for key, value in plan.items() if key not in ("preview_hash", "require_completion")}
+    return _finalize_plan(previous)["preview_hash"]
+
+
 def _joined(widths):
     widths = [str(width) for width in widths]
     return widths[0] if len(widths) == 1 else "{0} or {1}".format(", ".join(widths[:-1]), widths[-1])
@@ -713,7 +720,8 @@ def _default_module_present(names):
 
 def start_convert(plan, receipts_dir=None, confirm=False, preview_hash=None,
                   which=None, model_present=None, spawn=None, now=_utc_now,
-                  pid_alive=None, module_present=None, wait_for_compute_lease=False, attempt_id=None):
+                  pid_alive=None, module_present=None, wait_for_compute_lease=False, attempt_id=None,
+                  pid_command=_pid_command):
     """Execute a reviewed conversion plan; the only mutating entry point."""
     from .serve import _default_which
 
@@ -730,11 +738,14 @@ def start_convert(plan, receipts_dir=None, confirm=False, preview_hash=None,
             "Run convert start without --confirm, inspect the plan, then pass --preview-hash.",
         )
     if preview_hash != plan["preview_hash"]:
-        raise ConvertError(
-            "preview_stale",
-            "The supplied preview hash does not match this convert plan.",
-            "Re-run convert start without --confirm and review the fresh plan.",
-        )
+        if preview_hash != _legacy_preview_hash(plan):
+            raise ConvertError(
+                "preview_stale",
+                "The supplied preview hash does not match this convert plan.",
+                "Re-run convert start without --confirm and review the fresh plan.",
+            )
+        # Retain the accepted approval in the receipt so a saved queue can recover it.
+        plan = dict(plan, preview_hash=preview_hash)
     if plan.get("require_completion") is not True:
         raise ConvertError("preview_stale", "This plan cannot observe completion.", "Review a new conversion preview.")
     if attempt_id is not None and (not isinstance(attempt_id, str)
@@ -799,7 +810,7 @@ def start_convert(plan, receipts_dir=None, confirm=False, preview_hash=None,
             raise ConvertError("attempt_exists", "This conversion attempt already has a receipt.", "Inspect its existing receipt before retrying with a new attempt.")
         if existing is None or existing.get("completed_at"):
             continue
-        if pid_alive(existing["pid"]):
+        if pid_alive(existing["pid"]) and _conversion_command_matches(existing, pid_command(existing["pid"])):
             raise ConvertError(
                 "job_in_progress",
                 "A convert job is still running (pid {0}).".format(existing["pid"]),
@@ -905,6 +916,14 @@ def _processes_quiescent(receipt):
         return False
 
 
+def _conversion_command_matches(receipt, command):
+    monitor = receipt.get("monitor_argv")
+    # A monitored launch has a unique request path. Legacy workers carry the output path.
+    return _argv_matches({"argv": monitor or receipt["argv"],
+                          "path": monitor[-1] if monitor else receipt.get("out")},
+                         command, require_port=False)
+
+
 def _check_completed_output(receipt):
     if receipt.get("completion_observed") is not True or receipt.get("exit_code") != 0:
         raise ValueError("The conversion has no observed successful worker completion.")
@@ -923,7 +942,7 @@ def _check_completed_output(receipt):
 
 def status_convert(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_command,
                    now=_utc_now):
-    """Cross-check convert receipts against live processes; marks exits once."""
+    """Cross-check convert receipts against live processes and recorded outcomes."""
     root = receipts_root(receipts_dir)
     entries = []
     if not root.is_dir():
@@ -959,13 +978,7 @@ def status_convert(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_com
             entries.append(entry)
             continue
         if pid_alive(receipt["pid"]):
-            command = pid_command(receipt["pid"])
-            entry["state"] = "running" if _argv_matches(
-                {"argv": receipt.get("monitor_argv") or receipt["argv"], "port": None,
-                 "repo": receipt["monitor_argv"][-1] if receipt.get("monitor_argv") else receipt["repo"]},
-                command,
-                require_port=False,
-            ) else "unknown"
+            entry["state"] = "running" if _conversion_command_matches(receipt, pid_command(receipt["pid"])) else "unknown"
             entries.append(entry)
             continue
         entry["state"] = "failed"

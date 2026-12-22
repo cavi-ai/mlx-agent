@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -469,6 +471,23 @@ class StartConvertTests(unittest.TestCase):
             self._start(plan_convert("pub/model"), preview_hash="0" * 64)
         self.assertEqual(caught.exception.code, "preview_stale")
 
+    def test_legacy_approval_still_requires_the_same_plan(self):
+        plan = plan_convert("pub/model", out=str(self.root / "out-new"))
+        previous = {key: value for key, value in plan.items() if key not in ("require_completion", "preview_hash")}
+        legacy_hash = hashlib.sha256(json.dumps(previous, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        changed = plan_convert("pub/model", out=str(self.root / "other"))
+        with self.assertRaises(ConvertError) as caught:
+            self._start(changed, preview_hash=legacy_hash)
+        self.assertEqual(caught.exception.code, "preview_stale")
+
+        result = self._start(plan, preview_hash=legacy_hash, attempt_id="a" * 32)
+        receipt = result["receipt"]
+        self.assertTrue(receipt["require_completion"])
+        self.assertEqual(receipt["preview_hash"], legacy_hash)
+        self.assertEqual(receipt["attempt_id"], "a" * 32)
+        request = json.loads(Path(receipt["monitor_argv"][-1]).read_text())
+        self.assertEqual(request["plan"]["preview_hash"], legacy_hash)
+
     def test_missing_executable(self):
         with self.assertRaises(ConvertError) as caught:
             self._start(plan_convert("pub/model"), which=lambda executable: None)
@@ -497,7 +516,7 @@ class StartConvertTests(unittest.TestCase):
 
     def test_running_job_blocks_second_start(self):
         plan = plan_convert("pub/model", out=str(self.root / "out-new"))
-        self._start(plan, pid_alive=lambda pid: True)
+        receipt = self._start(plan)["receipt"]
         second = plan_convert("pub/other", out=str(self.root / "out-2"))
         with self.assertRaises(ConvertError) as caught:
             start_convert(
@@ -508,8 +527,18 @@ class StartConvertTests(unittest.TestCase):
                 which=lambda executable: "/bin/x",
                 spawn=self._spawn,
                 pid_alive=lambda pid: True,
+                pid_command=lambda pid: " ".join(receipt["monitor_argv"]),
             )
         self.assertEqual(caught.exception.code, "job_in_progress")
+
+    def test_receipt_with_reused_pid_does_not_block_start(self):
+        plan = plan_convert("pub/model", out=str(self.root / "out-new"))
+        first = self._start(plan)
+        path = Path(first["receipt_path"])
+        # The test runner is live, but it does not own the receipt's conversion request.
+        path.write_text(json.dumps(dict(first["receipt"], pid=os.getpid())))
+        second = plan_convert("pub/other", out=str(self.root / "out-2"))
+        self.assertEqual(self._start(second)["status"], "started")
 
 
 class StatusConvertTests(unittest.TestCase):

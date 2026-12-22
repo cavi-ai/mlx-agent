@@ -180,6 +180,10 @@ def run(request_path, readiness_timeout=15):
                         "output_fingerprint": conversion_fingerprint(output)}
                     if plan.get("port_converter"):
                         evidence["port"] = plan["port_converter"]
+                    try:
+                        evidence["converter_provenance"] = read_json(output / "mlx-converter.json")
+                    except FileNotFoundError:
+                        pass
                     _atomic_in_directory(output, "mlx-converter.json", (json.dumps(evidence, sort_keys=True) + "\n").encode(), 0o600)
                 except (OSError, ValueError) as failure:
                     error = "Output provenance could not be saved: " + str(failure)

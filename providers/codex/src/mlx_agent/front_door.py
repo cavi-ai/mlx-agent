@@ -218,6 +218,11 @@ def _route_aliases(name, entry, role_aliases):
 
 def route_table(services, digest):
     """Stable name to route for live routes verifying `digest` (or unauthenticated when `digest` is None)."""
+    table, _ = _routing_tables(services, digest)
+    return table
+
+
+def _routing_tables(services, digest):
     # Share locked reads across aliases and fallback scans for this refresh only.
     @lru_cache(maxsize=MAX_FALLBACK_KEYS)
     def retiring_claims(root, key):
@@ -225,6 +230,7 @@ def route_table(services, digest):
         return live_claims(root, key, retiring_only=True)
 
     table = {}
+    task_workers = []
     for entry in services:
         port = entry.get("port")
         key_matches = (entry.get("api_key_sha256") is None) if digest is None else (entry.get("api_key_sha256") == digest)
@@ -236,7 +242,10 @@ def route_table(services, digest):
         name = public_model_name(entry["path"]) if entry.get("path") else entry.get("repo")
         if isinstance(name, str) and name:
             table[name] = None if name in table else entry
-    return table
+            # Existing tasks belong to workers even when their model name collides.
+            if entry.get("runtime") == "tasks":
+                task_workers.append(entry)
+    return table, tuple(task_workers)
 
 
 class FrontDoorServer(ThreadingHTTPServer):
@@ -253,6 +262,7 @@ class FrontDoorServer(ThreadingHTTPServer):
         self.slots = threading.BoundedSemaphore(MAX_REQUESTS + 80)
         self.condition = threading.Condition()
         self.table, self.loaded_at = None, None
+        self.task_workers = ()
         self.attempted_at = float("-inf")
         self.refreshing = self.degraded = False
         self.task_lock = threading.Lock()
@@ -281,6 +291,10 @@ class FrontDoorServer(ThreadingHTTPServer):
         return _load_role_aliases(self.fleet_file)
 
     def routes(self, *, wait=False, refresh=False):
+        table, _, _ = self.route_snapshot(wait=wait, refresh=refresh)
+        return table
+
+    def route_snapshot(self, *, wait=False, refresh=False):
         with self.condition:
             now = time.monotonic()
             elapsed = now - self.attempted_at
@@ -300,14 +314,14 @@ class FrontDoorServer(ThreadingHTTPServer):
                 now = time.monotonic()
             if self.table is None or now - self.loaded_at > MAX_STALE_SECONDS:
                 raise GatewayError(503, "route_discovery_unavailable", "Model route discovery is unavailable.")
-            return self.table
+            return self.table, self.task_workers, self.degraded or self.refreshing
 
     def _refresh_routes(self):
         table = None
         degraded = True
         try:
             found = self.discover()
-            routes = route_table(found["services"], self.digest)
+            routes, task_workers = _routing_tables(found["services"], self.digest)
             degraded = bool(found.get("errors"))
             if routes or not degraded:
                 table = routes
@@ -318,6 +332,7 @@ class FrontDoorServer(ThreadingHTTPServer):
                 self.attempted_at = time.monotonic()
                 if table is not None:
                     self.table = table
+                    self.task_workers = task_workers
                     self.loaded_at = self.attempted_at
                 self.degraded = degraded
                 self.refreshing = False
@@ -360,6 +375,7 @@ def _worker_payload(path, parsed, raw, name, route):
         if "task_kind" in body and "kind" not in body:
             body["kind"] = body.pop("task_kind")
         submission_kind(body, route.get("task_kinds", ()))
+        return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")
     else:
         body["model"] = route.get("path") or route.get("repo") or name
     return json.dumps(body).encode()
@@ -390,13 +406,15 @@ class FrontDoorHandler(GatewayHandler):
     def _resolve_task_port(self, task_id):
         from .serve import verify_routing_receipts
 
-        table = self.server.routes(wait=True)
+        _, task_workers, incomplete = self.server.route_snapshot(wait=True)
         deadline = time.monotonic() + TASK_LOOKUP_SECONDS
-        candidates = {
-            identity: route for route in table.values()
-            if route is not None and route.get("runtime") == "tasks"
-            and (identity := _task_route_identity(route)) is not None
-        }
+        candidates = {}
+        for worker in task_workers:
+            identity = _task_route_identity(worker)
+            if identity is None:
+                incomplete = True
+            else:
+                candidates[identity] = worker
         try:
             verified = verify_routing_receipts(candidates.values(), deadline)
         except (TimeoutError, subprocess.TimeoutExpired) as error:
@@ -409,9 +427,7 @@ class FrontDoorHandler(GatewayHandler):
             port = route["port"]
             if _task_route_identity(route) == cached:
                 return port
-        incomplete = (self.server.degraded or self.server.refreshing or len(verified) != len(candidates)
-                      or any(r is not None and r.get("runtime") == "tasks" and _task_route_identity(r) is None
-                             for r in table.values()))
+        incomplete = incomplete or len(verified) != len(candidates)
         timed_out = False
         for route in verified:
             remaining = min(5, deadline - time.monotonic())
@@ -544,10 +560,10 @@ class FrontDoorHandler(GatewayHandler):
         if selector is None and not (isinstance(task_kind_hint, str) and task_kind_hint.strip()):
             raise GatewayError(400, "invalid_body", "Name a model or role listed at /v1/models.")
 
-        table = self.server.routes(wait=refresh, refresh=refresh)
+        table, _, incomplete = self.server.route_snapshot(wait=refresh, refresh=refresh)
         canonical_name, route = self._lookup_alias(table, role_aliases, selector) if selector else (None, None)
         if canonical_name is None and not refresh:
-            table = self.server.routes(wait=True)
+            table, _, incomplete = self.server.route_snapshot(wait=True)
             canonical_name, route = self._lookup_alias(table, role_aliases, selector) if selector else (None, None)
 
         if selector is None and canonical_name is None and self.path == TASKS_PATH and isinstance(task_kind_hint, str) and task_kind_hint.strip():
@@ -562,7 +578,7 @@ class FrontDoorHandler(GatewayHandler):
                 raise GatewayError(409, "ambiguous_model", "More than one route serves that task kind.")
 
         if canonical_name is None:
-            if self.server.degraded or self.server.refreshing:
+            if incomplete:
                 raise GatewayError(503, "route_discovery_unavailable", "Model route discovery is incomplete.")
             raise GatewayError(404, "model_not_found", "No route serves that model or role.")
         if route is None:

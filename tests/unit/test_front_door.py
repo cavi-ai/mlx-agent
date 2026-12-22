@@ -58,6 +58,20 @@ class UpstreamHandler(BaseHTTPRequestHandler):
 
 
 class RouteContractTests(unittest.TestCase):
+    def test_routed_embedding_payload_fits_worker_body_limit(self):
+        from mlx_agent.front_door import TASKS_PATH, _worker_payload
+        from mlx_agent.task_serving import submission_request
+
+        route = {'path': '/models/Embed-4B', 'task_kinds': ['embedding']}
+        worker_body = {'kind': 'embedding', 'parameters': {'input': ['文' * 32768] * 6}}
+        original = dict(worker_body, model='Embed-4B')
+        raw = json.dumps(original, ensure_ascii=False).encode()
+        routed = _worker_payload(TASKS_PATH, original, raw, 'Embed-4B', route)
+        self.assertLessEqual(len(raw), 1024 * 1024)
+        self.assertLessEqual(len(routed), 1024 * 1024)
+        self.assertEqual(json.loads(routed), worker_body)
+        submission_request(json.loads(routed), dict(route, local_path=route['path']))
+
     def test_task_selection_matches_the_worker_contract(self):
         from mlx_agent.front_door import TASKS_PATH, _worker_payload
         from mlx_agent.task_serving import submission_request
@@ -122,6 +136,7 @@ class RefreshRecoveryTests(unittest.TestCase):
         front.digest = DIGEST
         front.discover = lambda: {"services": []}
         front.table = {"cached": {}}
+        front.task_workers = ()
         front.loaded_at = front.attempted_at = time.monotonic() - REFRESH_SECONDS - 1
         front.refreshing = front.degraded = False
         with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
@@ -196,6 +211,35 @@ class FrontDoorTests(unittest.TestCase):
         self.assertEqual(self.request('GET', task)[0], 503)
         self.assertEqual(self.request('POST', task + '/cancel', {})[0], 503)
         self.assertEqual(self.forwarded(), 0)
+
+    def test_ambiguous_model_keeps_both_task_workers_in_the_lookup(self):
+        worker = self.services[1]
+        twin = dict(worker, path='/other/Embed-4B', port=self.upstreams['decide'].server_port)
+        self.services.append(twin)
+
+        status, _ = self.request('GET', '/v1/tasks/unknown')
+        self.assertEqual(status, 503)
+        table, workers, _ = self.server.route_snapshot()
+        self.assertIsNone(table['Embed-4B'])
+        self.assertEqual(workers, (worker, twin))
+
+    def test_task_lookup_uses_discovery_completeness_from_the_table_it_searched(self):
+        from collections import deque
+        from unittest.mock import patch
+
+        chat = self.services[0]
+        discoveries = deque([{'services': [chat], 'errors': ['unavailable registry']},
+                             {'services': [chat], 'errors': []}])
+        self.server.discover = discoveries.popleft
+        self.server.routes(wait=True)
+
+        def finish_refresh_during_verification(candidates, deadline):
+            self.server._refresh_routes()
+            return []
+
+        with patch('mlx_agent.serve.verify_routing_receipts', finish_refresh_during_verification):
+            self.assertEqual(self.request('GET', '/v1/tasks/unknown')[0], 503)
+        self.assertEqual(self.request('GET', '/v1/tasks/unknown')[0], 404)
 
     def test_task_kind_fallback_does_not_replace_an_explicit_model(self):
         status, raw = self.request('POST', '/v1/tasks', {'model': 'Missing-4B', 'kind': 'embedding'})

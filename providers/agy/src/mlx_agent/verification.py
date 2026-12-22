@@ -407,29 +407,35 @@ class VerificationEvidence:
         return value
 
 
-def _http_json_get(url, timeout=3.0):
+def _http_json_get(url, timeout=3.0, *, api_key=None):
     """Read a local runtime endpoint without installing or starting anything."""
     return _http_json_request(
         url,
         "GET",
+        api_key=api_key,
         timeout=timeout,
         max_response_bytes=INVENTORY_RESPONSE_MAX_BYTES,
     )
 
 
-def _http_json_post(url, payload, timeout=10.0):
+def _http_json_post(url, payload, timeout=10.0, *, api_key=None):
     """Send the single bounded generation probe used by verification."""
     return _http_json_request(
         url,
         "POST",
+        api_key=api_key,
         payload=payload,
         timeout=timeout,
         max_response_bytes=PROBE_RESPONSE_MAX_BYTES,
     )
 
 
+def _request_headers(api_key):
+    return {"Authorization": "Bearer " + api_key} if api_key else {}
+
+
 def _http_event_stream(url, payload, timeout=120.0, max_response_bytes=INVENTORY_RESPONSE_MAX_BYTES,
-                       connection_factory=None, clock=time.monotonic, include_progress=False):
+                       connection_factory=None, clock=time.monotonic, include_progress=False, api_key=None):
     """Yield bounded JSON events from a validated loopback streaming endpoint.
 
     Handles both server-sent events (``data: {...}`` lines terminated by
@@ -453,7 +459,7 @@ def _http_event_stream(url, payload, timeout=120.0, max_response_bytes=INVENTORY
             "POST",
             parsed.path or "/",
             body=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **_request_headers(api_key)},
         )
         _set_connection_timeout(connection, _deadline_remaining(deadline, clock))
         response = connection.getresponse()
@@ -529,6 +535,7 @@ def _http_json_request(
     max_response_bytes=PROBE_RESPONSE_MAX_BYTES,
     connection_factory=None,
     clock=time.monotonic,
+    api_key=None,
 ):
     """Exchange bounded JSON with one validated loopback endpoint."""
     parsed = _validated_loopback_url(url)
@@ -550,7 +557,7 @@ def _http_json_request(
             remaining,
         )
     body = None
-    headers = {}
+    headers = _request_headers(api_key)
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -724,7 +731,9 @@ class OllamaRuntimeClient:
 def _chat_request_payload(model, messages, max_tokens, tools=None, temperature=0, seed=0):
     payload = {"model": model, "messages": messages, "max_tokens": max_tokens,
                "stream": True, "stream_options": {"include_usage": True},
-               "temperature": temperature, "seed": seed}
+               "temperature": temperature}
+    if seed is not None:
+        payload["seed"] = seed
     if tools:
         payload["tools"] = tools
     return payload
@@ -733,11 +742,22 @@ def _chat_request_payload(model, messages, max_tokens, tools=None, temperature=0
 class OpenAICompatibleRuntimeClient:
     """Bounded adapter for an existing local OpenAI-compatible runtime."""
 
-    def __init__(self, name, base_url, http_get=None, http_post=None):
+    def __init__(self, name, base_url, http_get=None, http_post=None, *, api_key_file=None):
         self.name = name
+        self._base_url = _local_runtime_origin(base_url)
         self._http_get = http_get or _http_json_get
         self._http_post = http_post or _http_json_post
-        self._base_url = _local_runtime_origin(base_url)
+        self._stream = _http_event_stream
+        if api_key_file is not None:
+            from functools import partial
+            from .serving_access import read_access_key
+            try:
+                key, _ = read_access_key(api_key_file)
+            except (ValueError, OSError):
+                raise ValueError("Use an owned private serving key file.") from None
+            self._http_get = partial(_http_json_get, api_key=key)
+            self._http_post = partial(_http_json_post, api_key=key)
+            self._stream = partial(_http_event_stream, api_key=key)
 
     def list_models(self):
         return self._http_get("{0}/v1/models".format(self._base_url), timeout=3.0)
@@ -774,7 +794,7 @@ class OpenAICompatibleRuntimeClient:
         )
 
     def stream_generate(self, model, prompt, max_tokens, timeout=120.0):
-        return _http_event_stream(
+        return self._stream(
             "{0}/v1/chat/completions".format(self._base_url),
             {
                 "model": model,
@@ -789,7 +809,7 @@ class OpenAICompatibleRuntimeClient:
     def stream_chat(self, model, messages, max_tokens, timeout=120.0, tools=None,
                     temperature=0, seed=0, include_progress=False):
         payload = _chat_request_payload(model, messages, max_tokens, tools, temperature, seed)
-        return _http_event_stream("{0}/v1/chat/completions".format(self._base_url), payload,
+        return self._stream("{0}/v1/chat/completions".format(self._base_url), payload,
                                   timeout=timeout, include_progress=include_progress)
 
 

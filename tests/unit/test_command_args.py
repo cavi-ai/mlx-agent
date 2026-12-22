@@ -144,6 +144,11 @@ class CommandArgumentGrammarTests(unittest.TestCase):
             ("run --repo org/model --runtime mlx_lm --base-url http://example.com:8080", "endpoint must be a credential-free local HTTP URL"),
         ):
             self.assertRefused("bench", raw, message)
+        keyed = "run --runtime mlx_lm --base-url http://127.0.0.1:8090 --api-key-file /private/endpoint.key"
+        for workload in ("system-prefix", "mixed"):
+            raw = keyed + " --workload " + workload
+            self.assertAccepted("bench", raw, ["bench", *raw.split()])
+        self.assertRefused("bench", "run --runtime mlx_lm --api-key-file /private/endpoint.key", "Bench key requires an explicit")
         self.assertAccepted("bench", "aggregate --exports e --out o --json",
                             ["bench", "aggregate", "--exports", "e", "--out", "o", "--json"])
         cases = (

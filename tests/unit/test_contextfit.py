@@ -42,14 +42,15 @@ class ExtractArchitectureTests(unittest.TestCase):
         from mlx_agent.discovery import _kv_estimate, _memory_fit
         arch = extract_architecture(dict(num_hidden_layers=1, num_key_value_heads=1, head_dim=128,
                                          max_position_embeddings=4096))
-        size = 800_000_000 - 1024 * 512
+        budget = 800_000_000
+        size = budget - 1024 * 512
         for weights, expected in ((size, True), (size + 1, False)):
-            block = _kv_estimate(arch, weights, 1, 1024)
+            block = _kv_estimate(arch, weights, budget, 1024)
             self.assertEqual(block["kv_gb"], 0.0)
-            self.assertEqual(_memory_fit(weights, 1, 1024, arch, block), (expected, "context"))
-        self.assertEqual(_memory_fit(1, 100, 8192, arch, None), (False, "position_limit"))
-        self.assertEqual(_memory_fit(1, 100, 1024, None, None), (None, "context_unverified"))
-        self.assertEqual(_memory_fit(None, 100, 1024, arch, None), (None, "unknown"))
+            self.assertEqual(_memory_fit(weights, budget, 1024, arch, block), (expected, "context"))
+        self.assertEqual(_memory_fit(1, budget, 8192, arch, None), (False, "position_limit"))
+        self.assertEqual(_memory_fit(1, budget, 1024, None, None), (None, "context_unverified"))
+        self.assertEqual(_memory_fit(None, budget, 1024, arch, None), (None, "unknown"))
 
     def test_gqa_config(self):
         arch = extract_architecture(QWEN3_32B_CONFIG)

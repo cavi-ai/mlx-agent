@@ -7,6 +7,7 @@ import http.client
 import json
 import math
 import re
+import subprocess
 
 from .backends import (
     CONVERSION_BITS, choose_backend, component_matches, conversion_bits, load_manifests, load_registries, lookup,
@@ -173,16 +174,12 @@ def _runtime_features(model_type, config, matches, registry, identity):
 
 
 def _local_runtime_identity():
-    import sys
-    from pathlib import Path
     from .private_serve import runtime_python
-    from .shared_prefix_cache import identity_here
+    from .shared_prefix_cache import identity
     try:
-        if Path(runtime_python("mlx_lm.server")).parent == Path(sys.executable).parent:
-            return identity_here()
-    except (ImportError, OSError, ValueError):
-        pass
-    return None
+        return identity(runtime_python("mlx_lm.server"), require_supported=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def components(model_type, config, manifests, registries):
@@ -439,7 +436,7 @@ def resolve(text, revision=None, client=None, manifests=None, registries=None):
             text_config.setdefault("chat_template", tokenizer.get("chat_template"))
         matches = payload["components"][0]["matches"]
         if any(hit["backend"] == "mlx-lm" for hit in matches) or payload["model_type"] in ("nemotron_h", "dory2"):
-            identity = _local_runtime_identity() if registry.get("installed") else None
+            identity = _local_runtime_identity()
             payload["mlx_lm_features"] = _runtime_features(payload["model_type"], text_config, matches, registry, identity)
     payload["task"] = classify(
         source["repo"], tags=tags, pipeline_tag=payload["pipeline_tag"],

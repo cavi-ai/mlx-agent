@@ -57,7 +57,7 @@ def extract_architecture(config):
         "layers": layers,
         "kv_heads": kv_heads,
         "head_dim": head_dim,
-        "max_position_embeddings": _positive_int("max_position_embeddings", CONTEXT_MAX),
+        "max_position_embeddings": _positive_int("max_position_embeddings", _MAX_INT),
     }
     if config.get("model_type") == "nemotron_h":
         layout = _nemotron_layout(config, layers)

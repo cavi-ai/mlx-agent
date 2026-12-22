@@ -9,6 +9,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from .contracts import ResultEnvelope
@@ -159,7 +160,7 @@ def _community_bench_for(repo, chip):
     return result
 
 
-def _kv_estimate(architecture, weight_bytes, budget_gb, context_tokens):
+def _kv_estimate(architecture, weight_bytes, budget_bytes, context_tokens):
     """Round display values only after checking the byte budget."""
     if not isinstance(architecture, dict):
         return None
@@ -172,7 +173,6 @@ def _kv_estimate(architecture, weight_bytes, budget_gb, context_tokens):
 
     if kv_bytes_per_token(architecture) is None:
         return None
-    budget_bytes = float(budget_gb) * 800_000_000 if budget_gb is not None else None
     block = {
         "max_context_tokens": max_context_tokens(architecture, weight_bytes, budget_bytes),
         "dtype_bytes": DEFAULT_DTYPE_BYTES,
@@ -189,14 +189,14 @@ def _kv_estimate(architecture, weight_bytes, budget_gb, context_tokens):
     return block
 
 
-def _memory_fit(weight_bytes, budget_gb, context_tokens, architecture, kv):
+def _memory_fit(weight_bytes, budget_bytes, context_tokens, architecture, kv):
     if context_tokens is not None and architecture:
         cap = architecture.get("max_position_embeddings")
         if cap and context_tokens > cap:
             return False, "position_limit"
-    if weight_bytes is None or budget_gb is None:
+    if weight_bytes is None or budget_bytes is None:
         return None, "unknown"
-    if weight_bytes >= float(budget_gb) * 800_000_000:
+    if weight_bytes >= budget_bytes:
         return False, "weights"
     if context_tokens is None:
         return True, "weights"
@@ -472,11 +472,13 @@ class DiscoveryService:
         likes = model.get("likes", 0)
         trusted = publisher in REPUTABLE
         budget = request.memory_gb if request.memory_gb is not None else host_data.get("ram_gb")
+        usable_bytes = Decimal(str(budget)) * 800_000_000 if budget is not None else None
+        budget_bytes = int(usable_bytes) if usable_bytes is not None and usable_bytes.is_finite() else None
         architecture = enrichment.get("architecture")
-        kv_block = _kv_estimate(architecture, weight_bytes, budget, request.context_tokens)
+        kv_block = _kv_estimate(architecture, weight_bytes, budget_bytes, request.context_tokens)
         if kv_block and enrichment.get("architecture_source"):
             kv_block["src"] = enrichment["architecture_source"]
-        fits, basis = _memory_fit(weight_bytes, budget, request.context_tokens, architecture, kv_block)
+        fits, basis = _memory_fit(weight_bytes, budget_bytes, request.context_tokens, architecture, kv_block)
         community_bench = _community_bench_for(repo, host_data.get("chip"))
         rank_score = (1000000 if trusted else 0) + (quant_rank(repo) * 10000) + min(downloads, 9999) + min(likes, 999)
         metadata_available = enrichment.get("metadata_available") is True

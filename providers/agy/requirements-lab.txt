@@ -1,5 +1,5 @@
 pydantic==2.14.4
-typer==0.27.3
+typer==0.29.5
 click==8.5.1
 numpy==2.5.3
 pillow==13.0.0

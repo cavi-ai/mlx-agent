@@ -722,11 +722,15 @@ _BENCH_ORIGINS = {"ollama": "http://127.0.0.1:11434", "lmstudio": "http://127.0.
                   "strata": "http://127.0.0.1:8084", "splash": "http://127.0.0.1:8086"}
 
 
-def _bench_runtime_client(name, base_url=None):
+def _bench_runtime_client(name, base_url=None, *, api_key_file=None):
     from .verification import LMStudioRuntimeClient, MLXVLMRuntimeClient, OllamaRuntimeClient, OpenAICompatibleRuntimeClient
     if name not in _BENCH_ORIGINS:
         raise ValueError("unsupported bench runtime: {0}".format(name))
     origin = base_url or _BENCH_ORIGINS[name]
+    if api_key_file is not None:
+        if not base_url or name == "ollama":
+            raise ValueError("--api-key-file requires an explicit OpenAI-compatible loopback --base-url")
+        return OpenAICompatibleRuntimeClient(name, origin, api_key_file=api_key_file)
     if name == "ollama":
         return OllamaRuntimeClient(base_url=origin)
     if name == "lmstudio":
@@ -768,9 +772,10 @@ def _add_bench_arguments(parser):
     run.add_argument("--timeout", type=float, default=TIMEOUT_DEFAULT, help="total measurement deadline in seconds")
     run.add_argument("--export", default=None, help="append an anonymized result line to this JSONL file")
     run.add_argument("--base-url", default=None, help="loopback origin of the runtime (default: its standard port)")
+    run.add_argument("--api-key-file", help="private serving key for the explicit loopback origin")
     run.add_argument("--workload", default="chat", choices=WORKLOADS,
-                     help="chat, prefix (repeated 16k-token prefix), prefill (32k-token prompts), "
-                          "concurrent (parallel streams), replay (multi-turn sessions) or cold (first request to an unloaded JIT endpoint)")
+                     help="chat, prefix (16k user context), system-prefix (shared instructions), prefill (32k prompts), "
+                          "concurrent, replay, mixed (shared and unique sessions) or cold (unloaded JIT endpoint)")
     run.add_argument("--concurrency", type=int, default=CONCURRENCY_DEFAULT, help="concurrent streams (2-8) or replay sessions (1, 2, 4)")
     run.add_argument("--seed", type=int, default=42, help="synthetic replay workload seed")
     run.add_argument("--turns", type=int, default=3, help="conversation turns per replay session (1-8)")
@@ -842,7 +847,7 @@ def _run_bench(arguments):
         validate_workload(arguments.workload, arguments.runs, arguments.concurrency)
         if arguments.export and arguments.workload != "chat":
             raise ValueError("--export records the chat workload only")
-        client = _bench_runtime_client(arguments.runtime, arguments.base_url)
+        client = _bench_runtime_client(arguments.runtime, arguments.base_url, api_key_file=arguments.api_key_file)
         if arguments.workload == "cold":
             _require_unloaded_jit(arguments.base_url or _BENCH_ORIGINS[arguments.runtime], arguments.receipts_dir)
         chip = None
@@ -907,7 +912,7 @@ def _run_bench(arguments):
             print("  method:  {0}".format(measurement.measurement_method))
             if arguments.workload != "chat":
                 details = measurement.to_dict()
-                if arguments.workload == "replay":
+                if arguments.workload in ("replay", "mixed"):
                     print("  replay: " + json.dumps(details["replay"], sort_keys=True))
                 for label, key, unit in (("first ttft", "first_ttft_ms", " ms"), ("cached", "cached_tokens", " tokens"),
                                          ("prompt", "prompt_tokens", " tokens"), ("aggregate", "aggregate_end_to_end_toks", " tok/s")):
@@ -1420,6 +1425,7 @@ def _run_serve_key(arguments):
 
 
 def _run_serve(arguments):
+    from . import inference_defaults
     if arguments.serve_command == "key":
         return _run_serve_key(arguments)
     if arguments.serve_command == "tailnet":
@@ -1632,15 +1638,7 @@ def _run_serve(arguments):
             strata_context_tokens=arguments.strata_context_tokens,
             memory_policy=_start_memory_policy(arguments, runtime),
             thinking=arguments.thinking,
-            system_prompt=arguments.system_prompt,
-            default_temperature=arguments.default_temperature,
-            default_top_p=arguments.default_top_p,
-            default_top_k=arguments.default_top_k,
-            default_min_p=arguments.default_min_p,
-            default_repetition_penalty=arguments.default_repetition_penalty,
-            default_presence_penalty=arguments.default_presence_penalty,
-            default_frequency_penalty=arguments.default_frequency_penalty,
-            default_seed=arguments.default_seed,
+            **inference_defaults.plan_options(vars(arguments)),
             m5_prefill=arguments.m5_prefill,
             prompt_lookup=arguments.prompt_lookup,
             shared_prefix_cache_mib=arguments.shared_prefix_cache_mib,
@@ -2193,6 +2191,10 @@ def _intake_resolve_human(payload):
         lines.append("  backend: {0} ({1})".format(
             payload["backend"], "installed" if payload["backend_installed"] else "not installed"
         ))
+    features = payload.get("mlx_lm_features")
+    if features:
+        lines.append("  MLX-LM " + ", ".join(f"{name}={features[name]}" for name in
+                                            ("loader", "private_transport", "thinking", "shared_prefix")))
     task = payload.get("task")
     if task:
         lines.append("  task: {0} [{1}] via {2}".format(task["type"], ", ".join(task["use_cases"]), task["source"]))

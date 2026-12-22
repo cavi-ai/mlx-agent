@@ -25,6 +25,7 @@ MAX_ARGUMENT_BYTES = 4096
 MAX_OUTPUT_CHARS = 16384
 MAX_REQUEST_BYTES = 65536
 MAX_PENDING_TOOLS = 8
+DISPATCH_GRACE_SECONDS = 0.005
 TOOL_TIMEOUT_SECONDS = 660
 TOOL_NAME = "mlx_agent_execute"
 CAPABILITIES_TOOL_NAME = "mlx_agent_capabilities"
@@ -219,6 +220,16 @@ def _run_process(command, cancelled, timeout, env):
 
 
 def _execute_cli(argv, cancelled):
+    if argv == ["task", "capabilities", "--json"]:
+        # Only the fixed, stateless catalog may run inside the stdio process.
+        # Never redirect process-wide stdout while another request can reply.
+        stdout, stderr = _BoundedWriter(), _BoundedWriter()
+        if cancelled():
+            return _execution_result(130, stdout, stderr, "MCP tool call cancelled.")
+        from .task_cli import catalog_json
+        code, body = catalog_json()
+        stdout.write(body)
+        return _execution_result(code, stdout, stderr)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     source = str(Path(__file__).resolve().parents[1])
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, env.get("PYTHONPATH"))))
@@ -240,6 +251,11 @@ def _capabilities_definition():
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "outputSchema": _tool_definition()["outputSchema"],
     }
+
+
+def _catalog_argument_error():
+    message = "Unexpected parameter. Call mlx_agent_capabilities with an empty arguments object {}."
+    return _execution_result(2, _BoundedWriter(), _BoundedWriter(), message)
 
 
 def _valid_id(value):
@@ -282,10 +298,14 @@ def handle_request(request, core=None, execute=None):
             if not isinstance(params, dict):
                 raise CommandArgumentError("unknown tool")
             if params.get("name") == CAPABILITIES_TOOL_NAME:
-                if params.get("arguments", {}) != {}:
-                    raise CommandArgumentError("capabilities takes no arguments")
-                result = _tool_result({"capability": "task", "arguments": "capabilities --json"},
-                                      core=core, execute=execute)
+                arguments = params.get("arguments", {})
+                if not isinstance(arguments, dict):
+                    raise CommandArgumentError("arguments must be an object")
+                if arguments:
+                    result = _catalog_argument_error()
+                else:
+                    result = _tool_result({"capability": "task", "arguments": "capabilities --json"},
+                                          core=core, execute=execute)
             elif params.get("name") == TOOL_NAME:
                 result = _tool_result(params.get("arguments"), core=core, execute=execute)
             else:
@@ -332,9 +352,12 @@ def main():
     except (AttributeError, OSError):
         pass
 
-    def send(response):
+    def send(response, cancelled=None):
+        frame = json.dumps(response, separators=(",", ":")) + "\n"
         with reply_lock:
-            sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
+            if cancelled is not None and cancelled.is_set():
+                return
+            sys.stdout.write(frame)
             sys.stdout.flush()
 
     def execute(request, cancelled):
@@ -346,7 +369,7 @@ def main():
                 response = {"jsonrpc": "2.0", "id": request["id"],
                             "error": {"code": -32603, "message": "Could not complete the MLX-agent command."}}
             if not cancelled.is_set() and not output.poll(0):
-                send(response)
+                send(response, cancelled)
         except OSError:
             pass
 
@@ -378,9 +401,12 @@ def _run_session(send, execute):
                 if not pending:
                     return
                 identifier = next(iter(pending))
-                request, active = pending[identifier]
+                request, active, dispatch_at = pending[identifier]
             try:
-                execute(request, active)
+                # Let stdin consume an immediate cancellation before fast calls
+                # finish. Time spent waiting in the queue already counts.
+                if not active.wait(dispatch_at - time.monotonic()):
+                    execute(request, active)
             finally:
                 with ready:
                     pending.pop(identifier, None)
@@ -417,7 +443,7 @@ def _run_session(send, execute):
                         elif len(pending) >= MAX_PENDING_TOOLS:
                             error = {"code": -32000, "message": "MCP tool queue is full"}
                         else:
-                            pending[identifier] = (request, threading.Event())
+                            pending[identifier] = (request, threading.Event(), time.monotonic() + DISPATCH_GRACE_SECONDS)
                             ready.notify()
                     if error is not None:
                         send({"jsonrpc": "2.0", "id": identifier, "error": error})

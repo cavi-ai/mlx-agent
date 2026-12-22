@@ -157,16 +157,21 @@ def quant_rank(repo):
     return 0
 
 
-def resolve_ram(repo, enrichment):
+def resolve_weight_bytes(repo, enrichment):
     if enrichment.get("weight_bytes"):
-        return round(enrichment["weight_bytes"] / 1e9, 1), "estimated_from_weight_bytes"
+        return enrichment["weight_bytes"], "estimated_from_weight_bytes"
     if enrichment.get("params_total"):
         for pattern, value in QUANT_GB_PER_B:
             if pattern.search(repo):
-                return round(enrichment["params_total"] * value / 1e9, 1), "estimated_from_parameter_count"
-        return round(enrichment["params_total"] * 0.55 / 1e9, 1), "estimated_from_parameter_count"
+                return enrichment["params_total"] * value, "estimated_from_parameter_count"
+        return enrichment["params_total"] * 0.55, "estimated_from_parameter_count"
     estimate = name_ram_gb(repo)
-    return (estimate, "estimated_from_name") if estimate is not None else (None, None)
+    return (estimate * 1e9, "estimated_from_name") if estimate is not None else (None, None)
+
+
+def resolve_ram(repo, enrichment):
+    size, source = resolve_weight_bytes(repo, enrichment)
+    return (round(size / 1e9, 1) if size is not None else None), source
 
 
 def resolve_reasoning(repo, enrichment):
@@ -202,7 +207,8 @@ def render_md(report):
             ram = "{0}GB".format(item["est_ram_gb"]) if item.get("est_ram_gb") is not None else "?"
             reason = "⚠ {0}".format(item.get("reason_src") or "") if item.get("reasoning") else "no"
             license_name = (item.get("license") or "?") + (" 🔒" if item.get("gated") else "")
-            row = "| `{0}`{1} | {2} | {3} | {4} | {5} | {6} |".format(item["repo"], " ⭐" if item.get("trusted") else "", ram, reason, "✓" if item["fits"] else "✗", license_name, item["wiring"])
+            fit = "?" if item["fits"] is None else "✓" if item["fits"] else "✗"
+            row = "| `{0}`{1} | {2} | {3} | {4} | {5} | {6} |".format(item["repo"], " ⭐" if item.get("trusted") else "", ram, reason, fit, license_name, item["wiring"])
             if show_local:
                 row += " {0} |".format(item["local"]["status"])
             out.append(row)

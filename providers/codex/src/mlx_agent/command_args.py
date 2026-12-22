@@ -24,7 +24,6 @@ class CommandArgumentError(ValueError):
 _RUNTIMES = {"ollama", "lmstudio", "mlx_lm", "mlx-vlm", "litellm"}
 _WIRE_TARGETS = _RUNTIMES | {"openclaw"}
 _BENCH_RUNTIMES = _RUNTIMES | {"strata", "splash"}
-_BENCH_WORKLOADS = {"chat", "prefix", "prefill", "concurrent", "cold", "replay"}
 _ROLES = {role for role, _keywords, _label in ROLES}
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,191}$")
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}$")
@@ -249,6 +248,7 @@ def _parse_wire(tokens):
 
 
 def _parse_bench(tokens):
+    from .bench import WORKLOADS
     if not tokens or tokens[0] not in {"run", "aggregate", "coding"}:
         raise CommandArgumentError("Bench requires the run, aggregate or coding action")
     if tokens[0] == "aggregate":
@@ -256,7 +256,7 @@ def _parse_bench(tokens):
     if tokens[0] == "coding":
         return _parse_bench_coding(tokens)
     argv, index = ["bench", "run"], 1
-    replay = any(pair == ("--workload", "replay") for pair in zip(tokens, tokens[1:]))
+    replay = any(flag == "--workload" and value in ("replay", "mixed") for flag, value in zip(tokens, tokens[1:]))
     seen = {}
     values = {
         "--repo": (lambda value: _model(value), "repo"),
@@ -267,7 +267,8 @@ def _parse_bench(tokens):
         "--timeout": (lambda value: _decimal(value, "timeout", 1, 600), "timeout"),
         "--export": (lambda value: _path(value, "export"), "export"),
         "--base-url": (_endpoint, "base-url"),
-        "--workload": (lambda value: value if value in _BENCH_WORKLOADS else None, "workload"),
+        "--api-key-file": (lambda value: _path(value, "api-key-file"), "api-key-file"),
+        "--workload": (lambda value: value if value in WORKLOADS else None, "workload"),
         "--concurrency": (lambda value: _integer(value, "concurrency", 1 if replay else 2, 8), "concurrency"),
         "--turns": (lambda value: _integer(value, "turns", 1, 8), "turns"),
         "--seed": (lambda value: _integer(value, "seed", 0, 2147483647), "seed"),
@@ -296,6 +297,8 @@ def _parse_bench(tokens):
             raise CommandArgumentError("unsupported Bench argument: {0}".format(flag))
     if "--runtime" not in seen:
         raise CommandArgumentError("Bench run requires --runtime")
+    if "--api-key-file" in seen and ("--base-url" not in seen or seen["--runtime"] == "ollama"):
+        raise CommandArgumentError("Bench key requires an explicit OpenAI-compatible loopback --base-url")
     if "--repo" not in seen and seen["--runtime"] != "mlx_lm":
         raise CommandArgumentError("Bench run requires --repo")
     return argv

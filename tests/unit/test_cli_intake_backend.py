@@ -31,6 +31,25 @@ def run(argv):
 
 
 class IntakeCliTests(unittest.TestCase):
+    def test_loader_and_runtime_evidence_are_independent(self):
+        from mlx_agent.intake import _runtime_features
+        from mlx_agent.shared_prefix_cache import UPSTREAM, VERSIONS
+        facts = {"versions": VERSIONS, "sources": UPSTREAM}
+        registry = {"source": "installed"}
+        hits = [{"backend": "mlx-lm"}]
+        hybrid = _runtime_features("nemotron_h", {}, hits, registry, dict(facts, sources={}))
+        self.assertEqual(hybrid["loader"], "installed")
+        self.assertEqual(hybrid["shared_prefix"], "incompatible_state")
+        self.assertEqual(hybrid["private_transport"], "unmeasured")
+        other = _runtime_features("dory2", {}, [], registry, None)
+        self.assertEqual(other["loader"], "unrecognized")
+        self.assertEqual(other["shared_prefix"], "unmeasured")
+        dense = _runtime_features("qwen3", {"chat_template": "{{ enable_thinking }}"}, hits, registry, facts)
+        self.assertEqual(dense["thinking"], "template_option")
+        self.assertEqual(dense["shared_prefix"], "runtime_match")
+        rendered = cli._intake_resolve_human(dict(RESOLVED, mlx_lm_features=hybrid))
+        self.assertIn("shared_prefix=incompatible_state", rendered)
+
     def test_local_destinations_refuse_unresolved_revisions(self):
         with patch("mlx_agent.intake_fetch.start_fetch") as start:
             code, output = run(["intake", "fetch", "org/model", "--local-dir", "/models/new", "--json"])

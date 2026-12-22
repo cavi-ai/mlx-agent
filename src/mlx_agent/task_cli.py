@@ -81,8 +81,7 @@ def _bounded(envelope):
     return payload
 
 
-def run(arguments):
-    action = arguments.task_command
+def _response(action, arguments):
     operation = "task." + action
     try:
         store = TaskStore(arguments.state_dir) if action != "capabilities" else None
@@ -125,5 +124,16 @@ def run(arguments):
         payload = _bounded(envelope)
     except TaskError as error:
         payload = ResultEnvelope.fail(operation, error.code, redact_secrets(str(error))[:2000], error.remediation[:1000]).to_dict()
+    return payload
+
+
+def catalog_json():
+    """Render the fixed public catalog without a model path or task store."""
+    payload = _response("capabilities", None)
+    return (0 if payload["status"] == "ok" else 2), encoded(payload).decode() + "\n"
+
+
+def run(arguments):
+    payload = _response(arguments.task_command, arguments)
     print(encoded(payload if arguments.json else payload.get("data") if payload["status"] == "ok" else payload).decode())
     return 0 if payload["status"] == "ok" else 2

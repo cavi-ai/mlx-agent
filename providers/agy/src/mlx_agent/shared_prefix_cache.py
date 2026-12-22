@@ -31,13 +31,13 @@ def identity_here():
     return facts
 
 
-def identity(python):
+def identity(python, *, require_supported=True):
     code = ('import sys,json;sys.path.insert(0,sys.argv[1]);'
             'from mlx_agent.shared_prefix_cache import identity_here;print(json.dumps(identity_here()))')
     result = subprocess.run([python, '-I', '-B', '-c', code, str(Path(__file__).resolve().parents[1])],
                             check=True, capture_output=True, text=True, timeout=10)
     facts = json.loads(result.stdout)
-    if not supported(facts):
+    if require_supported and not supported(facts):
         raise ValueError('Unsupported MLX-LM runtime versions.')
     return facts
 

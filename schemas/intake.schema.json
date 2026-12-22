@@ -14,6 +14,21 @@
     "reasons": {"type": "array", "items": {"enum": ["gated", "not_found_or_private", "hub_unreachable", "no_config", "arch_not_in_registry", "custom_code", "subfolder_not_found", "conversion_unavailable"]}},
     "backend": {"type": ["string", "null"]},
     "backend_installed": {"type": "boolean"},
+    "mlx_lm_features": {
+      "type": "object", "additionalProperties": false,
+      "required": ["loader", "private_transport", "thinking", "shared_prefix"],
+      "properties": {
+        "loader": {"enum": ["snapshot", "installed", "unrecognized"]},
+        "private_transport": {"enum": ["runtime_match", "unmeasured"]},
+        "thinking": {"enum": ["template_option", "unmeasured"]},
+        "shared_prefix": {"enum": ["runtime_match", "incompatible_runtime", "incompatible_state", "unmeasured"]},
+        "versions": {
+          "type": "object", "additionalProperties": false,
+          "required": ["mlx", "mlx-metal", "mlx-lm"],
+          "properties": {"mlx": {"type": "string"}, "mlx-metal": {"type": "string"}, "mlx-lm": {"type": "string"}}
+        }
+      }
+    },
     "model_type": {"type": ["string", "null"]},
     "components": {"type": "array", "items": {"$ref": "#/$defs/component"}},
     "task": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/task"}]},

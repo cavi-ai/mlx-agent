@@ -93,6 +93,22 @@ class BenchBoundsTests(unittest.TestCase):
 
 
 class BenchMeasurementTests(unittest.TestCase):
+    def test_system_workloads_share_only_instruction_segments_and_allow_batching(self):
+        from mlx_agent.bench import mixed_messages, workload_prompt
+        from mlx_agent.shared_prefix_cache import eligible_prefix
+        from mlx_agent.verification import _chat_request_payload
+        first, second = (workload_prompt("system-prefix", i, "a") for i in (0, 1))
+        self.assertEqual(first[0], second[0])
+        self.assertNotEqual(first[1], second[1])
+        self.assertNotEqual(first[0], workload_prompt("system-prefix", 0, "b")[0])
+        self.assertEqual(eligible_prefix([1, 2, 3], [[1, 2], [3]], ["system", "user"], [1, 2, 4], first), (1, 2))
+        self.assertNotIn("seed", _chat_request_payload("model", first, 16, seed=None))
+        self.assertEqual(_chat_request_payload("model", first, 16)["seed"], 0)
+        for category in ("shared", "short", "unique"):
+            a, b = (mixed_messages("a", category, index, 1, str(index)) for index in (1, 2))
+            self.assertEqual(a[0] == b[0], category == "shared")
+            self.assertEqual(len(a), 1 if category == "short" else 2)
+
     def test_model_not_serving_is_classified(self):
         runtime = FakeStreamingRuntime(["other/model"])
         with self.assertRaises(BenchError) as caught:
@@ -497,6 +513,16 @@ if __name__ == "__main__":
 
 
 class ReplayTests(unittest.TestCase):
+    def test_mixed_rates_keep_timeouts_in_the_planned_count(self):
+        from mlx_agent.bench import mixed_summary
+        rows = [dict(category="short", status="success", ttft_ms=5, elapsed_ms=25),
+                dict(category="unique", status="timeout")]
+        report = mixed_summary(rows, 2, 10, 100)
+        self.assertEqual(report["within_budget_fraction"], 0.5)
+        self.assertEqual(report["categories"]["short"]["within_budget_fraction"], 1)
+        self.assertEqual(report["categories"]["unique"]["within_budget_fraction"], 0)
+        self.assertEqual(report["categories"]["unique"]["timeouts"], 1)
+
     def test_replay_counts_only_in_budget_successes(self):
         from mlx_agent.bench import replay_summary
         rows = [dict(status="success", ttft_ms=4, elapsed_ms=10),

@@ -151,6 +151,23 @@ class ResolveTests(unittest.TestCase):
         self.validator.validate(payload)
         return payload
 
+    def test_resolve_checks_a_serving_runtime_outside_the_cli_environment(self):
+        from mlx_agent.shared_prefix_cache import UPSTREAM, VERSIONS
+
+        client = FakeClient(info=repo_info("qwen2"), files={"config.json": '{"model_type": "qwen2"}'})
+        python = "/serving-venv/bin/python"
+        facts = {"versions": VERSIONS, "sources": UPSTREAM}
+        with mock.patch("mlx_agent.private_serve.runtime_python", return_value=python) as locate, \
+                mock.patch("mlx_agent.shared_prefix_cache.identity", return_value=facts) as probe:
+            result = self.run_resolve(client)
+
+        locate.assert_called_once_with("mlx_lm.server")
+        probe.assert_called_once_with(python, require_supported=False)
+        features = result["mlx_lm_features"]
+        self.assertEqual(features["versions"], VERSIONS)
+        self.assertEqual(features["private_transport"], "runtime_match")
+        self.assertEqual(features["shared_prefix"], "runtime_match")
+
     def test_cached_reports_a_complete_snapshot_of_the_resolved_revision(self):
         from tempfile import TemporaryDirectory
 

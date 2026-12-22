@@ -335,10 +335,20 @@ class ScanTests(unittest.TestCase):
 
 
 class PairingTests(unittest.TestCase):
+    def completed(self, receipt):
+        directory = Path(receipt["out"]).resolve()
+        fields = dict(source=receipt["source"], out=str(directory), q_bits=4, launch_id="a" * 32,
+                      preview_hash="b" * 64, backend="mlx-lm")
+        evidence = dict(fields, schema_version="1.1", tool="mlx-agent.convert",
+                        output_fingerprint=conversion_fingerprint(directory, "mlx-lm"))
+        (directory / gguf.PROVENANCE_NAME).write_text(json.dumps(evidence))
+        return dict(fields, require_completion=True, completed_at="finished", exit_status="done",
+                    completion_observed=True, exit_code=0)
+
     def setUp(self):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.root = Path(self.directory.name)
+        self.root = Path(self.directory.name).resolve()
 
     def _entry(self, filename, **kwargs):
         return describe_gguf(write_gguf(self.root / filename, **kwargs))
@@ -367,16 +377,21 @@ class PairingTests(unittest.TestCase):
         outputs = [{"path": "/mlx/ab", "name": "ab", "model_key": "ab-mlx-4bit", "provenance": None}]
         self.assertEqual(pair_conversions([entry], outputs)[0]["status"], "pending")
 
-    def test_receipt_pairs_when_output_exists(self):
+    def test_receipt_pairs_only_verified_output(self):
         entry = self._entry("beta-model-Q8_0.gguf", name="Beta Model")
         out = write_mlx_output(self.root / "beta-out")
         receipts = [{
             "source": {"kind": "gguf", "signature": entry["signature"]},
             "out": str(out),
         }]
-        paired = pair_conversions([entry], [], receipts)
+        self.assertEqual(pair_conversions([entry], [], receipts)[0]["status"], "pending")
+        receipt = self.completed(receipts[0])
+        paired = pair_conversions([entry], [], [receipt])
         self.assertEqual(paired[0]["status"], "converted")
         self.assertEqual(paired[0]["evidence"], "receipt")
+        (out / "model.safetensors").write_bytes(b"changed")
+        candidate = dict(path=receipt["out"], model_key=entry["model_key"])
+        self.assertEqual(pair_conversions([entry], [candidate], [receipt])[0]["status"], "pending")
 
     def test_repeated_monitored_conversions_pair_only_completed_outputs(self):
         source = write_gguf(self.root / "gguf" / "beta-model-Q8_0.gguf", name="Beta Model")
@@ -425,12 +440,12 @@ class PairingTests(unittest.TestCase):
             "source": {"kind": "gguf", "path": "/removed/Epsilon-Q4_K_M.gguf", "projector": {"path": str(received)}},
             "out": str(receipt_out),
         }]
-        report = inventory([self.root], receipts=receipts)
+        report = inventory([self.root], receipts=[self.completed(receipts[0])])
         models = {item["path"]: item for item in report["models"]}
         self.assertEqual((models[str(attached)]["status"], models[str(attached)]["outputs"]),
                          ("converted", [str(base_out)]))
         self.assertEqual((models[str(received)]["status"], models[str(received)]["evidence"]),
-                         ("converted", "receipt"))
+                         ("converted", "provenance"))
         self.assertEqual(models[str(loose)]["status"], "companion")
         self.assertEqual((models[str(drafter)]["status"], models[str(drafter)]["evidence"]), ("companion", "drafter"))
         self.assertEqual((report["pending"], report["totals"]["pending"]), ([], 0))
@@ -466,6 +481,7 @@ class PairingTests(unittest.TestCase):
         self.assertEqual((model["status"], model["outputs"]), ("companion", []))
 
         write_mlx_output(out)
+        receipt = self.completed(receipt)
         model, = inventory([gguf_root], receipts=[receipt])["models"]
         self.assertEqual((model["status"], model["outputs"], model["evidence"]),
                          ("converted", [str(out)], "receipt"))
@@ -478,6 +494,7 @@ class PairingTests(unittest.TestCase):
         out = write_mlx_output(self.root / "model-MLX")
         receipt = {"source": {"projector": {"path": str(projector), "signature": file_signature(projector)}},
                    "out": str(out)}
+        receipt = self.completed(receipt)
         write_gguf(projector, architecture="clip", padding=b"new")
 
         model, = inventory([self.root], receipts=[receipt])["models"]

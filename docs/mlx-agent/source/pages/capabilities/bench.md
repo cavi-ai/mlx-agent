@@ -162,7 +162,7 @@ python3 scripts/answer_quality.py --suite selection --score < selective.jsonl
 
 In `selective` mode, `--verify-arithmetic` solves supported explicit calculations
 before generation. These rows have `verification` set to `calculated`, zero model
-requests and an empty `model_answer`. They earn no credit under `--model-only`.
+requests and an empty `model_answer`. The model-only denominator excludes these rows.
 An all-calculation batch can skip loading the tokenizer and weights. Omit
 all verification options to get a model answer for every question.
 
@@ -230,7 +230,7 @@ To check sensitivity to option order, add `--rotate-choices` to the export
 and repeat both runs. This moves the first option to the end, preserving
 the question ID, sampling seed and correct label. Compare answers by ID
 and score each order separately. Use the baseline for model accuracy.
-`--model-only` counts skipped predictions as misses on the verified run.
+`--model-only` scores observed, nontruncated predictions. The `attribution` report lists unobserved IDs, verification labels, and changed answers.
 
 For generated rows with request counts, `coverage.model_on_attempts` scores
 only questions that reached the model. `solver_only` counts questions with
@@ -408,7 +408,17 @@ omit the replacement fact and both answer keys.
 PYTHONPATH=src python3 -m unittest tests.unit.test_answer_choices.SemanticChoiceTests.test_removing_a_deciding_fact_withholds_the_proof_for_both_completions
 ```
 
+The `facts` suite tests questions that mix wording within one prompt. For a paired run, export both prompt sets with `--with-formats`; the scorer checks the question IDs, wording and option order before joining the model answers.
+
+```bash
+python3 scripts/answer_quality.py --suite facts --score --pair checked-prompts.jsonl model-prompts.jsonl model-answers.jsonl < checked-answers.jsonl
+```
+
+With `--compare-variants`, pass one `--pair` per variant in wording order. The accuracy difference is final minus model accuracy. The 95% bootstrap interval resamples complete scenarios within each family, keeping variants together.
+
 ## Workloads
+
+`system-prefix` measures exactly `--runs` requests, with a minimum of three. It starts with an initial instruction, repeats it for distinct questions, and changes it for the final request. `mixed` retains every planned request in the instruction cohorts, including failures. The cache cohorts distinguish observed hits, misses and unknowns. Queue wait uses the server's admission timestamp when available.
 
 `--workload` selects what each run sends; `chat`, the default, is the measurement above.
 

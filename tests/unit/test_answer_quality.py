@@ -21,6 +21,27 @@ def invoke(*options, answers=()):
 
 
 class AnswerQualityTests(unittest.TestCase):
+    def test_deductions_are_not_model_misses_and_pairing_checks_choice_order(self):
+        prompts = list(map(json.loads, invoke("--suite", "facts", "--prompts", "--with-formats").stdout.splitlines()))
+        cases = list(map(json.loads, (ROOT / "benchmarks/facts-holdout.jsonl").read_text().splitlines()))
+        rows = [dict(id=c["id"], answer=c["expected"], model_answer="", verification="deduced") for c in cases]
+        rows[1].update(model_answer=rows[1]["answer"], verification="confirmed")
+        rows[2].update(model_answer="incorrect", verification="corrected")
+        args = ("--suite", "facts", "--score")
+        attribution = json.loads(invoke(*args, answers=rows).stdout)["attribution"]
+        self.assertEqual(attribution["deduced"], len(rows) - 2)
+        self.assertEqual((attribution["model"]["correct"], attribution["model"]["total"]), (1, 2))
+        with tempfile.TemporaryDirectory() as folder:
+            original, reordered, model = [Path(folder) / name for name in ("a", "b", "answers")]
+            original.write_text("".join(json.dumps(row) + "\n" for row in prompts))
+            reordered.write_text(original.read_text())
+            model.write_text("".join(json.dumps(row) + "\n" for row in reversed(rows)))
+            pair = (*args, "--pair", original, reordered, model)
+            self.assertEqual(invoke(*pair, answers=rows).returncode, 0)
+            prompts[0]["choices"].reverse()
+            reordered.write_text("".join(json.dumps(row) + "\n" for row in prompts))
+            self.assertEqual(invoke(*pair, answers=rows).returncode, 2)
+
     def test_attempts_exclude_solver_only_rows_and_pair_by_id(self):
         rows = [dict(id=c["id"], answer=c["expected"], requests=1) for c in CASES]
         control = [dict(r) for r in reversed(rows)]
@@ -121,7 +142,7 @@ class AnswerQualityTests(unittest.TestCase):
             result = invoke(*args, "--model-only", answers=rows)
             self.assertEqual(result.returncode, 0, result.stderr)
             report = json.loads(result.stdout)
-            self.assertEqual((report["correct"], report["total"]), (85, 96))
+            self.assertEqual((report["correct"], report["total"]), (85, 92))
             self.assertEqual(report["scenarios"], dict(total=32, all_correct=27, consistent_wrong=1,
                                                        changed=1, incomplete=3))
             self.assertEqual(report["scenario_ids"]["changed"], [rows[1]["id"]])
@@ -244,7 +265,7 @@ class AnswerQualityTests(unittest.TestCase):
         raw = json.loads(invoke(*args, "--model-only", answers=replies).stdout)
         self.assertEqual((verified["correct"], raw["correct"]), (95, 94))
         self.assertEqual({k: v["total"] for k, v in raw["categories"].items()},
-                         {"expression": 32, "story": 32, "choice": 32})
+                         {"expression": 32, "story": 32, "choice": 31})
         del replies[-1]["model_answer"]
         self.assertEqual(invoke(*args, "--model-only", answers=replies).returncode, 2)
         self.assertEqual(invoke("--prompts", "--model-only").returncode, 2)

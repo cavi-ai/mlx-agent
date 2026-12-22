@@ -177,7 +177,7 @@ def run(request_path, readiness_timeout=15):
                         "model_type": plan.get("model_type"), "recipe": plan.get("recipe"),
                         "launch_id": request["launch_id"], "attempt_id": request.get("attempt_id"),
                         "preview_hash": plan["preview_hash"], "out": str(output),
-                        "output_fingerprint": conversion_fingerprint(output)}
+                        "output_fingerprint": conversion_fingerprint(output, plan.get("backend"))}
                     if plan.get("port_converter"):
                         evidence["port"] = plan["port_converter"]
                     try:

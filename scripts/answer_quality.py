@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import random
 import re
 import sys
 
@@ -11,8 +12,9 @@ SUITES = {"short": "answer-quality.jsonl", "reasoning": "reasoning-holdout.jsonl
           "verification": "verification-holdout.jsonl", "selection": "selection-holdout.jsonl",
           "choices": "choice-holdout.jsonl", "semantic": "semantic-holdout.jsonl",
           "constraints": "constraint-holdout.jsonl", "totals": "totals-holdout.jsonl",
-          "wording": "wording-holdout.jsonl", "context": "context-holdout.jsonl"}
-VARIABLE_CHOICE_SUITES = ("constraints", "totals")
+          "wording": "wording-holdout.jsonl", "context": "context-holdout.jsonl",
+          "facts": "facts-holdout.jsonl"}
+VARIABLE_CHOICE_SUITES = ("constraints", "totals", "facts")
 VARIANT_SUITES = ("wording", "context")
 CHOICE_SUITES = ("choices", "semantic", *VARIANT_SUITES, *VARIABLE_CHOICE_SUITES)
 ANSWER_LINE = re.compile(
@@ -103,7 +105,62 @@ def _coverage(cases, rows):
             "regressed_ids": sorted(regressed)}
 
 
-def _score_and_answers(cases, lines, model_only, baseline=None):
+def _indexed(path):
+    rows = {}
+    with path.open(encoding="utf-8") as lines:
+        for line in lines:
+            row = json.loads(line)
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] in rows:
+                raise ValueError("Expected unique string identifiers for paired comparison.")
+            rows[row["id"]] = row
+    return rows
+
+
+def _aligned_models(cases, files, variant):
+    direct, comparison, predictions = map(_indexed, files)
+    ids = {case["id"] for case in cases}
+    if any(rows.keys() != ids for rows in (direct, comparison, predictions)):
+        raise ValueError("Paired question IDs do not match.")
+    for case in cases:
+        key = case["id"]
+        prompt = case["prompt"] if not variant else case["alternatives"][variant - 1]
+        row = direct[key]
+        if (row != comparison[key] or (row.get("prompt"), row.get("choices")) not in
+                [choice_prompt(prompt, rotate, variable=True) for rotate in (False, True)]):
+            raise ValueError(f"Paired wording or option order mismatch for {key}.")
+        if (not isinstance(predictions[key].get("model_answer"), str)
+                or not isinstance(predictions[key].get("truncated", False), bool)):
+            raise ValueError(f"Expected a model answer and valid truncation flag for {key}.")
+    return predictions
+
+
+def _attribution(cases, rows, model_rows, exact):
+    labels, observed, hits, changed, deductions = {}, set(), set(), set(), set()
+    for case in cases:
+        key = case["id"]
+        row, model = rows[key], model_rows[key]
+        label = row.get("verification", "unreported")
+        prediction = model.get("model_answer", "")
+        if not isinstance(label, str) or not isinstance(prediction, str):
+            raise ValueError(f"Expected a verification label and string model answer for {key}.")
+        labels[label] = labels.get(label, 0) + 1
+        if label == "deduced":
+            deductions.add(key)
+        if not prediction.strip() or model.get("truncated"):
+            continue
+        observed.add(key)
+        if prediction.strip() == case["expected"]:
+            hits.add(key)
+        if not row.get("truncated") and isinstance(row.get("answer"), str) and row["answer"].strip() != prediction.strip():
+            changed.add(key)
+    return {"verification": labels, "deduced": len(deductions), "questions": len(cases),
+            "model": summary([case for case in cases if case["id"] in observed], hits),
+            "unobserved_ids": sorted(rows.keys() - observed), "changed_ids": sorted(changed),
+            "wrong_proof_ids": sorted(deductions - exact),
+            "source": "inline" if model_rows is rows else "paired"}
+
+
+def _score_and_answers(cases, lines, model_only, baseline=None, matched=None):
     pending = {case["id"]: case for case in cases}
     field = "model_answer" if model_only else "answer"
     exact, content, truncated = set(), set(), set()
@@ -131,7 +188,12 @@ def _score_and_answers(cases, lines, model_only, baseline=None):
             content.add(case["id"])
     if pending:
         raise ValueError(f"Missing answers for {len(pending)} questions.")
-    report = {**summary(cases, exact), "content": summary(cases, content),
+    attribution = _attribution(cases, rows, rows if matched is None else matched, exact)
+    if model_only:
+        attribution.pop("wrong_proof_ids")
+    unobserved = set(attribution["unobserved_ids"])
+    scored = [case for case in cases if not model_only or case["id"] not in unobserved]
+    report = {**summary(scored, exact), "content": summary(scored, content), "attribution": attribution,
               "content_only_ids": sorted(content - exact), "truncated_ids": sorted(truncated)}
     if baseline or any("requests" in row for row in rows.values()):
         report["coverage"] = coverage = _coverage(cases, rows)
@@ -149,17 +211,39 @@ def _score_and_answers(cases, lines, model_only, baseline=None):
     return report, answers
 
 
-def score(cases, lines, *, model_only=False, baseline=None):
-    return _score_and_answers(cases, lines, model_only, baseline)[0]
+def score(cases, lines, *, model_only=False, baseline=None, pair=None):
+    matched = _aligned_models(cases, pair, 0) if pair else None
+    return _score_and_answers(cases, lines, model_only, baseline, matched)[0]
 
 
-def compare_variants(cases, first, paths, *, model_only=False, baselines=None):
+def _paired_delta(cases, reports):
+    """Resample each scenario together with its wording variants."""
+    groups = {}
+    for case in cases:
+        key = case["id"]
+        if any(key in r["attribution"]["unobserved_ids"] or key in r["truncated_ids"] for r in reports):
+            continue
+        delta = sum(int(key in r["attribution"]["model"]["missed_ids"]) - int(key in r["missed_ids"])
+                    for r in reports) / len(reports)
+        groups.setdefault(case["category"], []).append(delta)
+    result = {}
+    rng = random.Random(42)
+    for family, values in groups.items():
+        count = len(values)
+        draws = sorted(sum(rng.choices(values, k=count)) / count for _ in range(2000)) if count > 1 else []
+        result[family] = {"scenarios": count, "accuracy_delta": sum(values) / count,
+                          "bootstrap_95": [draws[49], draws[1949]] if draws else None}
+    return result
+
+
+def compare_variants(cases, first, paths, *, model_only=False, baselines=None, pairs=None):
     """Align by scenario ID. Repeating an empty or invalid prediction is not agreement."""
     baselines = baselines or [None] * (1 + len(paths))
-    runs = [_score_and_answers(cases, first, model_only, baselines[0])]
-    for path, baseline in zip(paths, baselines[1:], strict=True):
+    matched = [_aligned_models(cases, files, index) for index, files in enumerate(pairs)] if pairs else [None] * len(baselines)
+    runs = [_score_and_answers(cases, first, model_only, baselines[0], matched[0])]
+    for path, baseline, pair in zip(paths, baselines[1:], matched[1:], strict=True):
         with path.open(encoding="utf-8") as lines:
-            runs.append(_score_and_answers(cases, lines, model_only, baseline))
+            runs.append(_score_and_answers(cases, lines, model_only, baseline, pair))
     groups = {"all_correct": [], "consistent_wrong": [], "changed": [], "incomplete": []}
     for case in cases:
         key = case["id"]
@@ -175,7 +259,8 @@ def compare_variants(cases, first, paths, *, model_only=False, baselines=None):
             outcome = "consistent_wrong"
         groups[outcome].append(key)
     reports = [report for report, _ in runs]
-    return {"total": len(cases) * len(runs), "correct": sum(r["correct"] for r in reports),
+    return {"total": sum(r["total"] for r in reports), "correct": sum(r["correct"] for r in reports),
+            **({"paired_by_family": _paired_delta(cases, reports)} if pairs else {}),
             "variants": reports, "scenarios": {"total": len(cases), **{k: len(v) for k, v in groups.items()}},
             "scenario_ids": groups}
 
@@ -221,7 +306,7 @@ def main():
     parser.add_argument("--suite", choices=SUITES, default="short",
                         help="short (32, default), reasoning (80), verification (96), selection (48), "
                              "choices (64), semantic (64), constraints (80), totals (80), "
-                             "wording (32 x 3) or context (40 x 3)")
+                             "wording (32 x 3), context (40 x 3) or facts (8)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prompts", action="store_true", help="emit one ID and prompt per line")
     mode.add_argument("--score", action="store_true", help="read one ID and answer per line from stdin")
@@ -231,8 +316,12 @@ def main():
                         help="compare wording answers from stdin with two more JSONL files")
     parser.add_argument("--model-only", action="store_true",
                         help="score model_answer without credit for solver-only answers")
-    parser.add_argument("--baseline", type=Path, nargs="+", metavar="JSONL",
+    reference = parser.add_mutually_exclusive_group()
+    reference.add_argument("--baseline", type=Path, nargs="+", metavar="JSONL",
                         help="compare with one complete independent model run per wording")
+    reference.add_argument("--pair", action="append", type=Path, nargs=3,
+                        metavar=("PROMPTS", "MODEL_PROMPTS", "MODEL_ANSWERS"),
+                        help="compare model answers after checking prompt wording and choice order")
     parser.add_argument("--rotate-choices", action="store_true",
                         help="move the first option to the end for " + ", ".join(CHOICE_SUITES))
     parser.add_argument("--with-formats", action="store_true",
@@ -246,6 +335,9 @@ def main():
         parser.error("--model-only requires --score")
     if args.baseline and (not args.score or args.model_only or len(args.baseline) != (3 if args.compare_variants else 1)):
         parser.error("--baseline requires final-answer scoring and one model run per wording")
+    if args.pair and (not args.score or args.model_only or args.suite not in CHOICE_SUITES
+                      or len(args.pair) != (3 if args.compare_variants else 1)):
+        parser.error("--pair requires final-answer choice scoring and one prompt pair per wording")
     if args.rotate_choices and (not args.prompts or args.suite not in CHOICE_SUITES):
         parser.error("--rotate-choices requires --prompts with one of " + ", ".join(CHOICE_SUITES))
     if args.with_formats and (not args.prompts or args.suite == "short"):
@@ -271,11 +363,12 @@ def main():
                 print(json.dumps(item))
         elif args.compare_variants:
             report = compare_variants(cases, sys.stdin, args.compare_variants, model_only=args.model_only,
-                                      baselines=args.baseline)
+                                      baselines=args.baseline, pairs=args.pair)
             print(json.dumps(report, sort_keys=True))
         else:
             print(json.dumps(score(cases, sys.stdin, model_only=args.model_only,
-                                   baseline=args.baseline[0] if args.baseline else None), sort_keys=True))
+                                   baseline=args.baseline[0] if args.baseline else None,
+                                   pair=args.pair[0] if args.pair else None), sort_keys=True))
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

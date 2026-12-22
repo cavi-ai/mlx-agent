@@ -93,9 +93,10 @@ def fingerprint(path, exclude=()):
     return hashlib.sha256(json.dumps(identities(path, exclude), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def conversion_fingerprint(path):
+def conversion_fingerprint(path, backend=None):
     files = identities(path, exclude=("mlx-converter.json",))
-    if not any(item["bytes"] and item["path"].endswith((".safetensors", ".npz", ".npy")) for item in files):
+    suffixes = (".safetensors",) if backend in (None, "mlx-lm") else (".safetensors", ".npz", ".npy")
+    if not any(item["bytes"] and item["path"].endswith(suffixes) for item in files):
         raise ValueError("The conversion produced no nonempty model weights.")
     return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

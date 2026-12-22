@@ -59,11 +59,56 @@ def summary(cases, correct):
             "missed_ids": sorted(case["id"] for case in cases if case["id"] not in correct)}
 
 
-def _score_and_answers(cases, lines, model_only):
+def _coverage(cases, rows):
+    attempts, correct, avoided, corrected, regressed, abstained = set(), set(), set(), set(), set(), set()
+    calls = 0
+    labels = {}
+    for case in cases:
+        key = case["id"]
+        row = rows[key]
+        if "requests" not in row:
+            continue
+        count = row["requests"]
+        if type(count) is not int or count < 0:
+            raise ValueError("Expected a nonnegative integer request count.")
+        calls += count
+        if count == 0:
+            if row.get("model_answer", "") != "":
+                raise ValueError("A zero-request result cannot contain a model prediction.")
+            avoided.add(key)
+            label = row.get("verification", "unspecified")
+            if not isinstance(label, str):
+                raise ValueError("Expected a verification label.")
+            labels[label] = labels.get(label, 0) + 1
+            continue
+        attempts.add(key)
+        raw = row.get("model_answer", row.get("answer"))
+        if not isinstance(raw, str) or ("verification" in row and "model_answer" not in row):
+            raise ValueError("Verified attempts require a string model_answer.")
+        if row.get("truncated") or not raw.strip():
+            abstained.add(key)
+            continue
+        if raw.strip() == case["expected"]:
+            correct.add(key)
+        if "answer" in row:
+            if not isinstance(row["answer"], str):
+                raise ValueError("Expected a string answer.")
+            final = row["answer"].strip() == case["expected"]
+            if final != (key in correct):
+                (corrected if final else regressed).add(key)
+    return {"requests": calls, "attempted": len(attempts), "solver_only": len(avoided),
+            "unknown": len(cases) - len(attempts) - len(avoided), "solver_labels": labels,
+            "model_on_attempts": summary([c for c in cases if c["id"] in attempts], correct),
+            "abstained_ids": sorted(abstained), "corrected_ids": sorted(corrected),
+            "regressed_ids": sorted(regressed)}
+
+
+def _score_and_answers(cases, lines, model_only, baseline=None):
     pending = {case["id"]: case for case in cases}
     field = "model_answer" if model_only else "answer"
     exact, content, truncated = set(), set(), set()
     answers = {}
+    rows = {}
     for number, line in enumerate(lines, 1):
         row = json.loads(line)
         if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
@@ -72,6 +117,7 @@ def _score_and_answers(cases, lines, model_only):
         case = pending.pop(row["id"], None)
         if case is None:
             raise ValueError(f"Unknown or duplicate question ID on line {number}.")
+        rows[case["id"]] = row
         if not isinstance(row.get("truncated", False), bool):
             raise ValueError(f"Line {number} requires a boolean truncated flag when supplied.")
         answer = row[field].strip()
@@ -87,19 +133,33 @@ def _score_and_answers(cases, lines, model_only):
         raise ValueError(f"Missing answers for {len(pending)} questions.")
     report = {**summary(cases, exact), "content": summary(cases, content),
               "content_only_ids": sorted(content - exact), "truncated_ids": sorted(truncated)}
+    if baseline or any("requests" in row for row in rows.values()):
+        report["coverage"] = coverage = _coverage(cases, rows)
+        if baseline:
+            with baseline.open(encoding="utf-8") as source:
+                reference, _ = _score_and_answers(cases, source, False)
+            control = reference.get("coverage", {})
+            if control.get("attempted") != len(cases) or coverage["unknown"]:
+                raise ValueError("A paired comparison needs complete request counts and a baseline call for every ID.")
+            model = control["model_on_attempts"]
+            missed = set(model["missed_ids"])
+            report["paired"] = {"baseline_model": model, "requests_saved": control["requests"] - coverage["requests"],
+                                "gained_ids": sorted(exact & missed),
+                                "lost_ids": sorted(set(rows) - missed - exact)}
     return report, answers
 
 
-def score(cases, lines, *, model_only=False):
-    return _score_and_answers(cases, lines, model_only)[0]
+def score(cases, lines, *, model_only=False, baseline=None):
+    return _score_and_answers(cases, lines, model_only, baseline)[0]
 
 
-def compare_variants(cases, first, paths, *, model_only=False):
+def compare_variants(cases, first, paths, *, model_only=False, baselines=None):
     """Align by scenario ID. Repeating an empty or invalid prediction is not agreement."""
-    runs = [_score_and_answers(cases, first, model_only)]
-    for path in paths:
+    baselines = baselines or [None] * (1 + len(paths))
+    runs = [_score_and_answers(cases, first, model_only, baselines[0])]
+    for path, baseline in zip(paths, baselines[1:], strict=True):
         with path.open(encoding="utf-8") as lines:
-            runs.append(_score_and_answers(cases, lines, model_only))
+            runs.append(_score_and_answers(cases, lines, model_only, baseline))
     groups = {"all_correct": [], "consistent_wrong": [], "changed": [], "incomplete": []}
     for case in cases:
         key = case["id"]
@@ -171,6 +231,8 @@ def main():
                         help="compare wording answers from stdin with two more JSONL files")
     parser.add_argument("--model-only", action="store_true",
                         help="score model_answer without credit for solver-only answers")
+    parser.add_argument("--baseline", type=Path, nargs="+", metavar="JSONL",
+                        help="compare with one complete independent model run per wording")
     parser.add_argument("--rotate-choices", action="store_true",
                         help="move the first option to the end for " + ", ".join(CHOICE_SUITES))
     parser.add_argument("--with-formats", action="store_true",
@@ -182,6 +244,8 @@ def main():
         parser.error("--compare-variants requires --score with " + " or ".join(VARIANT_SUITES))
     if args.model_only and not args.score:
         parser.error("--model-only requires --score")
+    if args.baseline and (not args.score or args.model_only or len(args.baseline) != (3 if args.compare_variants else 1)):
+        parser.error("--baseline requires final-answer scoring and one model run per wording")
     if args.rotate_choices and (not args.prompts or args.suite not in CHOICE_SUITES):
         parser.error("--rotate-choices requires --prompts with one of " + ", ".join(CHOICE_SUITES))
     if args.with_formats and (not args.prompts or args.suite == "short"):
@@ -206,10 +270,12 @@ def main():
                     item.update(answer_format(case["category"], case["prompt"]))
                 print(json.dumps(item))
         elif args.compare_variants:
-            report = compare_variants(cases, sys.stdin, args.compare_variants, model_only=args.model_only)
+            report = compare_variants(cases, sys.stdin, args.compare_variants, model_only=args.model_only,
+                                      baselines=args.baseline)
             print(json.dumps(report, sort_keys=True))
         else:
-            print(json.dumps(score(cases, sys.stdin, model_only=args.model_only), sort_keys=True))
+            print(json.dumps(score(cases, sys.stdin, model_only=args.model_only,
+                                   baseline=args.baseline[0] if args.baseline else None), sort_keys=True))
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

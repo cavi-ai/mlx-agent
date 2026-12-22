@@ -21,6 +21,42 @@ def invoke(*options, answers=()):
 
 
 class AnswerQualityTests(unittest.TestCase):
+    def test_attempts_exclude_solver_only_rows_and_pair_by_id(self):
+        rows = [dict(id=c["id"], answer=c["expected"], requests=1) for c in CASES]
+        control = [dict(r) for r in reversed(rows)]
+        control[-1]["answer"] = "incorrect"
+        rows[0].update(requests=0, verification="deduced", model_answer="")
+        rows[1].update(verification="corrected", model_answer="incorrect")
+        rows[2].update(answer="incorrect", model_answer=CASES[2]["expected"])
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "control.jsonl"
+            path.write_text("".join(json.dumps(r) + "\n" for r in control))
+            result = invoke("--score", "--baseline", str(path), answers=rows)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            data = report["coverage"]
+            self.assertEqual((data["attempted"], data["solver_labels"]), (len(CASES) - 1, {"deduced": 1}))
+            self.assertEqual(data["model_on_attempts"]["correct"], len(CASES) - 2)
+            self.assertEqual(data["corrected_ids"], [rows[1]["id"]])
+            self.assertEqual(data["regressed_ids"], [rows[2]["id"]])
+            self.assertEqual(report["paired"]["requests_saved"], 1)
+            self.assertEqual(report["paired"]["gained_ids"], [rows[0]["id"]])
+            self.assertEqual(report["paired"]["lost_ids"], [rows[2]["id"]])
+            for invalid in (control[:-1], control[:-1] + [control[0]], rows):
+                path.write_text("".join(json.dumps(r) + "\n" for r in invalid))
+                self.assertEqual(invoke("--score", "--baseline", str(path), answers=rows).returncode, 2)
+
+    def test_unknown_counts_do_not_turn_into_assumed_attempts(self):
+        rows = [dict(id=c["id"], answer=c["expected"]) for c in CASES]
+        rows[0].update(requests=2, truncated=True)
+        report = json.loads(invoke("--score", answers=rows).stdout)
+        coverage = report["coverage"]
+        self.assertEqual((coverage["unknown"], coverage["attempted"]), (len(rows) - 1, 1))
+        self.assertEqual(coverage["abstained_ids"], [rows[0]["id"]])
+        for bad in (True, -1, 0.5):
+            rows[0]["requests"] = bad
+            self.assertEqual(invoke("--score", answers=rows).returncode, 2)
+
     def test_wording_exports_preserve_seed_and_options_without_answer_hints(self):
         self.check_variant_exports("wording", 32)
         self.assertEqual(invoke("--suite", "totals", "--prompts", "--variant", "2").returncode, 2)

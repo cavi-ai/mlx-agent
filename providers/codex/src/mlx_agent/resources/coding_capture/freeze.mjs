@@ -35,14 +35,41 @@ function manifests(directory) {
   }
 }
 
+function hasDynamicImport(source) {
+  const keyword = /\bimport\b/g;
+  const trivia = /\s+|\/\/[^\r\n\u2028\u2029]*/y;
+  while (keyword.test(source)) {
+    // Consume each comment once, stopping at its first terminator.
+    let cursor = keyword.lastIndex;
+    while (cursor < source.length) {
+      trivia.lastIndex = cursor;
+      if (trivia.test(source)) {
+        cursor = trivia.lastIndex;
+      } else if (source.startsWith("/*", cursor)) {
+        const end = source.indexOf("*/", cursor + 2);
+        if (end < 0) return true;
+        cursor = end + 2;
+      } else {
+        break;
+      }
+    }
+    if (source[cursor] === "(") return true;
+    keyword.lastIndex = cursor;
+  }
+  return false;
+}
+
 function sourceText(file) {
   const raw=bind(file).toString("utf8");
-  if (/\bimport(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\(/.test(raw)
+  if (hasDynamicImport(raw)
       || /\brequire\b/.test(raw) || /\btype\s*:\s*["']macro["']/.test(raw))
     throw new Error("Dynamic imports, require and macros need an unsupported dependency boundary");
   const loader=file.endsWith("tsx") ? "tsx" : file.endsWith("jsx") ? "jsx" : /\.[cm]?ts$/.test(file) ? "ts" : "js";
-  return new Bun.Transpiler({loader,target:"bun",
+  const compiled = new Bun.Transpiler({loader,target:"bun",
     define:{"import.meta.url":JSON.stringify(pathToFileURL(file).href)}}).transformSync(raw);
+  // Comment delimiters inside strings can mask a later call in the source scan.
+  if (/\bimport\s*\(/.test(compiled)) throw new Error("Dynamic imports cannot be frozen");
+  return compiled;
 }
 
 try {

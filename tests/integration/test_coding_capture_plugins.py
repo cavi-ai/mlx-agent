@@ -5,6 +5,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -17,6 +18,23 @@ except ModuleNotFoundError:
     plugins = None
 
 CLIENT = os.environ.get("MLX_AGENT_OPENCODE_TEST_CLIENT")
+
+
+@unittest.skipUnless(shutil.which("bun"), "Requires the Bun static compiler.")
+class ImportBoundaryTests(unittest.TestCase):
+    def test_comments_between_import_and_its_argument(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            entry = root / "entry.js"
+            compiler = Path(shutil.which("bun"))
+            for index, text in enumerate(("import/**/ /* block */ (name)", "import// note\r(name)",
+                                          "import// note\u2028(name)", "['import //', import(name)]")):
+                entry.write_text("export default name => " + text)
+                with self.subTest(index=index), self.assertRaises(TaskError):
+                    plugins.freeze_extensions(compiler, [str(entry)], root / str(index))
+            entry.write_text("import " + "/* ok */ " * 512 + "{ sep } from 'node:path'; export default sep")
+            manifest = plugins.freeze_extensions(compiler, [str(entry)], root / "static")
+            plugins.verify_extensions(manifest)
 
 
 @unittest.skipUnless(CLIENT, "Set an existing OpenCode executable for the opt-in compiler proof.")

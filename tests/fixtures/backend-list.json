@@ -152,7 +152,7 @@
       "started_at": null,
       "state": "absent",
       "target": "/backends/sam2",
-      "version": "5.18.0"
+      "version": "5.25.0"
     }
   ],
   "root": "/backends",

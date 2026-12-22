@@ -462,7 +462,7 @@ Add `--vision-cache` to both preview and confirmation to reuse image features
 across questions about the same image on dense and MoE Qwen3-VL models.
 It preserves all DeepStack features and uses the installed MLX-VLM
 0.8.0+111ac66 backend with MLX/MLX-metal 0.32.4, MLX-LM 0.32.2, NumPy 2.5.3 and
-Transformers 5.18.0.
+Transformers 5.25.0.
 The image encoder and model processor keep their native calculations and
 resolution; text embeddings, position data, KV caches and generation remain
 request-specific.
@@ -985,9 +985,13 @@ leaves running services unchanged.
 
 Add `--api-key-file /absolute/private/key` to both preview and confirmation
 for a supervised loopback endpoint. The file must be an owned regular file
-readable only by its owner, containing a 32–256 character URL-safe API key.
-Keep it outside the model directory. Clients send `Authorization: Bearer KEY`
-or `x-api-key: KEY`; never put the key in URLs or command arguments.
+readable only by its owner. Keep it outside the model directory.
+
+Both `--api-key-file` and `--api-key-sha256` require a randomly generated key
+of 32–256 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `~` and `-`.
+If your current key falls outside that format, rotate it before upgrading.
+Clients send exactly one of `Authorization: Bearer KEY` or `x-api-key: KEY`.
+Never put the key in URLs or command arguments.
 
 Select one credential source per launch. Plans, receipts and process
 arguments can contain the digest or file reference. Keep the raw key private.

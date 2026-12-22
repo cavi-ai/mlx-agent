@@ -1,15 +1,22 @@
-import hashlib
 import http.client
 import json
+import secrets
 import threading
 import unittest
 from unittest import mock
 
 from mlx_agent import tailnet
+from mlx_agent.serving_access import access_key_digest
 
 
+RELAY_TOKEN = secrets.token_urlsafe(32)
 BINDING = {"host": "node.example.ts.net", "https_port": 8443, "endpoint_port": 4321,
-           "model_id": "model", "api_key_sha256": hashlib.sha256(b"secret").hexdigest()}
+           "model_id": "model", "api_key_sha256": access_key_digest(RELAY_TOKEN.encode("ascii"))}
+
+
+def relay_headers(host=None):
+    authority = host or "{host}:{https_port}".format(**BINDING)
+    return {"Host": authority, "Authorization": "Bearer " + RELAY_TOKEN}
 
 
 def session(port=8443, proxy=12345):
@@ -55,7 +62,7 @@ class TailnetTests(unittest.TestCase):
         server.admitted.set()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        good = {"Host": "node.example.ts.net:8443", "Authorization": "Bearer secret"}
+        good = relay_headers()
         try:
             with mock.patch.object(tailnet, "endpoint_matches", return_value=True):
                 assert request(server, "GET", "/v1/models", good)[0] == 200
@@ -63,6 +70,8 @@ class TailnetTests(unittest.TestCase):
                 assert request(server, "GET", "/v1/models", dict(good, Host="wrong"))[0] == 403
                 assert request(server, "GET", "/v1/models", dict(good, Origin="https://other"))[0] == 403
                 assert request(server, "GET", "/v1/models", {"Host": good["Host"]})[0] == 401
+                wrong = dict(good, Authorization="Bearer " + secrets.token_urlsafe(32))
+                assert request(server, "GET", "/v1/models", wrong)[0] == 401
                 assert request(server, "POST", "/v1/chat/completions", good, json.dumps({"model": "other"}))[0] == 400
         finally:
             server.shutdown()
@@ -95,7 +104,7 @@ class TailnetTests(unittest.TestCase):
         server.admitted.set()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        good = {"Host": "node.example.ts.net:8443", "Authorization": "Bearer secret"}
+        good = relay_headers()
         payload = json.dumps({"model": "model", "stream": True})
         try:
             with mock.patch.object(tailnet, "endpoint_matches", return_value=True):
@@ -139,8 +148,8 @@ class TailnetTests(unittest.TestCase):
         try:
             with mock.patch.object(tailnet, "endpoint_matches", return_value=True):
                 for host in ("node.example.ts.net", "node.example.ts.net:443"):
-                    assert request(server, "GET", "/v1/models", {"Host": host, "Authorization": "Bearer secret"})[0] == 200
-                assert request(server, "GET", "/v1/models", {"Host": "node.example.ts.net:8443", "Authorization": "Bearer secret"})[0] == 403
+                    assert request(server, "GET", "/v1/models", relay_headers(host))[0] == 200
+                assert request(server, "GET", "/v1/models", relay_headers())[0] == 403
         finally:
             server.shutdown()
             server.server_close()
@@ -386,7 +395,7 @@ class TailnetTests(unittest.TestCase):
         server.admitted.set()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        headers = {'Host': 'node.example.ts.net:8443', 'Authorization': 'Bearer secret'}
+        headers = relay_headers()
         try:
             with mock.patch.object(tailnet, 'endpoint_matches', return_value=True):
                 for case in ('json', 'stream', 'bad-frame', 'stream-error', 'error'):

@@ -632,7 +632,10 @@ class HuggingFaceClient:
             card_data = metadata.get("cardData") or {}
             output["license"] = card_data.get("license") or next((tag.split("license:", 1)[1] for tag in tags if tag.startswith("license:")), None)
             output["params_total"] = (metadata.get("safetensors") or {}).get("total")
-            output["architecture"] = extract_architecture(config)
+            output["architecture"] = extract_architecture(config) or extract_architecture(config.get("text_config"))
+            revision = metadata.get("sha")
+            if isinstance(revision, str) and re.fullmatch("[a-f0-9]{40}", revision):
+                output["revision"] = revision
             template = ((config.get("tokenizer_config") or {}).get("chat_template") or "")
             lower_tags = [tag.lower() for tag in tags]
             normalized_tags = {
@@ -672,6 +675,23 @@ class HuggingFaceClient:
                     "tool_use_confidence": "explicit",
                 })
         except Exception:
+            pass
+        return output
+
+    def inspect_context(self, repo):
+        """Complete partial public metadata only for an explicit context request."""
+        output = self.inspect_model(repo)
+        architecture = output.get("architecture") or {}
+        if (not output.get("revision") or output.get("gated") or
+                (architecture.get("max_position_embeddings") and architecture.get("recurrent_reserve_bytes", 0) is not None)):
+            return output
+        try:
+            config = json.loads(self.fetch_raw_text(repo, output["revision"], "config.json"))
+            if isinstance(config, dict):
+                facts = extract_architecture(config) or extract_architecture(config.get("text_config"))
+                if facts:
+                    output.update(architecture=facts, architecture_source="huggingface_config")
+        except (OSError, ValueError, TypeError, RecursionError, http.client.HTTPException):
             pass
         return output
 

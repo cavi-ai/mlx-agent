@@ -2191,6 +2191,10 @@ def _intake_resolve_human(payload):
         lines.append("  backend: {0} ({1})".format(
             payload["backend"], "installed" if payload["backend_installed"] else "not installed"
         ))
+    features = payload.get("mlx_lm_features")
+    if features:
+        lines.append("  MLX-LM " + ", ".join(f"{name}={features[name]}" for name in
+                                            ("loader", "private_transport", "thinking", "shared_prefix")))
     task = payload.get("task")
     if task:
         lines.append("  task: {0} [{1}] via {2}".format(task["type"], ", ".join(task["use_cases"]), task["source"]))

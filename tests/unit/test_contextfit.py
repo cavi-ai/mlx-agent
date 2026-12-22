@@ -18,6 +18,40 @@ QWEN3_32B_CONFIG = {
 
 
 class ExtractArchitectureTests(unittest.TestCase):
+    def test_nemotron_attention_growth_and_fixed_state_are_distinct(self):
+        from mlx_agent.contextfit import context_reserve_bytes
+        config = dict(model_type="nemotron_h", num_hidden_layers=52, num_key_value_heads=2, head_dim=128,
+                      hybrid_override_pattern="MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+                      max_position_embeddings=1048576)
+        arch = extract_architecture(config)
+        self.assertEqual((arch["attention_layers"], arch["recurrent_layers"]), (6, 23))
+        self.assertEqual(kv_bytes_per_token(arch), 6144)
+        self.assertEqual(kv_cache_bytes(arch, 131072), 805306368)
+        self.assertIsNone(max_context_tokens(arch, 1, 10**12))
+        self.assertIsNone(context_reserve_bytes(arch, 131072))
+        config.update(mamba_num_heads=64, mamba_head_dim=64, ssm_state_size=128, n_groups=8, conv_kernel=4)
+        arch = extract_architecture(config)
+        fixed = 23 * 4 * (4096 * 128 + 3 * 6144)
+        self.assertEqual(context_reserve_bytes(arch, 131072), 805306368 + fixed)
+        self.assertEqual(max_context_tokens(arch, 1, 805306368 + fixed + 1), 131072)
+        self.assertEqual(max_context_tokens(arch, 1, 10**12), 1048576)
+        for pattern in ("M*", "Z" * 51 + "*", None, ["M"] * 52):
+            self.assertIsNone(extract_architecture(dict(config, hybrid_override_pattern=pattern)))
+
+    def test_context_fit_is_bounded_before_rounding(self):
+        from mlx_agent.discovery import _kv_estimate, _memory_fit
+        arch = extract_architecture(dict(num_hidden_layers=1, num_key_value_heads=1, head_dim=128,
+                                         max_position_embeddings=4096))
+        budget = 800_000_000
+        size = budget - 1024 * 512
+        for weights, expected in ((size, True), (size + 1, False)):
+            block = _kv_estimate(arch, weights, budget, 1024)
+            self.assertEqual(block["kv_gb"], 0.0)
+            self.assertEqual(_memory_fit(weights, budget, 1024, arch, block), (expected, "context"))
+        self.assertEqual(_memory_fit(1, budget, 8192, arch, None), (False, "position_limit"))
+        self.assertEqual(_memory_fit(1, budget, 1024, None, None), (None, "context_unverified"))
+        self.assertEqual(_memory_fit(None, budget, 1024, arch, None), (None, "unknown"))
+
     def test_gqa_config(self):
         arch = extract_architecture(QWEN3_32B_CONFIG)
         self.assertEqual(arch["layers"], 64)

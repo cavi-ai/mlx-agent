@@ -9,6 +9,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from .contracts import ResultEnvelope
@@ -25,14 +26,14 @@ from .models import (
     infer_quantization,
     pipeline_task_type,
     quant_rank,
-    resolve_ram,
+    resolve_weight_bytes,
     resolve_reasoning,
     wiring,
 )
 from .taxonomy import PIPELINE_TYPES
 
 
-CACHE_SCHEMA_VERSION = "2.0"
+CACHE_SCHEMA_VERSION = "2.1"
 # Concurrent Hugging Face model inspections during one discovery.
 INSPECTION_WORKERS = 6
 CACHE_TTL_SECONDS = 24 * 60 * 60
@@ -159,9 +160,9 @@ def _community_bench_for(repo, chip):
     return result
 
 
-def _kv_estimate(architecture, ram_gb, budget_gb, context_tokens):
-    """Attach KV-cache math when architecture, weights, and budget are known."""
-    if not isinstance(architecture, dict) or ram_gb is None or budget_gb is None:
+def _kv_estimate(architecture, weight_bytes, budget_bytes, context_tokens):
+    """Round display values only after checking the byte budget."""
+    if not isinstance(architecture, dict):
         return None
     from .contextfit import (
         DEFAULT_DTYPE_BYTES,
@@ -172,18 +173,40 @@ def _kv_estimate(architecture, ram_gb, budget_gb, context_tokens):
 
     if kv_bytes_per_token(architecture) is None:
         return None
-    weight_bytes = float(ram_gb) * 1e9
-    budget_bytes = float(budget_gb) * 0.8 * 1e9
     block = {
         "max_context_tokens": max_context_tokens(architecture, weight_bytes, budget_bytes),
         "dtype_bytes": DEFAULT_DTYPE_BYTES,
         "src": "huggingface_model_metadata",
     }
+    if "attention_layers" in architecture:
+        block.update(attention_layers=architecture["attention_layers"],
+                     recurrent_layers=architecture["recurrent_layers"],
+                     recurrent_reserve_bytes=architecture.get("recurrent_reserve_bytes", 0))
     if context_tokens is not None:
         kv_bytes = kv_cache_bytes(architecture, context_tokens)
         block["context_tokens"] = context_tokens
         block["kv_gb"] = round(kv_bytes / 1e9, 1) if kv_bytes is not None else None
     return block
+
+
+def _memory_fit(weight_bytes, budget_bytes, context_tokens, architecture, kv):
+    if context_tokens is not None and architecture:
+        cap = architecture.get("max_position_embeddings")
+        if cap and context_tokens > cap:
+            return False, "position_limit"
+    if weight_bytes is None or budget_bytes is None:
+        return None, "unknown"
+    if weight_bytes >= budget_bytes:
+        return False, "weights"
+    if context_tokens is None:
+        return True, "weights"
+    if not kv or kv["max_context_tokens"] is None:
+        return None, "context_unverified"
+    if context_tokens > kv["max_context_tokens"]:
+        return False, "context"
+    if not architecture.get("max_position_embeddings"):
+        return None, "context_unverified"
+    return True, "context"
 
 
 def _preview(repo, model, list_rank):
@@ -268,12 +291,15 @@ class DiscoveryService:
         self._write_cache(request, data)
         return ResultEnvelope.ok("discover", self._response_data(request, data, "refreshed" if request.refresh else "miss"))
 
-    def _inspect_all(self, repos):
+    def _inspect_all(self, repos, *, context=False):
         """Inspect listed repositories concurrently; results keep the listing order."""
         if not repos:
             return {}
         with ThreadPoolExecutor(max_workers=min(INSPECTION_WORKERS, len(repos))) as pool:
-            return dict(zip(repos, pool.map(self._huggingface.inspect_model, repos)))
+            inspect = self._huggingface.inspect_model
+            if context:
+                inspect = getattr(self._huggingface, "inspect_context", inspect)
+            return dict(zip(repos, pool.map(inspect, repos)))
 
     def _ranking(self, request):
         """The order every role list is sorted by; a lens keeps the Hugging Face order."""
@@ -353,7 +379,8 @@ class DiscoveryService:
                 # A repository whose role list is settled can still join tool-use.
                 if primary[entry[0]] in still_open or "tool-use" in still_open:
                     batch.append(entry)
-            enrichments = {} if request.fast else self._inspect_all([repo for repo, _model, _rank in batch])
+            enrichments = {} if request.fast else self._inspect_all(
+                [repo for repo, _model, _rank in batch], context=request.context_tokens is not None)
             self._accept_batch(
                 batch, enrichments, request, host_data, list_url,
                 buckets, rejected, seen_base, rejection_limit, ranking,
@@ -436,7 +463,8 @@ class DiscoveryService:
         list_url=None,
         list_rank=0,
     ):
-        ram, ram_source = resolve_ram(repo, enrichment)
+        weight_bytes, ram_source = resolve_weight_bytes(repo, enrichment)
+        ram = round(weight_bytes / 1e9, 1) if weight_bytes is not None else None
         reasoning, reason_source = resolve_reasoning(repo, enrichment)
         publisher = repo.split("/", 1)[0].lower()
         quantization = infer_quantization(repo)
@@ -444,11 +472,13 @@ class DiscoveryService:
         likes = model.get("likes", 0)
         trusted = publisher in REPUTABLE
         budget = request.memory_gb if request.memory_gb is not None else host_data.get("ram_gb")
+        usable_bytes = Decimal(str(budget)) * 800_000_000 if budget is not None else None
+        budget_bytes = int(usable_bytes) if usable_bytes is not None and usable_bytes.is_finite() else None
         architecture = enrichment.get("architecture")
-        kv_block = _kv_estimate(architecture, ram, budget, request.context_tokens)
-        fits = ram is None or budget is None or ram < float(budget) * 0.8
-        if request.context_tokens is not None and kv_block is not None:
-            fits = (ram + kv_block["kv_gb"]) < float(budget) * 0.8
+        kv_block = _kv_estimate(architecture, weight_bytes, budget_bytes, request.context_tokens)
+        if kv_block and enrichment.get("architecture_source"):
+            kv_block["src"] = enrichment["architecture_source"]
+        fits, basis = _memory_fit(weight_bytes, budget_bytes, request.context_tokens, architecture, kv_block)
         community_bench = _community_bench_for(repo, host_data.get("chip"))
         rank_score = (1000000 if trusted else 0) + (quant_rank(repo) * 10000) + min(downloads, 9999) + min(likes, 999)
         metadata_available = enrichment.get("metadata_available") is True
@@ -490,7 +520,7 @@ class DiscoveryService:
             # Explainable structured fields. Memory remains an estimate, even when
             # the weights came from a measured file-size listing.
             "facts": facts,
-            "estimates": _estimates(ram, budget, kv_block),
+            "estimates": dict(_estimates(ram, budget, kv_block), fit_basis=basis),
             "tool_use": tool_use,
             "heuristics": {
                 "role": role,
@@ -513,7 +543,7 @@ class DiscoveryService:
             "rank_score": rank_score,
             # Position in the Hugging Face listing for the requested sort.
             "list_rank": list_rank,
-            "selection_reasons": self._selection_reasons(role, quantization, trusted, fits, request.sort),
+            "selection_reasons": self._selection_reasons(role, quantization, trusted, fits, request.sort, basis),
             "rejection_reasons": [],
         }
         if community_bench is not None:
@@ -594,7 +624,7 @@ class DiscoveryService:
         return records
 
     @staticmethod
-    def _selection_reasons(role, quantization, trusted, fits, sort=None):
+    def _selection_reasons(role, quantization, trusted, fits, sort=None, basis="weights"):
         reasons = ["role membership: {0}".format(role)]
         if sort is not None:
             reasons.append("ranked by Hugging Face {0} order".format(sort))
@@ -602,7 +632,9 @@ class DiscoveryService:
             reasons.append("quantization inferred from repository name: {0}".format(quantization))
         if trusted:
             reasons.append("publisher is in the configured reputable set")
-        if fits:
+        if fits and basis == "context":
+            reasons.append("estimated weights and requested context fit with headroom")
+        elif fits:
             reasons.append("estimated weights fit within the memory budget with headroom")
         return reasons
 
@@ -627,8 +659,8 @@ class DiscoveryService:
             reasons.append("publisher")
         if wanted_quantization and candidate["heuristics"]["quantization"] != wanted_quantization:
             reasons.append("quantization")
-        if request.memory_gb is not None and not candidate["fits"]:
-            reasons.append("memory_budget")
+        if request.memory_gb is not None and candidate["fits"] is False:
+            reasons.append("position_limit" if candidate["estimates"]["fit_basis"] == "position_limit" else "memory_budget")
         if request.runtime and not HostInventory.runtime_supports(request.runtime, candidate["heuristics"]["role"]):
             reasons.append("runtime")
         return reasons
@@ -642,7 +674,8 @@ class DiscoveryService:
             return None
         try:
             payload = json.loads(self._cache_path(request).read_text())
-            if payload.get("schema_version") != CACHE_SCHEMA_VERSION or payload.get("request") != request.cache_request():
+            if (not isinstance(payload, dict) or payload.get("schema_version") != CACHE_SCHEMA_VERSION
+                    or payload.get("request") != request.cache_request()):
                 return None
             fetched_at = _parse_timestamp(payload.get("fetched_at"))
             if fetched_at is None or not isinstance(payload.get("response"), dict):

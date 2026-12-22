@@ -5,7 +5,15 @@
 
 version: 2
 updates:
-  - package-ecosystem: "uv" # See documentation for possible values
-    directory: "/" # Location of package manifests
+  - package-ecosystem: "uv"
+    # These provider bundles include generated copies of the root lab requirements.
+    directories:
+      - "/"
+      - "/providers/agy"
+      - "/providers/codex"
     schedule:
       interval: "weekly"
+    groups:
+      provider-requirements:
+        patterns: ["*"]
+        group-by: dependency-name

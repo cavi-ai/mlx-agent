@@ -45,7 +45,12 @@ class McpProtocolTests(unittest.TestCase):
         self.assertEqual(-32601, handle_request({"jsonrpc": "2.0", "id": 4, "method": "resources/list"})["error"]["code"])
         invalid = {"code": -32602, "message": "Invalid params", "data": {"retryable": False}}
         self.assertEqual(invalid, handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": [1]})["error"])
-        self.assertEqual(invalid, _call({"x": 1}, name=mcp_server.CAPABILITIES_TOOL_NAME)["error"])
+        error = "Unexpected parameter. Call mlx_agent_capabilities with an empty arguments object {}."
+        for field in ("x", "a" * 100, "multi\nline", "user supplied text"):
+            result = _call({field: "private"}, name=mcp_server.CAPABILITIES_TOOL_NAME)["result"]
+            self.assertTrue(result["isError"])
+            self.assertEqual(error, result["structuredContent"]["error"])
+            self.assertEqual(result["structuredContent"], json.loads(result["content"][0]["text"]))
         self.assertEqual(invalid, _call({}, name="shell")["error"])
 
     def test_tool_arguments_are_bounded_text(self):

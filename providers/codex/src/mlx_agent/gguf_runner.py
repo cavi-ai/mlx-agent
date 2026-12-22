@@ -105,21 +105,46 @@ def _missing_modules(names=REQUIRED_MODULES):
     return missing
 
 
+def _save_mlx_lm_config(path):
+    """Describe the dense checkpoint and preserve RoPE for MLX-LM."""
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config.pop("quantization_config", None)
+    params = config.get("rope_parameters")
+    if isinstance(params, dict) and params.get("rope_theta") is not None:
+        if config.get("rope_theta") is None:
+            config["rope_theta"] = params["rope_theta"]
+        rope_type = params.get("rope_type")
+        if rope_type not in (None, "default") and config.get("rope_scaling") is None:
+            scaling = {key: value for key, value in params.items() if key != "rope_theta"}
+            scaling.setdefault("type", rope_type)
+            config["rope_scaling"] = scaling
+    path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def dequantize(gguf_path, work_dir, q_bits=4):
     """Materialize Hugging Face weights from a GGUF file."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    import transformers
+    from huggingface_hub import save_torch_model
 
     directory = str(gguf_path.parent)
     filename = gguf_path.name
     _log("dequantizing {0}".format(filename))
+    options = {"gguf_file": filename}
+    gguf_config = getattr(transformers, "GgufConfig", None)
+    if gguf_config is not None:
+        options["quantization_config"] = gguf_config(dequantize=True)
     if q_bits == 32:
         import torch
-        model = AutoModelForCausalLM.from_pretrained(directory, gguf_file=filename, torch_dtype=torch.float32)
-    else:
-        model = AutoModelForCausalLM.from_pretrained(directory, gguf_file=filename)
-    model.save_pretrained(str(work_dir))
+        options["torch_dtype"] = torch.float32
+    model = transformers.AutoModelForCausalLM.from_pretrained(directory, **options)
+    model.config.architectures = [type(model).__name__]
+    model.config.save_pretrained(str(work_dir))
+    # Transformers marks a GGUF-loaded model as non-serializable even when
+    # the loader has unpacked every tensor. Serialize the dense weights directly.
+    save_torch_model(model, work_dir, shared_tensors_to_discard=list(model._tied_weights_keys or ()))
     del model
-    tokenizer = AutoTokenizer.from_pretrained(directory, gguf_file=filename)
+    _save_mlx_lm_config(Path(work_dir) / "config.json")
+    tokenizer = transformers.AutoTokenizer.from_pretrained(directory, gguf_file=filename)
     tokenizer.save_pretrained(str(work_dir))
     _log("dequantized to {0}".format(work_dir))
 

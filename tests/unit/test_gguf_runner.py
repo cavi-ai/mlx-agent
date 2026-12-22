@@ -14,6 +14,33 @@ from mlx_agent import gguf_runner
 from mlx_agent.gguf_runner import _paths_without_script_dir
 
 
+class MLXLMConfigTests(unittest.TestCase):
+    def test_preserves_transformers_five_rope_theta_and_scaling(self):
+        with TemporaryDirectory() as raw:
+            path = Path(raw) / "config.json"
+            params = {"rope_type": "linear", "rope_theta": 500000.0, "factor": 8.0}
+            path.write_text(json.dumps({"rope_parameters": params, "quantization_config": {"quant_method": "gguf"}}),
+                            encoding="utf-8")
+
+            gguf_runner._save_mlx_lm_config(path)
+
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {
+                "rope_parameters": params,
+                "rope_theta": 500000.0,
+                "rope_scaling": {"rope_type": "linear", "type": "linear", "factor": 8.0},
+            })
+
+    def test_keeps_existing_flat_rope_fields(self):
+        with TemporaryDirectory() as raw:
+            path = Path(raw) / "config.json"
+            config = {"rope_theta": 123.0, "rope_scaling": {"type": "linear", "factor": 2.0}}
+            path.write_text(json.dumps(config), encoding="utf-8")
+
+            gguf_runner._save_mlx_lm_config(path)
+
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), config)
+
+
 class PathsWithoutScriptDirTests(unittest.TestCase):
     def test_removes_script_directory(self):
         with TemporaryDirectory() as raw:
@@ -225,6 +252,10 @@ class GGUFRunnerScriptTests(unittest.TestCase):
             "# fake torch module for gguf runner tests\n", encoding="utf-8"
         )
 
+        (site_root / "huggingface_hub.py").write_text(
+            "def save_torch_model(model, directory, shared_tensors_to_discard): pass\n", encoding="utf-8"
+        )
+
         transformers_root = site_root / "transformers"
         transformers_root.mkdir()
         (transformers_root / "__init__.py").write_text(
@@ -244,7 +275,16 @@ class GGUFRunnerScriptTests(unittest.TestCase):
                         Path(marker_path).write_text(previous + value + "\\n", encoding="utf-8")
 
 
+                class Config:
+                    def save_pretrained(self, directory):
+                        Path(directory).mkdir(parents=True, exist_ok=True)
+                        (Path(directory) / "config.json").write_text("{}", encoding="utf-8")
+
+
                 class AutoModelForCausalLM:
+                    config = Config()
+                    _tied_weights_keys = []
+
                     @classmethod
                     def from_pretrained(cls, directory, gguf_file=None):
                         if not hasattr(gguf, "GGUFReader"):
@@ -252,10 +292,6 @@ class GGUFRunnerScriptTests(unittest.TestCase):
                         marker_path = os.environ.get("GGUF_RUNNER_TEST_MARKER")
                         _touch(marker_path, "from_pretrained_model")
                         return cls()
-
-                    def save_pretrained(self, directory):
-                        Path(directory).mkdir(parents=True, exist_ok=True)
-
 
                 class AutoTokenizer:
                     @classmethod

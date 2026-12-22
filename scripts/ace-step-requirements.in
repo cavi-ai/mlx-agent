@@ -31,7 +31,7 @@ packaging==26.0
 pillow==13.0.0
 protobuf==6.33.5
 pyparsing==3.3.2
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
 pyyaml==6.0.3
 regex==2026.1.15
 requests==2.34.2

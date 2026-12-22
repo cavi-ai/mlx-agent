@@ -64,14 +64,15 @@ def _paths_without_script_dir(entries, script_dir, cwd):
     return cleaned
 
 
-sys.path[:] = _paths_without_script_dir(sys.path, Path(__file__).resolve().parent, Path.cwd())
+if __name__ == "__main__":
+    sys.path[:] = _paths_without_script_dir(sys.path, Path(__file__).resolve().parent, Path.cwd())
 
 
 PROVENANCE_NAME = "mlx-converter.json"
 SIGNATURE_CHUNK_BYTES = 1024 * 1024
 EXECUTABLE = "mlx_lm.convert"
 QUANTIZE_TIMEOUT_SECONDS = 3600
-REQUIRED_MODULES = ("torch", "transformers", "gguf")
+REQUIRED_MODULES = ("torch", "transformers", "gguf", "accelerate")
 PORT_REQUIRED_MODULES = ("gguf", "mlx")
 PORTS_DIR = Path(__file__).resolve().parent / "resources" / "ports"
 # --port name to its converter under resources/ports/<backend>/<name>/convert.py.
@@ -105,19 +106,42 @@ def _missing_modules(names=REQUIRED_MODULES):
     return missing
 
 
+def _save_mlx_lm_config(path, config):
+    """Describe the dense checkpoint and preserve RoPE for MLX-LM."""
+    config.pop("quantization_config", None)
+    if config.get("model_type") == "qwen3_moe" and "num_local_experts" in config:
+        config.setdefault("num_experts", config["num_local_experts"])
+    params = config.get("rope_parameters")
+    if isinstance(params, dict) and params.get("rope_theta") is not None:
+        if config.get("rope_theta") is None:
+            config["rope_theta"] = params["rope_theta"]
+        rope_type = params.get("rope_type")
+        if rope_type not in (None, "default") and config.get("rope_scaling") is None:
+            scaling = {key: value for key, value in params.items() if key != "rope_theta"}
+            scaling.setdefault("type", rope_type)
+            config["rope_scaling"] = scaling
+    path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def dequantize(gguf_path, work_dir, q_bits=4):
     """Materialize Hugging Face weights from a GGUF file."""
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, GgufConfig
 
     directory = str(gguf_path.parent)
     filename = gguf_path.name
     _log("dequantizing {0}".format(filename))
+    options = {"gguf_file": filename, "quantization_config": GgufConfig(dequantize=True)}
     if q_bits == 32:
         import torch
-        model = AutoModelForCausalLM.from_pretrained(directory, gguf_file=filename, torch_dtype=torch.float32)
-    else:
-        model = AutoModelForCausalLM.from_pretrained(directory, gguf_file=filename)
+        options["dtype"] = torch.float32
+    model = AutoModelForCausalLM.from_pretrained(directory, **options)
+    # The loader has unpacked the weights. Save with the model's checkpoint
+    # mapping instead of reversing any GGUF load-time conversions.
+    model.hf_quantizer = None
+    model._weight_conversions = None
     model.save_pretrained(str(work_dir))
+    # MLX-LM needs fields that Transformers can omit when they match defaults.
+    _save_mlx_lm_config(Path(work_dir) / "config.json", model.config.to_dict())
     del model
     tokenizer = AutoTokenizer.from_pretrained(directory, gguf_file=filename)
     tokenizer.save_pretrained(str(work_dir))

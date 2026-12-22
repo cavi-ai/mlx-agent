@@ -232,6 +232,18 @@ the question ID, sampling seed and correct label. Compare answers by ID
 and score each order separately. Use the baseline for model accuracy.
 `--model-only` counts skipped predictions as misses on the verified run.
 
+For generated rows with request counts, `coverage.model_on_attempts` scores
+only questions that reached the model. `solver_only` counts questions with
+no calls. Missing counts remain unknown. Use a separate model run covering
+every ID to measure gains, losses and requests saved.
+
+```bash
+python3 scripts/answer_quality.py --suite choices --score --baseline baseline.jsonl < verified.jsonl
+```
+
+With `--compare-variants`, pass three baseline files in wording order.
+Each variant reports its own paired results and category totals.
+
 ### Measure the effect of semantic prompts
 
 With `--verify-choices` alone, the CLI returns a proven answer directly.

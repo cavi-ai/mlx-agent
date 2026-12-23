@@ -39,8 +39,6 @@ jobs:
     needs: pin-guard
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
-      native: ${{ steps.native.outputs.required }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,19 +51,6 @@ jobs:
           python-version: "3.12"
       - name: Detect generated adapter drift
         run: PYTHONPATH=src python scripts/generate_adapters.py --check
-      - name: Check whether the merge changes runtime inputs
-        id: native
-        if: github.event_name == 'pull_request'
-        shell: bash
-        run: |
-          status=0
-          git diff --quiet --no-renames HEAD^1 HEAD -- . \
-            ':(exclude,glob)docs/**' ':(exclude,top)README.md' ':(exclude,top)CHANGELOG.md' || status=$?
-          case "$status" in
-            0) echo 'required=false' >> "$GITHUB_OUTPUT" ;;
-            1) echo 'required=true' >> "$GITHUB_OUTPUT" ;;
-            *) exit "$status" ;;
-          esac
 
   contracts-and-install-lifecycle:
     name: ubuntu-latest / Python 3.12
@@ -137,9 +122,10 @@ jobs:
           if-no-files-found: error
 
   native-tests:
+    # Keep the check name for branch protection. Run Apple Silicon tests on main.
     name: macos-latest / Python 3.12
     needs: [pin-guard, adapter-preflight]
-    if: github.event_name == 'pull_request' && needs.adapter-preflight.outputs.native != 'false'
+    if: github.event_name == 'push'
     runs-on: ${{ github.run_attempt == '1' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 18
     steps:

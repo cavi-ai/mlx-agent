@@ -22,6 +22,32 @@ def relation(text, labels=("Mae", "Ben", "Ari")):
 
 
 class SemanticChoiceTests(unittest.TestCase):
+    def test_mixed_facts_are_stable_under_reordering_and_abstain_without_deciding_evidence(self):
+        path = Path(__file__).resolve().parents[2] / "benchmarks/facts-holdout.jsonl"
+        for case in map(json.loads, path.read_text().splitlines()):
+            stem, options = case["prompt"][:-1].split("? Reply with one of ")
+            parts = stem.split(". ")
+            change = case["replacement"]
+            for labels in itertools.permutations(options.split(", ")):
+                with self.subTest(case=case["id"], labels=labels):
+                    self.assertEqual(relation(stem, labels).proof, case["expected"])
+                    modified = parts.copy()
+                    modified[change["index"]] = change["fact"]
+                    self.assertEqual(relation(". ".join(modified), labels).proof, change["expected"])
+                    modified.pop(change["index"])
+                    self.assertIsNone(relation(". ".join(modified), labels))
+                    self.assertIsNone(relation(change["fact"] + ". " + stem, labels))
+
+    def test_all_context_phrasings_preserve_the_same_ranking(self):
+        path = Path(__file__).resolve().parents[2] / "benchmarks/context-holdout.jsonl"
+        for case in map(json.loads, path.read_text().splitlines()):
+            for prompt in [case["prompt"], *case["alternatives"]]:
+                stem, options = prompt[:-1].split("? Reply with one of ")
+                labels = tuple(options.split(", "))
+                for order in (labels, labels[1:] + labels[:1]):
+                    with self.subTest(case=case["id"], order=order):
+                        self.assertEqual(relation(stem, order).proof, case["expected"])
+
     def test_removing_a_deciding_fact_withholds_the_proof_for_both_completions(self):
         path = Path(__file__).resolve().parents[2] / "benchmarks/context-holdout.jsonl"
         for case in map(json.loads, path.read_text().splitlines()):

@@ -1715,6 +1715,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     except QueueClosedError:
                         raise GatewayError(503, "endpoint_stopping", "Endpoint is stopping.") from None
             queue_headers["X-MLX-Active-Requests"] = str(queue.active_count)
+            wait_ms = round(1000 * (ticket.admitted_at - ticket.enqueued_at))
+            if sse_headers_sent:
+                self.wfile.write(f": mlx-admitted wait_ms={wait_ms}\n\n".encode("ascii"))
+                self.wfile.flush()
+            else:
+                queue_headers["X-MLX-Queue-Wait-Ms"] = str(wait_ms)
             self._measurement = self.server.controller.inference_telemetry.begin(enqueued_at=ticket.enqueued_at)
             port = self.server.controller.acquire(cancelled=self._client_gone)
             self._measurement.mark_ready()

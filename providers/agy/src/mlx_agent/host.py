@@ -4,6 +4,49 @@ import subprocess
 from dataclasses import asdict, dataclass
 
 
+def _eligibility(versions, required, available, eligible):
+    mismatches = [key for key, expected in required.items() if versions.get(key) != expected]
+    reason = ("runtime_unavailable" if not available else "version_mismatch" if mismatches
+              else "source_mismatch" if not eligible else "eligible")
+    return {"eligible": bool(eligible and available and not mismatches), "reason": reason,
+            "versions": versions, "required_versions": required, "version_mismatches": mismatches}
+
+
+def runtime_eligibility(text="mlx_lm.server", vision="mlx_vlm.server"):
+    """Explain the launch gates without exposing entrypoint paths or starting servers."""
+    import platform
+    import sys
+    from . import prefill_runtime, shared_prefix_cache, vision_runtime
+    from .private_serve import runtime_python
+
+    try:
+        facts = shared_prefix_cache.identity(runtime_python(text), require_supported=False)
+        prefix = _eligibility(facts["versions"], shared_prefix_cache.VERSIONS, True,
+                              shared_prefix_cache.supported(facts))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        prefix = _eligibility({}, shared_prefix_cache.VERSIONS, False, False)
+    facts = vision_runtime.identity(vision)
+    features = _eligibility(facts["versions"], vision_runtime.VERSIONS, facts["runtime_python"],
+                            vision_runtime.available(facts))
+    versions = prefill_runtime.identity()["versions"]
+    wrapped = prefill_runtime.can_wrap_runtime(text)
+    prefill = {"eligible": False, "versions": versions, "supported_versions": prefill_runtime.SUPPORTED_VERSIONS}
+    if not wrapped:
+        prefill["reason"] = "interpreter_mismatch"
+    elif not prefill_runtime.versions_supported(versions):
+        prefill["reason"] = "version_mismatch"
+    else:
+        try:
+            import mlx.core as mx
+            architecture = mx.device_info().get("architecture")
+            eligible = prefill_runtime.runtime_supported(sys.platform, platform.mac_ver()[0], versions, architecture)
+            prefill.update(eligible=eligible, reason="eligible" if eligible else "unsupported_platform",
+                           architecture=architecture)
+        except (ImportError, OSError, RuntimeError, AttributeError):
+            prefill["reason"] = "hardware_unavailable"
+    return {"shared_prefix_cache": prefix, "vision_cache": features, "m5_prefill": prefill}
+
+
 @dataclass(frozen=True)
 class HostInventory:
     ram_gb: object = None

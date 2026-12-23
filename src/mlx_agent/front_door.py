@@ -38,6 +38,7 @@ OPERATION = "serve-front-door"
 FORWARDED_RESPONSE_HEADERS = {
     "x-mlx-queue-position": "X-MLX-Queue-Position",
     "x-mlx-estimated-wait-ms": "X-MLX-Estimated-Wait-Ms",
+    "x-mlx-queue-wait-ms": "X-MLX-Queue-Wait-Ms",
     "x-mlx-active-requests": "X-MLX-Active-Requests",
     "retry-after": "Retry-After",
 }

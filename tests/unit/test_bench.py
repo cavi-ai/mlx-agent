@@ -513,6 +513,33 @@ if __name__ == "__main__":
 
 
 class ReplayTests(unittest.TestCase):
+    def test_system_prefix_measures_initial_repeat_and_changed_instruction(self):
+        class Runtime:
+            def __init__(self):
+                self.prompts = []
+
+            def list_models(self):
+                return [{"id": "pub/model"}]
+
+            def stream_chat(self, model, prompt, tokens, *, timeout, seed, include_progress):
+                self.prompts.append(prompt)
+                assert seed is None and include_progress
+                total = 6 if len(self.prompts) == 2 else 10
+                for processed in (0, total):
+                    yield {"prompt_progress": {"processed": processed, "total": total, "source": "mlx_lm_keepalive"}}
+                yield {"queue_wait_ms": 5}
+                yield {"message": {"content": "reply"}, "usage": {"prompt_tokens": 10, "completion_tokens": 1}}
+
+        runtime = Runtime()
+        result = measure_runtime("pub/model", runtime, runs=3, workload="system-prefix", clock=FakeClock())
+        self.assertEqual(len(runtime.prompts), 3)
+        self.assertEqual(runtime.prompts[0][0], runtime.prompts[1][0])
+        self.assertNotEqual(runtime.prompts[0][0], runtime.prompts[2][0])
+        self.assertEqual(result.replay["instruction"]["changed"]["planned"], 1)
+        self.assertEqual(result.replay["cache"]["hit"]["successes"], 1)
+        self.assertEqual(result.replay["cache"]["miss"]["successes"], 2)
+        self.assertEqual(result.replay["queue_wait_p50_ms"], 5)
+
     def test_mixed_rates_keep_timeouts_in_the_planned_count(self):
         from mlx_agent.bench import mixed_summary
         rows = [dict(category="short", status="success", ttft_ms=5, elapsed_ms=25),

@@ -37,6 +37,20 @@ class VisionRuntimeTests(unittest.TestCase):
             sources[name] = hashlib.sha256(path.read_bytes()).hexdigest()
         return entry, python, sources
 
+    def test_eligibility_distinguishes_source_and_version_mismatches_without_paths(self):
+        from mlx_agent.host import runtime_eligibility
+        with TemporaryDirectory() as root:
+            entry, _, _ = self.environment(root)
+            report = runtime_eligibility(text="missing-runtime", vision=str(entry))
+            self.assertEqual(report["shared_prefix_cache"]["reason"], "runtime_unavailable")
+            self.assertEqual(report["vision_cache"]["reason"], "source_mismatch")
+            self.assertNotIn(root, json.dumps(report))
+            site = entry.parent.parent / "lib/python3.12/site-packages"
+            next(site.glob("mlx_vlm-*/METADATA")).write_text("Name: mlx-vlm\nVersion: 0.0\n")
+            report = runtime_eligibility(text="missing-runtime", vision=str(entry))
+            self.assertEqual(report["vision_cache"]["reason"], "version_mismatch")
+            self.assertEqual(report["vision_cache"]["version_mismatches"], ["mlx-vlm"])
+
     def test_preview_reads_isolated_metadata_and_binds_source_without_running_python(self):
         with TemporaryDirectory() as root:
             entry, python, sources = self.environment(root)

@@ -210,15 +210,24 @@ def _run_discovery(arguments, legacy):
     return 0 if result.status == "ok" else 2
 
 
+def _add_inspect_host_arguments(parser):
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--runtime-eligibility", action="store_true",
+                        help="explain local MLX acceleration compatibility without loading a model")
+
+
 def _run_inspect_host(arguments):
-    from .host import HostInventory
+    from .host import HostInventory, runtime_eligibility
     from .huggingface import HuggingFaceClient
     host, warnings = HostInventory.inspect(HuggingFaceClient()._http_get)
-    result = ResultEnvelope.ok("inspect-host", host.to_dict(), warnings=warnings)
+    data = host.to_dict()
+    if arguments.runtime_eligibility:
+        data["runtime_eligibility"] = runtime_eligibility()
+    result = ResultEnvelope.ok("inspect-host", data, warnings=warnings)
     if arguments.json:
         print(json.dumps(result.to_dict(), indent=2))
     else:
-        print("Host inventory: {0}".format(json.dumps(host.to_dict(), sort_keys=True)))
+        print("Host inventory: {0}".format(json.dumps(data, sort_keys=True)))
         for warning in warnings:
             print("warning [{0}/{1}]: {2}".format(warning["code"], warning["probe"], warning["message"]))
     return 0
@@ -912,7 +921,7 @@ def _run_bench(arguments):
             print("  method:  {0}".format(measurement.measurement_method))
             if arguments.workload != "chat":
                 details = measurement.to_dict()
-                if arguments.workload in ("replay", "mixed"):
+                if arguments.workload in ("replay", "mixed", "system-prefix"):
                     print("  replay: " + json.dumps(details["replay"], sort_keys=True))
                 for label, key, unit in (("first ttft", "first_ttft_ms", " ms"), ("cached", "cached_tokens", " tokens"),
                                          ("prompt", "prompt_tokens", " tokens"), ("aggregate", "aggregate_end_to_end_toks", " tok/s")):
@@ -3484,7 +3493,7 @@ def build_parser(command=None, *, serve_command=None):
     builders = (
         ("discover", "discover MLX models for this host", _add_discovery_arguments),
         ("inspect-host", "inspect local Apple Silicon and runtime inventory without model discovery",
-         lambda parser: parser.add_argument("--json", action="store_true")),
+         _add_inspect_host_arguments),
         ("adopt", "run or inspect resumable model adoption", _add_adoption_arguments),
         ("research", "build a read-only domain research pack (markdown)", _add_research_arguments),
         ("blueprint", "emit a read-only MLX project design pack (quant/train guidance; no scaffolding)",

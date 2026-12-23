@@ -10,6 +10,8 @@ The worker keeps up to 128 prefixes within the configured KV cache budget. It sk
 
 The supported runtime is MLX-LM 0.31.3 with MLX 0.32.0. The runtime and cache implementation must match the serving preview. Preview again after upgrading either one.
 
+Run `mlx-agent inspect-host --runtime-eligibility --json` to check shared-prefix reuse, vision caching and M5 prefill. The report identifies missing runtimes and version, source, platform or interpreter mismatches without loading models.
+
 ### Choose concurrency from the incoming requests
 
 Use `--auto-prefix-scheduling` when some bursts repeat a system prompt and

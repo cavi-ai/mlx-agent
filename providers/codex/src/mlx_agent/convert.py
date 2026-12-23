@@ -927,7 +927,9 @@ def _conversion_command_matches(receipt, command):
 
 
 def _check_completed_output(receipt):
-    if receipt.get("completion_observed") is not True or receipt.get("exit_code") != 0:
+    if (not receipt.get("completed_at") or receipt.get("exit_status") != "done"
+            or receipt.get("require_completion") is not True or receipt.get("completion_observed") is not True
+            or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0):
         raise ValueError("The conversion has no observed successful worker completion.")
     output = safe_path(receipt["out"])
     evidence = read_json(output / "mlx-converter.json")
@@ -938,7 +940,7 @@ def _check_completed_output(receipt):
                 "out": str(output)}
     if any(evidence.get(key) != value for key, value in expected.items()):
         raise ValueError("The output provenance does not match its completed conversion receipt.")
-    if evidence.get("output_fingerprint") != conversion_fingerprint(output):
+    if evidence.get("output_fingerprint") != conversion_fingerprint(output, receipt.get("backend")):
         raise ValueError("The converted output changed after observed completion.")
 
 

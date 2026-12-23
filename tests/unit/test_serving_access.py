@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -59,7 +60,7 @@ class ServingKeyCliTests(unittest.TestCase):
                 key_configuration(file, digest)
 
     def test_import_checks_the_digest_before_publication_and_never_replaces_a_key(self):
-        secret = b'a-private-key-passed-through-standard-input'
+        secret = secrets.token_urlsafe(32).encode("ascii")
         digest = hashlib.sha256(secret).hexdigest()
         self.command('import', '--expected-sha256', '0' * 64, data=secret, success=False)
         self.assertFalse(self.path.exists())

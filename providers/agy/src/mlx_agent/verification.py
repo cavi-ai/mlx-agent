@@ -472,6 +472,10 @@ def _http_event_stream(url, payload, timeout=120.0, max_response_bytes=INVENTORY
             raise http.client.HTTPException(
                 "local runtime returned HTTP status {0}".format(response.status)
             )
+        if include_progress and hasattr(response, "getheader"):
+            wait = response.getheader("X-MLX-Queue-Wait-Ms")
+            if isinstance(wait, str) and re.fullmatch(r"[0-9]{1,9}", wait):
+                yield {"queue_wait_ms": int(wait)}
         buffer = b""
         total = 0
         done = False
@@ -505,6 +509,8 @@ def _http_event_stream(url, payload, timeout=120.0, max_response_bytes=INVENTORY
 
 def _parse_stream_line(line, include_progress=False):
     text = line.strip()
+    if include_progress and (wait := re.fullmatch(rb": mlx-admitted wait_ms=(\d{1,9})", text)):
+        return {"queue_wait_ms": int(wait[1])}, False
     if include_progress and text.startswith(b": keepalive"):
         match = re.fullmatch(rb": keepalive (\d{1,9})/(\d{1,9})", text)
         if match and int(match[1]) <= int(match[2]):

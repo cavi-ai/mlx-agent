@@ -1,4 +1,5 @@
 """Reduce complete, equivalent wordings to the existing comparison grammar."""
+from dataclasses import dataclass
 import re
 
 
@@ -12,6 +13,28 @@ _ACTIVITIES = {
     "walked": "walking", "ran": "running", "cycled": "cycling", "hiked": "hiking",
     "swam": "swimming", "studied": "studying", "worked": "working", "practiced": "practicing",
 }
+
+
+@dataclass(frozen=True)
+class _Fact:
+    """One complete source clause and its bound subject, action and measurement."""
+    source: str
+    owner: str
+    action: str
+    amount: str
+    unit: str
+    scope: str | None = None
+
+    @classmethod
+    def measurement(cls, source, owner, action, value):
+        if value.startswith("$"):
+            return cls(source, owner, action, value[1:], "$")
+        amount, unit = value.split()
+        return cls(source, owner, action, amount, unit)
+
+    @property
+    def value(self):
+        return "$" + self.amount if self.unit == "$" else f"{self.amount} {self.unit}"
 
 
 def _owner(subject, noun, *, allow_short=False):
@@ -37,12 +60,24 @@ def _prices(lines, query):
     relative = re.compile(
         r"(.+) was (cheaper|lower|less|less expensive|higher|more|more expensive) than (.+)"
     )
+    addressed = re.compile(rf"For ({_NAME}), the {noun} came to ({_PRICE})")
+    received = re.compile(rf"({_NAME}) received an? {noun} totall?ing ({_PRICE})")
+    paid = re.compile(rf"({_NAME}) paid (more|less) for the {noun} than ({_NAME}) did")
+    cost = re.compile(r"(.+) cost (less|more) than (.+)")
     normalized = []
     for line in lines:
-        if (amount := measured.fullmatch(line)) and (name := _owner(amount[1], noun)):
-            normalized.append(f"{name} cost {amount[2]}")
+        item = addressed.fullmatch(line) or received.fullmatch(line) or measured.fullmatch(line)
+        if item:
+            owner = _owner(item[1], noun) if item.re is measured else item[1]
+            if not owner:
+                return None
+            fact = _Fact.measurement(line, owner, noun, item[2])
+            normalized.append(f"{fact.owner} cost {fact.value}")
             continue
-        pair = relative.fullmatch(line)
+        if pair := paid.fullmatch(line):
+            normalized.append(f"{pair[1]} cost {pair[2]} than {pair[3]}")
+            continue
+        pair = relative.fullmatch(line) or cost.fullmatch(line)
         if not pair:
             return None
         left = _owner(pair[1], noun)
@@ -83,13 +118,27 @@ def _scoped_counts(lines, query):
     for line in lines:
         scope, claim = _window(line)
         item = re.fullmatch(rf"({_NAME}) ([a-z]+) (?:a total of )?([0-9]+) ([a-z]+)", claim)
-        if not item or scope != window or item[2] not in (completion if equivalent else (verb,)):
+        if not item and equivalent and window:
+            item = (re.fullmatch(rf"({_NAME}) had (solved|finished|completed) ([0-9]+) ([a-z]+)", claim)
+                    or re.fullmatch(rf"({_NAME}) (solved|finished|completed) ([0-9]+) ([a-z]+) in all", claim))
+        if not item:
             return None
-        normalized.append(f"{item[1]} {action} {item[3]} {item[4]}")
+        fact = _Fact(line, *item.groups(), scope)
+        if fact.scope != window or fact.action not in (completion if equivalent else (verb,)):
+            return None
+        normalized.append(f"{fact.owner} {action} {fact.value}")
     return normalized, f"Who {action} the {ordinal or 'first'} {direction} {noun}"
 
 
 def _activity_and_rest(line):
+    after = re.fullmatch(rf"({_NAME}) rested for ({_INTERVAL}) after ([a-z]+ing) for ({_INTERVAL})", line)
+    if after and after[3] in _ACTIVITIES.values():
+        return after[1], after[3], after[4], after[2]
+    pause = re.fullmatch(rf"({_NAME}) ([a-z]+) for ({_INTERVAL}) before taking an? "
+                         r"([0-9]+)-(millisecond|second|minute|hour) break", line)
+    if pause and pause[2] in _ACTIVITIES:
+        unit = pause[5] if pause[4] == "1" else pause[5] + "s"
+        return pause[1], _ACTIVITIES[pause[2]], pause[3], f"{pause[4]} {unit}"
     stages = re.fullmatch(
         rf"({_NAME}) ([a-z]+) for ({_INTERVAL})(?:,? then| and then| and) rested for ({_INTERVAL})", line,
     )
@@ -127,7 +176,9 @@ def _including_rest(lines, query):
         if activity is not None and action != activity:
             return None
         activity = action
-        normalized.append(f"{name} spent {elapsed} {activity} and {rest} resting")
+        work = _Fact.measurement(line, name, action, elapsed)
+        pause = _Fact.measurement(line, name, "resting", rest)
+        normalized.append(f"{work.owner} spent {work.value} {work.action} and {pause.value} {pause.action}")
     extreme = "most" if direction == "longest" else "least"
     return normalized, f"Who spent the {ordinal or 'first'} {extreme} total time {activity} and resting"
 

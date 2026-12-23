@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Report runtime eligibility for shared prefixes, vision caching, and M5 prefill before serving.
+- Pair conversions with scanned models after validating completion and output weights.
+- Report instruction cohorts, cache observations and admission time for protected benchmarks. Compare verified answers and aligned model predictions on the mixed-wording `facts` suite.
+
 - Match prices to their owners, interpret explicit counts and include rest in combined times. The `context` suite checks how changing or removing one fact affects the answer.
 
 - Verify named prices, activity times including rest and counts within a shared time window. Compare three phrasings of each question with the `wording` suite.

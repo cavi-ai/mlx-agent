@@ -146,6 +146,13 @@ class KvMathTests(unittest.TestCase):
         self.assertEqual(fitted["reserve_bytes"], expected)
         self.assertEqual(fitted["max_context_tokens"], max_context_tokens(arch, 20e9, 25e9))
 
+    def test_fit_reserves_kv_bytes_at_requested_dtype(self):
+        arch = extract_architecture(dict(num_hidden_layers=1, num_key_value_heads=1, head_dim=1))
+        fitted = fit(arch, weight_bytes=0, budget_bytes=2048, context_tokens=1024, dtype_bytes=1)
+        self.assertEqual(fitted["kv_bytes"], 2048)
+        self.assertEqual(fitted["reserve_bytes"], 2048)
+        self.assertEqual(fitted["max_context_tokens"], 1024)
+
     def test_hybrid_discovery_kv_gb_uses_attention_layers(self):
         from mlx_agent.discovery import _kv_estimate
         config = dict(QWEN3_32B_CONFIG, num_hidden_layers=8, full_attention_interval=4,

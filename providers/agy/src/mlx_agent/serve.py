@@ -362,10 +362,17 @@ def plan_start(repo=None, runtime=None, recipes=None, port=None, max_tokens=MAX_
     if port is None and reuse_existing:
         port = _pick_ephemeral_port()
     from .serving_plan import request_defaults_from_plan
-    defaults = {name: locals()[name] for name in (
-        "system_prompt", "default_temperature", "default_top_p", "default_top_k", "default_min_p",
-        "default_repetition_penalty", "default_presence_penalty", "default_frequency_penalty", "default_seed",
-    )}
+    defaults = {
+        "system_prompt": system_prompt,
+        "default_temperature": default_temperature,
+        "default_top_p": default_top_p,
+        "default_top_k": default_top_k,
+        "default_min_p": default_min_p,
+        "default_repetition_penalty": default_repetition_penalty,
+        "default_presence_penalty": default_presence_penalty,
+        "default_frequency_penalty": default_frequency_penalty,
+        "default_seed": default_seed,
+    }
     if runtime == "tasks":
         if (adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache
                 or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None

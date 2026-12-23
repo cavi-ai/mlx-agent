@@ -1,5 +1,7 @@
+import errno
 import io
 import json
+import os
 import types
 import unittest
 from unittest.mock import patch
@@ -127,6 +129,18 @@ class McpProtocolTests(unittest.TestCase):
                                       execute=lambda argv: mcp_server._execute_cli(argv, lambda: False))
         self.assertEqual("ok", response["result"]["structuredContent"]["status"])
         self.assertEqual("task.capabilities", json.loads(response["result"]["structuredContent"]["stdout"])["operation"])
+
+    def test_model_capabilities_report_supervised_start_failure(self):
+        cause = PermissionError(errno.EACCES, "Permission denied", "/private/executable")
+        with patch.object(mcp_server.subprocess, "Popen", side_effect=cause):
+            response = handle_request({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                                       "params": {"name": mcp_server.TOOL_NAME, "arguments": {
+                                           "capability": "task", "arguments": "capabilities --model-path /model"}}},
+                                      execute=lambda argv: mcp_server._execute_cli(argv, lambda: False))
+        result = response["result"]
+        self.assertTrue(result["isError"])
+        self.assertEqual(f"Could not start the MLX-agent command: {os.strerror(errno.EACCES)}.",
+                         result["structuredContent"]["error"])
 
 
 if __name__ == "__main__":

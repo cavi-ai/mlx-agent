@@ -182,14 +182,15 @@ class FetchStorageTests(unittest.TestCase):
             self.plan("copy")
 
     def test_registration_survives_an_interrupted_launcher(self):
-        def interrupted(*_):
+        def interrupted(argv, *_):
+            self.launched.append(argv)
             raise OSError("launcher interrupted")
         with self.assertRaises(FetchError) as caught:
             self.start(self.plan(), spawn=interrupted)
-        self.assertEqual(caught.exception.code, "launch_failed")
-        retry = self.plan("copy")
-        self.assertEqual(retry["storage"]["mode"], "download")
-        self.start(retry)
+        self.assertEqual(caught.exception.code, "launch_unverified")
+        with self.assertRaises(FetchError) as retry:
+            self.plan("copy")
+        self.assertEqual(retry.exception.code, "storage_source_changed")
         self.assertEqual(len(self.launched), 1)
 
     def test_missing_source_can_retry_only_its_original_location_after_terminal_receipt(self):

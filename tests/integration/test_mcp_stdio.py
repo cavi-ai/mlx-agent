@@ -1,5 +1,6 @@
 """Exercise framing and recovery through the real stdio entry point."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -51,6 +52,19 @@ class MCPStdioTests(unittest.TestCase):
     def test_oversized_frame_ending_at_read_boundary_preserves_the_next_frame(self):
         responses = self.exchange(b"x" * FRAME_LIMIT + b"\n" + ping(18))
         self.assertEqual([None, 18], [response["id"] for response in responses])
+
+    def test_oversized_frame_correlates_only_complete_top_level_ids(self):
+        metadata = b'{"jsonrpc":"2.0","method":"ping",'
+        suffix = b'"padding":"' + b"x" * FRAME_LIMIT + b'"}\n'
+        nested = metadata + b'"params":{"id":99},"id":17,' + suffix
+        nested_only = metadata + b'"params":{"id":99},' + suffix
+        duplicate = metadata + br'"id":99,"\u0069d":17,' + suffix
+        numeric_prefix = metadata + b'"id":'
+        numeric_prefix = b" " * (FRAME_LIMIT - len(numeric_prefix)) + numeric_prefix
+        truncated = numeric_prefix + b'17}\n'
+        responses = self.exchange(nested + nested_only + duplicate + truncated + ping(18))
+        self.assertEqual([17, None, None, None, 18], [response["id"] for response in responses])
+        self.assertEqual([-32600] * 4, [response["error"]["code"] for response in responses[:-1]])
 
     @unittest.skipUnless(hasattr(sys, "get_int_max_str_digits"), "Python integer parsing limit is unavailable")
     def test_integer_parse_limit_does_not_terminate_the_server(self):
@@ -136,6 +150,28 @@ class MCPStdioTests(unittest.TestCase):
         self.assertTrue(catalog.pop("generated_at"))
         self.assertTrue(expected.pop("generated_at"))
         self.assertEqual(catalog, expected)
+
+    def test_model_capabilities_read_local_config_through_stdio(self):
+        with TemporaryDirectory() as directory:
+            model = Path(directory).resolve()
+            (model / "config.json").write_text("{}")
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "mlx_agent_execute", "arguments": {
+                    "capability": "task", "arguments": f'capabilities --model-path "{model}" --json'}}}
+            response, = self.exchange(json.dumps(request).encode() + b"\n")
+            payload = response["result"]["structuredContent"]
+            self.assertEqual(payload["exit_code"], 0, payload)
+            self.assertEqual(json.loads(payload["stdout"])["data"]["model"]["path"], str(model))
+
+    def test_supervised_command_reports_output_read_failure(self):
+        from mlx_agent import mcp_server
+
+        cause = OSError(errno.EIO, "Input/output error")
+        with patch.object(mcp_server.selectors, "DefaultSelector", side_effect=cause):
+            result = mcp_server._run_process([sys.executable, "--version"], lambda: False, 5, os.environ)
+        self.assertTrue(result["isError"])
+        self.assertEqual(f"Could not read the MLX-agent command output: {os.strerror(errno.EIO)}.",
+                         result["structuredContent"]["error"])
 
     def test_immediate_cancel_suppresses_warm_catalog_reply(self):
         with subprocess.Popen([sys.executable, str(ROOT / "scripts" / "mlx-agent-mcp")],

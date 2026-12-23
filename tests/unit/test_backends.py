@@ -34,6 +34,7 @@ from mlx_agent.backends import (
     probe_sources_from_wheel,
     quantize_rule,
     registry_from_sources,
+    spawn_with_env,
     sync_ports,
     with_ports,
 )
@@ -254,6 +255,13 @@ class InstallStateTests(unittest.TestCase):
     def test_backend_environment_is_an_allowlist(self):
         env = backend_environment({"PATH": "/bin", "HOME": "/h", "HF_HOME": "/hf", "AWS_SECRET_ACCESS_KEY": "x", "OPENAI_API_KEY": "y"})
         self.assertEqual(env, {"PATH": "/bin", "HOME": "/h", "HF_HOME": "/hf"})
+
+    def test_spawn_keeps_the_pid_when_closing_the_parent_log_fails(self):
+        with patch("mlx_agent.backends.open", create=True) as open_log, \
+                patch("mlx_agent.backends.subprocess.Popen") as launch:
+            open_log.return_value.close.side_effect = OSError("log close failed")
+            launch.return_value.pid = 123
+            self.assertEqual(spawn_with_env(["worker"], "worker.log", {}), 123)
 
 
 class ManifestTests(unittest.TestCase):

@@ -271,11 +271,13 @@ def _launch_fetch(plan, receipts_dir, spawn, pid_alive, module_present, now, env
         fetch_storage.register(index, plan, receipt_path)
     try:
         receipt["pid"] = (spawn or spawn_with_env)(argv, str(log_path), backend_environment(env))
-    except (LaunchError, OSError) as error:
+    except LaunchError as error:
         if index is not None:
             receipt.update(exit_status="launch_failed", completed_at=now())
             _write_receipt(root, receipt, receipt_path.name)
         raise FetchError("launch_failed", str(error), "Check the runtime and log path, then review a new fetch preview.") from error
+    except OSError as error:
+        raise FetchError("launch_unverified", str(error), "Inspect the original fetch receipt and log before retrying.") from error
     _write_receipt(root, receipt, receipt_path.name)
     return {"status": "started", "receipt": receipt}
 

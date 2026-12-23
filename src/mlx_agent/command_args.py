@@ -481,12 +481,31 @@ def _parse_fleet(tokens):
     return argv
 
 
+_TASK_ACTIONS = (
+    "capabilities", "start", "status", "list", "result", "cancel", "verify-model",
+    "storage-status", "storage-budget", "expire-media", "media-provenance",
+)
+_TASK_REQUIRED = {
+    "start": "--request",
+    "status": "--id",
+    "result": "--id",
+    "cancel": "--id",
+    "verify-model": "--id",
+    "expire-media": "--id",
+    "media-provenance": "--id",
+    "storage-budget": "--bytes",
+}
+
+
 def _parse_task(tokens):
-    if not tokens or tokens[0] not in {"capabilities", "start", "status", "list", "result", "cancel", "verify-model"}:
-        raise CommandArgumentError("Task requires capabilities, start, status, list, result, cancel or verify-model")
+    if not tokens or tokens[0] not in _TASK_ACTIONS:
+        raise CommandArgumentError(
+            "Task requires capabilities, start, status, list, result, cancel, verify-model, "
+            "storage-status, storage-budget, expire-media or media-provenance"
+        )
     action = tokens[0]
     argv, seen, index = ["task", action], set(), 1
-    required = {"start": "--request", "status": "--id", "result": "--id", "cancel": "--id", "verify-model": "--id"}.get(action)
+    required = _TASK_REQUIRED.get(action)
     allowed = {"--state-dir", "--json"}
     if required:
         allowed.add(required)
@@ -494,6 +513,8 @@ def _parse_task(tokens):
         allowed.add("--limit")
     if action == "capabilities":
         allowed.add("--model-path")
+    if action == "expire-media":
+        allowed.add("--confirm")
     while index < len(tokens):
         flag = tokens[index]
         if flag not in allowed or flag in seen:
@@ -508,6 +529,11 @@ def _parse_task(tokens):
                 raise CommandArgumentError("Task ID must be a canonical UUID")
         elif flag == "--limit":
             value = _integer(value, "limit", 1, 100)
+        elif flag == "--bytes":
+            value = _integer(value, "bytes", 0, 2 ** 63 - 1)
+        elif flag == "--confirm":
+            if not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise CommandArgumentError("Task confirmation must be a SHA-256 hex digest")
         else:
             value = _path(value, flag)
             if not Path(value).is_absolute():

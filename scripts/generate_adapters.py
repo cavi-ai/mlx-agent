@@ -214,7 +214,7 @@ Add `--model-path <absolute-model-dir>` to read one local model's optional media
 
 `{invocation} task start --request <absolute-request.json> --json`
 
-Follow it with `task status --id <task-id> --json`, collect verified output paths with `task result --id <task-id> --json`, and review recent runs with `task list --json`. `task cancel --id <task-id> --json` stops a running task; `task verify-model --id <task-id> --json` rechecks that the model still matches the one the task used.
+Follow it with `task status --id <task-id> --json`, collect verified output paths with `task result --id <task-id> --json`, and review recent runs with `task list --json`. `task cancel --id <task-id> --json` stops a running task; `task verify-model --id <task-id> --json` rechecks that the model still matches the one the task used. Storage uses `task storage-status --json`, `task storage-budget --bytes <n> --json`, `task expire-media --id <task-id> --json` and `task media-provenance --id <task-id> --json`.
 
 Present the returned status, metrics and artifact paths as returned. Tasks use only an existing local model and its installed backend; they must not download model weights, install a runtime, or change configuration.
 """.format(identifier=identifier, invocation=invocation)
@@ -257,7 +257,7 @@ Use only the structured CLI beneath `${{CLAUDE_PLUGIN_ROOT}}/scripts/mlx-agent`,
 - Choose a model: run `discover` for evidence and `adopt start --state <state-path>` or `adopt resume --state <state-path>` for durable recommendations.
 - Check what is installed: `doctor models --json` for inventories, wiring drift and endpoint health; `watch snapshot --json` and `watch diff --json` for upstream changes to owned models.
 - Measure a served model: `bench run --repo <repo> --runtime <runtime> --json`, or `bench coding` for the fixed code-edit workload. Bench never starts servers.
-- Run local inference: `task capabilities --json`, then `task start --request <absolute-request.json> --json` and `task status`, `task result`, `task list`, `task cancel` or `task verify-model` with `--id <task-id> --json`.
+- Run local inference: `task capabilities --json`, then `task start --request <absolute-request.json> --json` and `task status`, `task result`, `task list`, `task cancel` or `task verify-model` with `--id <task-id> --json`. Storage uses `task storage-status --json`, `task storage-budget --bytes <n> --json`, `task expire-media --id <task-id> --json` and `task media-provenance --id <task-id> --json`.
 - Connect a client: `wire render <model> --target <target> --path <config-path> --json`, then the unconfirmed `wire apply <model> --target <target> --path <config-path> --json` to obtain the exact diff and preview hash. Show it. Only after the user explicitly confirms that exact preview, run `wire apply <model> --target <target> --path <config-path> --confirm --preview-hash <preview-hash> --json`. `fleet render` and `fleet apply` follow the same preview and confirmation sequence for a per-role router.
 
 Do not duplicate adoption policy, download model weights, install runtimes, or write configuration files directly. Present returned evidence, measurements and receipts as returned.
@@ -279,7 +279,7 @@ def _claude_command_markdown(manifest: Mapping[str, object], capability: str) ->
     elif capability == "fleet":
         boundary = "The validated tool sequence is `fleet render --path <router.yaml> --assign <role=repo> --json`, then `fleet apply --path <router.yaml> --assign <role=repo> --json` to obtain the preview. After the user explicitly confirms that exact preview, call `fleet apply --path <router.yaml> --assign <role=repo> --confirm --preview-hash <preview-hash> --json`."
     elif capability == "task":
-        boundary = "The validated tool sequence is `task capabilities --json`, then `task start --request <absolute-request.json> --json` with a request file following the returned contract, then `task status`, `task result`, `task list`, `task cancel` or `task verify-model` with `--id <task-id> --json`. Tasks use only existing local models and installed backends; they must not install runtimes or change configuration."
+        boundary = "The validated tool sequence is `task capabilities --json`, then `task start --request <absolute-request.json> --json` with a request file following the returned contract, then `task status`, `task result`, `task list`, `task cancel` or `task verify-model` with `--id <task-id> --json`. Storage uses `task storage-status --json`, `task storage-budget --bytes <n> --json`, `task expire-media --id <task-id> --json` and `task media-provenance --id <task-id> --json`. Tasks use only existing local models and installed backends; they must not install runtimes or change configuration."
     else:
         boundary = "Scout is read-only and must not download model weights or change configuration. {0}".format(_reference_pack_pointer("${CLAUDE_PLUGIN_ROOT}"))
     return _with_tool_use_guidance(manifest, """---
@@ -461,7 +461,7 @@ def _opencode_skill_markdown(manifest: Mapping[str, object], capability: str) ->
         "doctor": "The validated operation is read-only diagnostics. Prune is irreversible and requires the user's explicitly reviewed preview hash.",
         "watch": "The validated operation writes only the watch state file. It must not download model weights or mutate configuration.",
         "fleet": "Use the transaction CLI for render, then the unconfirmed preview and hash, then confirmed apply only after the user confirms that exact hash. Do not write configuration directly.",
-        "task": "List kinds with `capabilities --json`, start with an absolute `task-request` file, then use status, result, list, cancel or verify-model by task ID. Tasks use only existing local models and must not download model weights or install a runtime.",
+        "task": "List kinds with `capabilities --json`, start with an absolute `task-request` file, then use status, result, list, cancel or verify-model by task ID. Storage uses storage-status, storage-budget, expire-media and media-provenance. Tasks use only existing local models and must not download model weights or install a runtime.",
     }
     return _with_tool_use_guidance(manifest, """---
 name: {name}

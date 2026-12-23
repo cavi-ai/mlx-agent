@@ -21,4 +21,4 @@ raw command text to bash.
 
 ## Capability boundary
 
-List kinds with `capabilities --json`, start with an absolute `task-request` file, then use status, result, list, cancel or verify-model by task ID. Tasks use only existing local models and must not download model weights or install a runtime.
+List kinds with `capabilities --json`, start with an absolute `task-request` file, then use status, result, list, cancel or verify-model by task ID. Storage uses storage-status, storage-budget, expire-media and media-provenance. Tasks use only existing local models and must not download model weights or install a runtime.

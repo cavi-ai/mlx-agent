@@ -3,6 +3,7 @@ import unittest
 from mlx_agent.contextfit import (
     context_reserve_bytes,
     extract_architecture,
+    fit,
     kv_bytes_per_token,
     kv_cache_bytes,
     max_context_tokens,
@@ -136,6 +137,37 @@ class KvMathTests(unittest.TestCase):
 
     def test_max_context_unknown_without_arch(self):
         self.assertIsNone(max_context_tokens(None, 1e9, 2e9))
+
+    def test_fit_keeps_dense_gqa_kv_bytes(self):
+        arch = extract_architecture(QWEN3_32B_CONFIG)
+        fitted = fit(arch, 20e9, 25e9, 32768)
+        expected = 2 * 64 * 8 * 80 * 2 * 32768
+        self.assertEqual(fitted["kv_bytes"], expected)
+        self.assertEqual(fitted["reserve_bytes"], expected)
+        self.assertEqual(fitted["max_context_tokens"], max_context_tokens(arch, 20e9, 25e9))
+
+    def test_fit_reserves_kv_bytes_at_requested_dtype(self):
+        arch = extract_architecture(dict(num_hidden_layers=1, num_key_value_heads=1, head_dim=1))
+        fitted = fit(arch, weight_bytes=0, budget_bytes=2048, context_tokens=1024, dtype_bytes=1)
+        self.assertEqual(fitted["kv_bytes"], 2048)
+        self.assertEqual(fitted["reserve_bytes"], 2048)
+        self.assertEqual(fitted["max_context_tokens"], 1024)
+
+    def test_hybrid_discovery_kv_gb_uses_attention_layers(self):
+        from mlx_agent.discovery import _kv_estimate
+        config = dict(QWEN3_32B_CONFIG, num_hidden_layers=8, full_attention_interval=4,
+                      layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 2,
+                      linear_num_key_heads=2, linear_key_head_dim=64, linear_num_value_heads=4,
+                      linear_value_head_dim=128, linear_conv_kernel_dim=4)
+        hybrid = extract_architecture(config)
+        dense = extract_architecture(dict(QWEN3_32B_CONFIG, num_hidden_layers=8))
+        context = 32768
+        hybrid_block = _kv_estimate(hybrid, 1e9, 8e9, context)
+        dense_kv_gb = round(kv_cache_bytes(dense, context) / 1e9, 1)
+        self.assertEqual(hybrid["attention_layers"], 2)
+        self.assertLess(hybrid_block["kv_gb"], dense_kv_gb)
+        self.assertEqual(hybrid_block["kv_gb"], round(kv_cache_bytes(hybrid, context) / 1e9, 1))
+        self.assertEqual(fit(hybrid, 1e9, 8e9, context)["reserve_bytes"], context_reserve_bytes(hybrid, context))
 
 
 if __name__ == "__main__":

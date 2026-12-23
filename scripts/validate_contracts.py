@@ -29,7 +29,8 @@ CAPABILITY_ACTIONS = {
     "doctor": ("models",),
     "watch": ("snapshot", "diff"),
     "fleet": ("render", "apply"),
-    "task": ("capabilities", "start", "status", "list", "result", "cancel", "verify-model"),
+    "task": ("capabilities", "start", "status", "list", "result", "cancel", "verify-model",
+             "storage-status", "storage-budget", "expire-media", "media-provenance"),
 }
 NATIVE_PROVIDERS = ("claude", "codex", "agy", "opencode", "openclaw", "hermes", "gemini", "pi")
 PROVIDERS = NATIVE_PROVIDERS + ("agentskills",)

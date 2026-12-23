@@ -18,6 +18,6 @@ Add `--model-path <absolute-model-dir>` to read one local model's optional media
 
 `python3 <skill-dir>/scripts/mlx-agent task start --request <absolute-request.json> --json`
 
-Follow it with `task status --id <task-id> --json`, collect verified output paths with `task result --id <task-id> --json`, and review recent runs with `task list --json`. `task cancel --id <task-id> --json` stops a running task; `task verify-model --id <task-id> --json` rechecks that the model still matches the one the task used.
+Follow it with `task status --id <task-id> --json`, collect verified output paths with `task result --id <task-id> --json`, and review recent runs with `task list --json`. `task cancel --id <task-id> --json` stops a running task; `task verify-model --id <task-id> --json` rechecks that the model still matches the one the task used. Storage uses `task storage-status --json`, `task storage-budget --bytes <n> --json`, `task expire-media --id <task-id> --json` and `task media-provenance --id <task-id> --json`.
 
 Present the returned status, metrics and artifact paths as returned. Tasks use only an existing local model and its installed backend; they must not download model weights, install a runtime, or change configuration.

@@ -264,11 +264,14 @@ command in `arguments`; the narrow grammar always requests JSON output:
 }
 ```
 
-Use the same capability for `status`, `list`, `result`, `cancel` and `verify-model`, with the
-returned task ID. Prompt content stays inside the request file. Quote paths
-containing spaces; MCP paths must be absolute and obey its existing bounded
-argument grammar. Large results use the same local artifact references as CLI
-calls, so the MCP response does not contain truncated result JSON.
+Use the same capability for `status`, `list`, `result`, `cancel`, `verify-model`,
+`storage-status`, `storage-budget`, `expire-media` and `media-provenance`.
+Status, result, cancel, verify-model, expire-media and media-provenance take the
+returned task ID. Storage-budget takes `--bytes`. Expire-media confirmation uses
+the preview's `--confirm` digest. Prompt content stays inside the request file.
+Quote paths containing spaces; MCP paths must be absolute and obey its existing
+bounded argument grammar. Large results use the same local artifact references
+as CLI calls, so the MCP response does not contain truncated result JSON.
 
 ## Local storage
 

@@ -135,12 +135,31 @@ def kv_cache_bytes(architecture, context_tokens, dtype_bytes=DEFAULT_DTYPE_BYTES
     return min(per_token * context_tokens, _MAX_INT)
 
 
-def context_reserve_bytes(architecture, context_tokens):
-    attention = kv_cache_bytes(architecture, context_tokens)
+def context_reserve_bytes(architecture, context_tokens, dtype_bytes=DEFAULT_DTYPE_BYTES):
+    attention = kv_cache_bytes(architecture, context_tokens, dtype_bytes)
     if attention is None:
         return None
     fixed = architecture.get("recurrent_reserve_bytes", 0)
     return None if fixed is None else min(attention + fixed, _MAX_INT)
+
+
+def fit(architecture, weight_bytes=None, budget_bytes=None, context_tokens=None, dtype_bytes=DEFAULT_DTYPE_BYTES):
+    """Shared scout and reservation context fit. Dense KV bytes stay attention-only."""
+    known = isinstance(architecture, dict) and kv_bytes_per_token(architecture, dtype_bytes) is not None
+    kv_bytes = None
+    reserve_bytes = None
+    maximum = None
+    if known:
+        maximum = max_context_tokens(architecture, weight_bytes, budget_bytes, dtype_bytes)
+        if context_tokens is not None:
+            kv_bytes = kv_cache_bytes(architecture, context_tokens, dtype_bytes)
+            reserve_bytes = context_reserve_bytes(architecture, context_tokens, dtype_bytes)
+    return {
+        "kv_bytes": kv_bytes,
+        "reserve_bytes": reserve_bytes,
+        "max_context_tokens": maximum,
+        "dtype_bytes": dtype_bytes,
+    }
 
 
 def max_context_tokens(architecture, weight_bytes, budget_bytes, dtype_bytes=DEFAULT_DTYPE_BYTES):

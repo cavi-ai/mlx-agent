@@ -37,7 +37,7 @@ python3 scripts/mlx-agent intake fetch --help
 | `convert scan` | Inventory GGUF files and MLX folders. Storage, standalone assets and duplicate review share file identities for this scan. Quantized copies with identical configs can share a Splash architecture check. The next scan reads the folders and checks runtime support again. |
 | `convert start/status` | Quantize local checkpoints; inspect conversion jobs. |
 | `convert transcribe/separate/decide/generate/speak/music/describe/video/mesh` | Execute supported local inference tasks. |
-| `task capabilities/start/status/list/result/cancel/verify-model` | Manage durable local classification and media tasks. See [Durable inference tasks](../lifecycle/tasks.md). |
+| `task capabilities/start/status/list/result/cancel/verify-model/storage-status/storage-budget/expire-media/media-provenance` | Manage durable local classification and media tasks. See [Durable inference tasks](../lifecycle/tasks.md). |
 | `serve start/status/stop` | Launch and inspect receipt-owned local servers. |
 | `serve key create/import/inspect` | Manage [private serving keys](../lifecycle/serve.md#api-key-authentication) and verify their digests. |
 | `serve front-door` | Route requests through one authenticated loopback port to models that share its key. |

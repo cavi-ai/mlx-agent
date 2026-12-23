@@ -271,7 +271,7 @@ def _launch_fetch(plan, receipts_dir, spawn, pid_alive, module_present, now, env
         fetch_storage.register(index, plan, receipt_path)
     try:
         receipt["pid"] = (spawn or spawn_with_env)(argv, str(log_path), backend_environment(env))
-    except LaunchError as error:
+    except (LaunchError, OSError) as error:
         if index is not None:
             receipt.update(exit_status="launch_failed", completed_at=now())
             _write_receipt(root, receipt, receipt_path.name)

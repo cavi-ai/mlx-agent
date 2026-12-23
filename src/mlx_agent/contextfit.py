@@ -59,6 +59,7 @@ def extract_architecture(config):
         "head_dim": head_dim,
         "max_position_embeddings": _positive_int("max_position_embeddings", _MAX_INT),
     }
+    hybrid = _hybrid_attention_layers(config, layers)
     if config.get("model_type") == "nemotron_h":
         layout = _nemotron_layout(config, layers)
         if layout is None:
@@ -77,7 +78,24 @@ def extract_architecture(config):
             architecture["recurrent_reserve_bytes"] = fixed
     elif config.get("hybrid_override_pattern") is not None:
         return None
+    elif hybrid is not None:
+        attention, recurrent = hybrid
+        architecture.update(attention_layers=attention, recurrent_layers=recurrent)
     return architecture
+
+
+def _hybrid_attention_layers(config, layers):
+    """Count layers that keep a growing attention cache in Qwen-style hybrids."""
+    types = config.get("layer_types")
+    if isinstance(types, list) and len(types) == layers and all(isinstance(item, str) for item in types):
+        if set(types) <= {"full_attention", "linear_attention", "attention"} and "linear_attention" in types:
+            attention = sum(item in ("full_attention", "attention") for item in types)
+            return (attention, layers - attention) if attention else None
+    interval = config.get("full_attention_interval")
+    if isinstance(interval, int) and not isinstance(interval, bool) and 0 < interval <= layers:
+        attention = sum((index + 1) % interval == 0 for index in range(layers))
+        return (attention, layers - attention) if attention else None
+    return None
 
 
 def kv_bytes_per_token(architecture, dtype_bytes=DEFAULT_DTYPE_BYTES):

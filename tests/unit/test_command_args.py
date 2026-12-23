@@ -217,6 +217,9 @@ class CommandArgumentGrammarTests(unittest.TestCase):
 
     def test_task_actions_require_ids_absolute_paths_and_always_emit_json(self):
         self.assertAccepted("task", "capabilities", ["task", "capabilities", "--json"])
+        self.assertAccepted("task", "capabilities --model-path /tmp/model",
+                            ["task", "capabilities", "--model-path", "/tmp/model", "--json"])
+        self.assertRefused("task", "capabilities --model-path model", "Task paths must be absolute")
         self.assertAccepted("task", "start --request /tmp/r.json --state-dir /tmp/s",
                             ["task", "start", "--request", "/tmp/r.json", "--state-dir", "/tmp/s", "--json"])
         self.assertAccepted("task", "status --id {0} --json".format(TASK_ID), ["task", "status", "--id", TASK_ID, "--json"])

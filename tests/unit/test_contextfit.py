@@ -52,6 +52,15 @@ class ExtractArchitectureTests(unittest.TestCase):
         self.assertEqual(_memory_fit(1, budget, 1024, None, None), (None, "context_unverified"))
         self.assertEqual(_memory_fit(None, budget, 1024, arch, None), (None, "unknown"))
 
+    def test_qwen_hybrid_counts_only_full_attention_layers(self):
+        config = dict(QWEN3_32B_CONFIG, num_hidden_layers=8, full_attention_interval=4,
+                      layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 2)
+        arch = extract_architecture(config)
+        self.assertEqual((arch["attention_layers"], arch["recurrent_layers"]), (2, 6))
+        self.assertEqual(kv_bytes_per_token(arch), 2 * 2 * 8 * 80 * 2)
+        interval_only = dict(QWEN3_32B_CONFIG, num_hidden_layers=8, full_attention_interval=4)
+        self.assertEqual(extract_architecture(interval_only)["attention_layers"], 2)
+
     def test_gqa_config(self):
         arch = extract_architecture(QWEN3_32B_CONFIG)
         self.assertEqual(arch["layers"], 64)

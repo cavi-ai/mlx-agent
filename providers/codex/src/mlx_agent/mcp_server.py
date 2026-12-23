@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 from pathlib import Path
 import select
 import selectors
@@ -134,9 +135,10 @@ def _tool_result(arguments, core=None, execute=None):
             exit_code = int(error.code)
         else:
             exit_code = 1
-    except Exception:
+    except Exception as error:
         exit_code = 1
-        execution_error = "MLX-agent execution failed"
+        from .wiring import redact_secrets
+        execution_error = redact_secrets(str(error))[:2000] or "MLX-agent execution failed"
     return _execution_result(exit_code, stdout, stderr, execution_error)
 
 
@@ -219,15 +221,25 @@ def _run_process(command, cancelled, timeout, env):
             process.stderr.close()
 
 
-def _execute_cli(argv, cancelled):
+def _catalog_model_path(argv):
     if argv == ["task", "capabilities", "--json"]:
+        return True, None
+    if (len(argv) == 5 and argv[:3] == ["task", "capabilities", "--model-path"]
+            and argv[4] == "--json"):
+        return True, argv[3]
+    return False, None
+
+
+def _execute_cli(argv, cancelled):
+    catalog, model_path = _catalog_model_path(argv)
+    if catalog:
         # Only the fixed, stateless catalog may run inside the stdio process.
         # Never redirect process-wide stdout while another request can reply.
         stdout, stderr = _BoundedWriter(), _BoundedWriter()
         if cancelled():
             return _execution_result(130, stdout, stderr, "MCP tool call cancelled.")
         from .task_cli import catalog_json
-        code, body = catalog_json()
+        code, body = catalog_json(model_path)
         stdout.write(body)
         return _execution_result(code, stdout, stderr)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
@@ -313,9 +325,10 @@ def handle_request(request, core=None, execute=None):
         else:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}}
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
-    except CommandArgumentError:
+    except CommandArgumentError as error:
+        message = str(error).strip() or "Invalid params"
         return {"jsonrpc": "2.0", "id": request_id, "error": {
-            "code": -32602, "message": "Invalid params", "data": {"retryable": False}}}
+            "code": -32602, "message": message, "data": {"retryable": False}}}
 
 
 def _finite_number(value):
@@ -325,16 +338,33 @@ def _finite_number(value):
     return number
 
 
+_FRAME_ID = re.compile(
+    br'"id"\s*:\s*(null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|"(?:\\.|[^"\\])*")'
+)
+
+
+def _frame_request_id(prefix):
+    match = _FRAME_ID.search(prefix)
+    if match is None:
+        return None
+    try:
+        value = json.loads(match.group(1).decode("utf-8"), parse_float=_finite_number, parse_constant=_finite_number)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    return value if _valid_id(value) else None
+
+
 def _requests():
     while True:
         line = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
         if not line:
             return
         if len(line) > MAX_REQUEST_BYTES or not line.endswith(b"\n"):
+            request_id = _frame_request_id(line)
             # Discard the entire rejected frame without buffering its remainder.
             while line and not line.endswith(b"\n"):
                 line = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
-            yield None, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+            yield None, {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": "Invalid Request"}}
         else:
             try:
                 request = json.loads(line.decode("utf-8"), parse_float=_finite_number, parse_constant=_finite_number)

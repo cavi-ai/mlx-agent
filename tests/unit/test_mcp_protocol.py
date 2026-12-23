@@ -43,23 +43,27 @@ class McpProtocolTests(unittest.TestCase):
         names = [tool["name"] for tool in handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})["result"]["tools"]]
         self.assertEqual([mcp_server.TOOL_NAME, mcp_server.CAPABILITIES_TOOL_NAME], names)
         self.assertEqual(-32601, handle_request({"jsonrpc": "2.0", "id": 4, "method": "resources/list"})["error"]["code"])
-        invalid = {"code": -32602, "message": "Invalid params", "data": {"retryable": False}}
-        self.assertEqual(invalid, handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": [1]})["error"])
+        refused = handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": [1]})["error"]
+        self.assertEqual((-32602, False), (refused["code"], refused["data"]["retryable"]))
+        self.assertTrue(refused["message"])
         error = "Unexpected parameter. Call mlx_agent_capabilities with an empty arguments object {}."
         for field in ("x", "a" * 100, "multi\nline", "user supplied text"):
             result = _call({field: "private"}, name=mcp_server.CAPABILITIES_TOOL_NAME)["result"]
             self.assertTrue(result["isError"])
             self.assertEqual(error, result["structuredContent"]["error"])
             self.assertEqual(result["structuredContent"], json.loads(result["content"][0]["text"]))
-        self.assertEqual(invalid, _call({}, name="shell")["error"])
+        unknown = _call({}, name="shell")["error"]
+        self.assertEqual((-32602, "unknown tool", False), (unknown["code"], unknown["message"], unknown["data"]["retryable"]))
 
     def test_tool_arguments_are_bounded_text(self):
-        invalid = {"code": -32602, "message": "Invalid params", "data": {"retryable": False}}
         for arguments in ("scout --json", {"capability": "scout"}, {"capability": "scout", "arguments": 7},
                           {"capability": "scout", "arguments": "\udcff"},
                           {"capability": "scout", "arguments": "--json " * 1000}):
             with self.subTest(arguments=str(arguments)[:40]):
-                self.assertEqual(invalid, _call(arguments, core=lambda argv: 0)["error"])
+                error = _call(arguments, core=lambda argv: 0)["error"]
+                self.assertEqual((-32602, False), (error["code"], error["data"]["retryable"]))
+                self.assertTrue(error["message"])
+                self.assertNotEqual(error["message"], "Invalid params")
 
     def test_core_exit_paths_become_tool_results(self):
         def raising(value):
@@ -69,7 +73,7 @@ class McpProtocolTests(unittest.TestCase):
 
         cases = ((lambda argv: print("ok"), 0, "ok\n", None), (raising(SystemExit(None)), 0, "", None),
                  (raising(SystemExit(3)), 3, "", None), (raising(SystemExit("usage")), 1, "", None),
-                 (raising(RuntimeError("boom")), 1, "", "MLX-agent execution failed"))
+                 (raising(RuntimeError("boom")), 1, "", "boom"))
         for core, exit_code, stdout, error in cases:
             with self.subTest(exit_code=exit_code, error=error):
                 result = _call({"capability": "scout", "arguments": "--json"}, core=core)["result"]
@@ -95,6 +99,34 @@ class McpProtocolTests(unittest.TestCase):
         self.assertEqual({"jsonrpc": "2.0", "id": 2, "result": {}}, responses[3])
         self.assertEqual(-32600, responses[4]["error"]["code"])
         self.assertEqual(5, len(responses))
+
+    def test_unsupported_task_flag_returns_the_grammar_correction(self):
+        error = _call({"capability": "task", "arguments": "capabilities --unsupported"})["error"]
+        self.assertEqual(-32602, error["code"])
+        self.assertIn("--unsupported", error["message"])
+        self.assertFalse(error["data"]["retryable"])
+
+    def test_oversized_frame_keeps_a_parseable_request_id(self):
+        payload = json.dumps({"jsonrpc": "2.0", "id": 17, "method": "tools/call",
+                              "params": {"name": mcp_server.TOOL_NAME, "arguments": {
+                                  "capability": "task", "arguments": "x" * 70000}}}).encode() + b"\n"
+        frames = payload + b'{"jsonrpc": "2.0", "id": 18, "method": "ping"}\n'
+        output = io.StringIO()
+        with patch.object(mcp_server.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(frames))), \
+                patch.object(mcp_server.sys, "stdout", output):
+            self.assertEqual(0, mcp_server.main())
+        responses = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(17, responses[0]["id"])
+        self.assertEqual(-32600, responses[0]["error"]["code"])
+        self.assertEqual({"jsonrpc": "2.0", "id": 18, "result": {}}, responses[1])
+
+    def test_capabilities_tool_does_not_spawn_a_child(self):
+        with patch.object(mcp_server.subprocess, "Popen", side_effect=AssertionError("spawned")):
+            response = handle_request({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                                       "params": {"name": mcp_server.CAPABILITIES_TOOL_NAME, "arguments": {}}},
+                                      execute=lambda argv: mcp_server._execute_cli(argv, lambda: False))
+        self.assertEqual("ok", response["result"]["structuredContent"]["status"])
+        self.assertEqual("task.capabilities", json.loads(response["result"]["structuredContent"]["stdout"])["operation"])
 
 
 if __name__ == "__main__":

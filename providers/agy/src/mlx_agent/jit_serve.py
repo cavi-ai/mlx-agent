@@ -186,7 +186,8 @@ class ModelWorker:
             prefix_budget=prefix_budget,
             estimator=self._estimate_queue_wait_ms,
         )
-        self.request_defaults = inference_defaults.from_config(config.get('request_defaults', {}))
+        from mlx_agent.serving_plan import request_defaults
+        self.request_defaults = request_defaults(config.get('request_defaults', {}))
         # Cold and resident memory admission decide whether this model runs beside others.
         self.execution = ExecutionAdmission("serve:" + config.get("model", config["local_path"]), config.get("compute_state_dir"),
             shared=True)

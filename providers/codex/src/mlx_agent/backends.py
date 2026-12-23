@@ -826,5 +826,10 @@ def spawn_with_env(argv, log_path, env):
         raise LaunchError(str(error)) from error
     finally:
         if handle is not None:
-            handle.close()
+            try:
+                handle.close()
+            except OSError:
+                # The unbuffered parent handle owns no pending writes. Preserve
+                # the launch outcome, including the PID of an already running child.
+                pass
     return process.pid

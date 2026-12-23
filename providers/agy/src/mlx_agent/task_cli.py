@@ -127,10 +127,9 @@ def _response(action, arguments):
     return payload
 
 
-def catalog_json(model_path=None):
+def catalog_json():
     """Render the public catalog without creating a task store."""
-    arguments = None if model_path is None else type("Catalog", (), {"model_path": model_path})()
-    payload = _response("capabilities", arguments)
+    payload = _response("capabilities", None)
     return (0 if payload["status"] == "ok" else 2), encoded(payload).decode() + "\n"
 
 

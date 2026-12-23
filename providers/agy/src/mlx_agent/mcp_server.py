@@ -168,8 +168,8 @@ def _run_process(command, cancelled, timeout, env):
     try:
         process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
-    except OSError:
-        return _execution_result(1, stdout, stderr, "Could not start the MLX-agent command.")
+    except OSError as error:
+        return _process_error(stdout, stderr, "Could not start the MLX-agent command", error)
 
     writers = (stdout, stderr)
     decoders = [codecs.getincrementaldecoder("utf-8")(errors="replace") for _ in writers]
@@ -205,8 +205,8 @@ def _run_process(command, cancelled, timeout, env):
         for writer, decoder in zip(writers, decoders):
             writer.write(decoder.decode(b"", final=True))
         return _execution_result(process.returncode, stdout, stderr)
-    except OSError:
-        return _execution_result(1, stdout, stderr, "Could not read the MLX-agent command output.")
+    except OSError as error:
+        return _process_error(stdout, stderr, "Could not read the MLX-agent command output", error)
     finally:
         try:
             if process.returncode is None:
@@ -221,25 +221,21 @@ def _run_process(command, cancelled, timeout, env):
             process.stderr.close()
 
 
-def _catalog_model_path(argv):
-    if argv == ["task", "capabilities", "--json"]:
-        return True, None
-    if (len(argv) == 5 and argv[:3] == ["task", "capabilities", "--model-path"]
-            and argv[4] == "--json"):
-        return True, argv[3]
-    return False, None
+def _process_error(stdout, stderr, message, error):
+    # Report the OS reason without including filenames or command arguments.
+    reason = os.strerror(error.errno) if error.errno is not None else type(error).__name__
+    return _execution_result(1, stdout, stderr, f"{message}: {reason}.")
 
 
 def _execute_cli(argv, cancelled):
-    catalog, model_path = _catalog_model_path(argv)
-    if catalog:
+    if argv == ["task", "capabilities", "--json"]:
         # Only the fixed, stateless catalog may run inside the stdio process.
         # Never redirect process-wide stdout while another request can reply.
         stdout, stderr = _BoundedWriter(), _BoundedWriter()
         if cancelled():
             return _execution_result(130, stdout, stderr, "MCP tool call cancelled.")
         from .task_cli import catalog_json
-        code, body = catalog_json(model_path)
+        code, body = catalog_json()
         stdout.write(body)
         return _execution_result(code, stdout, stderr)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
@@ -338,20 +334,44 @@ def _finite_number(value):
     return number
 
 
-_FRAME_ID = re.compile(
-    br'"id"\s*:\s*(null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|"(?:\\.|[^"\\])*")'
-)
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
 
 
 def _frame_request_id(prefix):
-    match = _FRAME_ID.search(prefix)
-    if match is None:
-        return None
     try:
-        value = json.loads(match.group(1).decode("utf-8"), parse_float=_finite_number, parse_constant=_finite_number)
-    except (ValueError, UnicodeDecodeError, RecursionError):
+        # The read limit can split the final UTF-8 character.
+        frame, _ = codecs.utf_8_decode(prefix, "strict", False)
+    except UnicodeDecodeError:
         return None
-    return value if _valid_id(value) else None
+    offset = _JSON_SPACE.match(frame).end()
+    if frame[offset:offset + 1] != "{":
+        return None
+    decoder = json.JSONDecoder(parse_float=_finite_number, parse_constant=_finite_number)
+    request_id = None
+    seen_id = False
+    while True:
+        start = _JSON_SPACE.match(frame, offset + 1).end()
+        if frame[start:start + 1] != '"':
+            return request_id
+        try:
+            name, end = decoder.raw_decode(frame, start)
+            if name == "id" and seen_id:
+                return None
+            colon = _JSON_SPACE.match(frame, end).end()
+            if frame[colon:colon + 1] != ":":
+                return request_id
+            value, end = decoder.raw_decode(frame, _JSON_SPACE.match(frame, colon + 1).end())
+        except (ValueError, RecursionError):
+            return request_id
+        offset = _JSON_SPACE.match(frame, end).end()
+        delimiter = frame[offset:offset + 1]
+        if delimiter not in (",", "}"):
+            return request_id
+        if name == "id":
+            seen_id = True
+            request_id = value if _valid_id(value) else None
+        if delimiter == "}":
+            return request_id
 
 
 def _requests():

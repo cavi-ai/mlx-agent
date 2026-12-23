@@ -224,8 +224,20 @@ class CommandArgumentGrammarTests(unittest.TestCase):
                             ["task", "start", "--request", "/tmp/r.json", "--state-dir", "/tmp/s", "--json"])
         self.assertAccepted("task", "status --id {0} --json".format(TASK_ID), ["task", "status", "--id", TASK_ID, "--json"])
         self.assertAccepted("task", "list --limit 5", ["task", "list", "--limit", "5", "--json"])
+        self.assertAccepted("task", "storage-status", ["task", "storage-status", "--json"])
+        self.assertAccepted("task", "storage-budget --bytes 0", ["task", "storage-budget", "--bytes", "0", "--json"])
+        self.assertAccepted(
+            "task",
+            "expire-media --id {0} --confirm {1}".format(TASK_ID, DIGEST),
+            ["task", "expire-media", "--id", TASK_ID, "--confirm", DIGEST, "--json"],
+        )
+        self.assertAccepted(
+            "task",
+            "media-provenance --id {0} --state-dir /tmp/s".format(TASK_ID),
+            ["task", "media-provenance", "--id", TASK_ID, "--state-dir", "/tmp/s", "--json"],
+        )
         cases = (
-            ("", "Task requires capabilities, start, status, list, result, cancel or verify-model"),
+            ("", "Task requires capabilities, start, status, list, result, cancel, verify-model, storage-status, storage-budget, expire-media or media-provenance"),
             ("status", "Task status requires --id"),
             ("start --json", "Task start requires --request"),
             ("status --id nope", "Task ID must be a canonical UUID"),
@@ -233,6 +245,11 @@ class CommandArgumentGrammarTests(unittest.TestCase):
             ("list --limit 101", "limit must be between 1 and 100"),
             ("status --id {0} --id {0}".format(TASK_ID), "Unsupported or duplicate Task argument: --id"),
             ("capabilities --limit 3", "Unsupported or duplicate Task argument: --limit"),
+            ("storage-budget", "Task storage-budget requires --bytes"),
+            ("storage-budget --bytes -1", "bytes must be an integer"),
+            ("expire-media", "Task expire-media requires --id"),
+            ("expire-media --id {0} --confirm /tmp/x".format(TASK_ID), "Task confirmation must be a SHA-256 hex digest"),
+            ("media-provenance --id {0} --bytes 1".format(TASK_ID), "Unsupported or duplicate Task argument: --bytes"),
         )
         for raw, message in cases:
             self.assertRefused("task", raw, message)

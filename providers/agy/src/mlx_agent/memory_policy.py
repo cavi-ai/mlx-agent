@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .allocator_cache import FIELDS as CACHE_FIELDS
 from .allocator_cache import from_memory, requested
-from .contextfit import CONTEXT_MAX, CONTEXT_MIN, context_reserve_bytes, extract_architecture
+from .contextfit import CONTEXT_MAX, CONTEXT_MIN, extract_architecture, fit
 from .serving_plan import memory_basis
 
 STRATA_CONTEXT = "Strata JIT admission already includes the KV cache at --strata-context-tokens."
@@ -316,7 +316,7 @@ def model_architecture(local_path):
 
 
 def _kv_cache_bytes(local_path, context_tokens):
-    return context_reserve_bytes(model_architecture(local_path), context_tokens)
+    return fit(model_architecture(local_path), context_tokens=context_tokens)["reserve_bytes"]
 
 
 def _weight_bytes(local_path):

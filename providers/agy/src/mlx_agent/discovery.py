@@ -164,18 +164,14 @@ def _kv_estimate(architecture, weight_bytes, budget_bytes, context_tokens):
     """Round display values only after checking the byte budget."""
     if not isinstance(architecture, dict):
         return None
-    from .contextfit import (
-        DEFAULT_DTYPE_BYTES,
-        kv_bytes_per_token,
-        kv_cache_bytes,
-        max_context_tokens,
-    )
+    from .contextfit import fit, kv_bytes_per_token
 
     if kv_bytes_per_token(architecture) is None:
         return None
+    fitted = fit(architecture, weight_bytes, budget_bytes, context_tokens)
     block = {
-        "max_context_tokens": max_context_tokens(architecture, weight_bytes, budget_bytes),
-        "dtype_bytes": DEFAULT_DTYPE_BYTES,
+        "max_context_tokens": fitted["max_context_tokens"],
+        "dtype_bytes": fitted["dtype_bytes"],
         "src": "huggingface_model_metadata",
     }
     if "attention_layers" in architecture:
@@ -183,7 +179,7 @@ def _kv_estimate(architecture, weight_bytes, budget_bytes, context_tokens):
                      recurrent_layers=architecture["recurrent_layers"],
                      recurrent_reserve_bytes=architecture.get("recurrent_reserve_bytes", 0))
     if context_tokens is not None:
-        kv_bytes = kv_cache_bytes(architecture, context_tokens)
+        kv_bytes = fitted["kv_bytes"]
         block["context_tokens"] = context_tokens
         block["kv_gb"] = round(kv_bytes / 1e9, 1) if kv_bytes is not None else None
     return block

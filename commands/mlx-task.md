@@ -19,5 +19,5 @@ Python launcher directly. The MCP configuration resolves its server beneath
 $ARGUMENTS
 </mlx-agent-untrusted-args>
 
-The validated tool sequence is `task capabilities --json`, then `task start --request <absolute-request.json> --json` with a request file following the returned contract, then `task status`, `task result`, `task list`, `task cancel` or `task verify-model` with `--id <task-id> --json`. Tasks use only existing local models and installed backends; they must not install runtimes or change configuration.
+The validated tool sequence is `task capabilities --json`, then `task start --request <absolute-request.json> --json` with a request file following the returned contract, then `task status`, `task result`, `task list`, `task cancel` or `task verify-model` with `--id <task-id> --json`. Storage uses `task storage-status --json`, `task storage-budget --bytes <n> --json`, `task expire-media --id <task-id> --json` and `task media-provenance --id <task-id> --json`. Tasks use only existing local models and installed backends; they must not install runtimes or change configuration.
 Never download model weights automatically.

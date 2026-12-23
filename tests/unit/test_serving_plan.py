@@ -2,7 +2,8 @@
 import unittest
 
 from mlx_agent.serving_plan import (
-    Contribution, cli_start_kwargs, memory_basis, preview_hash, receipt_fields, request_defaults, worker_config,
+    Contribution, cli_start_kwargs, memory_basis, normalize_start, preview_hash, receipt_fields,
+    request_defaults, request_defaults_from_plan, worker_config,
 )
 
 
@@ -102,3 +103,27 @@ class ServingPlanTests(unittest.TestCase):
         self.assertEqual(request_defaults({}), {})
         with self.assertRaises(ValueError):
             request_defaults({"unknown": 1})
+        self.assertEqual(request_defaults_from_plan({"system_prompt": None}), {})
+        policy = normalize_start(kwargs)
+        self.assertEqual(policy["repo"], "pub/model")
+        self.assertEqual(policy["runtime"], "mlx_lm")
+        self.assertEqual(policy["max_tokens"], 32)
+
+    def test_plan_start_matches_normalized_serving_policy(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from mlx_agent.serve import load_recipes, plan_start
+        with TemporaryDirectory() as raw:
+            model = Path(raw) / "model"
+            model.mkdir()
+            (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+            (model / "model.safetensors").write_bytes(b"weights")
+            kwargs = {
+                "repo": None, "runtime": "mlx_lm", "recipes": load_recipes(),
+                "path": str(model), "port": 8121,
+            }
+            direct = plan_start(**kwargs)
+            through_policy = plan_start(policy=normalize_start(kwargs))
+            self.assertEqual(through_policy["preview_hash"], direct["preview_hash"])
+            self.assertEqual(through_policy["argv"], direct["argv"])

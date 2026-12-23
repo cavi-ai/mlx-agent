@@ -1118,6 +1118,34 @@
             {"name": "json", "flag": "--json", "kind": "option", "type": "boolean", "required": false},
             {"name": "id", "flag": "--id", "kind": "option", "type": "string", "required": true}
           ]
+        },
+        "storage-status": {
+          "arguments": [
+            {"name": "state_dir", "flag": "--state-dir", "kind": "option", "type": "string", "required": false},
+            {"name": "json", "flag": "--json", "kind": "option", "type": "boolean", "required": false}
+          ]
+        },
+        "storage-budget": {
+          "arguments": [
+            {"name": "state_dir", "flag": "--state-dir", "kind": "option", "type": "string", "required": false},
+            {"name": "json", "flag": "--json", "kind": "option", "type": "boolean", "required": false},
+            {"name": "bytes", "flag": "--bytes", "kind": "option", "type": "integer", "required": true}
+          ]
+        },
+        "expire-media": {
+          "arguments": [
+            {"name": "state_dir", "flag": "--state-dir", "kind": "option", "type": "string", "required": false},
+            {"name": "json", "flag": "--json", "kind": "option", "type": "boolean", "required": false},
+            {"name": "id", "flag": "--id", "kind": "option", "type": "string", "required": true},
+            {"name": "confirm", "flag": "--confirm", "kind": "option", "type": "string", "required": false}
+          ]
+        },
+        "media-provenance": {
+          "arguments": [
+            {"name": "state_dir", "flag": "--state-dir", "kind": "option", "type": "string", "required": false},
+            {"name": "json", "flag": "--json", "kind": "option", "type": "boolean", "required": false},
+            {"name": "id", "flag": "--id", "kind": "option", "type": "string", "required": true}
+          ]
         }
       }
     }

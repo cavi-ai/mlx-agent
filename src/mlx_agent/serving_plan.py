@@ -171,6 +171,76 @@ def request_defaults(defaults):
     return inference_defaults.from_config(defaults)
 
 
+_START_DEFAULTS = {
+    "port": None,
+    "max_tokens": 8192,
+    "adapter_path": None,
+    "path": None,
+    "jit": False,
+    "receipts_dir": None,
+    "hf_cache": None,
+    "memory_policy": None,
+    "runtime_executable": None,
+    "strata_speculation": False,
+    "strata_decoding": None,
+    "strata_expert_memory_gb": None,
+    "strata_context_tokens": None,
+    "training_receipt": None,
+    "thinking": "default",
+    "m5_prefill": False,
+    "prompt_lookup": False,
+    "vision_cache": False,
+    "api_key_file": None,
+    "api_key_sha256": None,
+    "system_prompt": None,
+    "default_temperature": None,
+    "default_top_p": None,
+    "shared_prefix_cache_mib": None,
+    "splash_draft_model": None,
+    "splash_max_memory_gb": None,
+    "splash_max_context_tokens": None,
+    "splash_tuning": None,
+    "splash_chat_template": None,
+    "ssd_moe_expert_memory_gb": None,
+    "reuse_existing": False,
+    "prefix_cache_gib": None,
+    "serial_prefix_scheduling": False,
+    "adaptive_prefix_scheduling": False,
+    "auto_prefix_scheduling": False,
+    "capacity_prefix_scheduling": False,
+    "default_top_k": None,
+    "default_min_p": None,
+    "default_repetition_penalty": None,
+    "default_presence_penalty": None,
+    "default_frequency_penalty": None,
+    "default_seed": None,
+    "manifests": None,
+    "registries": None,
+}
+START_FIELDS = ("repo", "runtime", "recipes") + tuple(_START_DEFAULTS)
+
+
+def request_defaults_from_plan(options):
+    """Validate plan-shaped request defaults through the shared inference policy."""
+    from . import inference_defaults
+    return inference_defaults.from_plan(inference_defaults.plan_options(options))
+
+
+def normalize_start(policy):
+    """Fill serve-start defaults for the fields plan_start already accepts."""
+    if not isinstance(policy, dict):
+        raise ValueError("serve start policy must be an object")
+    unknown = set(policy).difference(START_FIELDS)
+    if unknown:
+        raise ValueError("unknown serve start policy fields: {0}".format(", ".join(sorted(unknown))))
+    normalized = dict(_START_DEFAULTS)
+    normalized.update(policy)
+    for required in ("repo", "runtime", "recipes"):
+        if required not in normalized:
+            raise ValueError("serve start policy requires {0}".format(required))
+    return normalized
+
+
 def cli_start_kwargs(arguments, runtime, recipes, executable, manifests, registries, reuse_existing):
     """Normalize serve-start CLI flags into the plan_start keyword surface."""
     from . import inference_defaults

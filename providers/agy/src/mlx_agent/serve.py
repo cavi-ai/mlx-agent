@@ -297,7 +297,7 @@ def _validate_runtime_options(runtime, *, thinking, jit, splash_tuning, splash_d
     return splash_tuning
 
 
-def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
+def plan_start(repo=None, runtime=None, recipes=None, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                adapter_path=None, path=None, jit=False, receipts_dir=None, hf_cache=None, memory_policy=None,
                runtime_executable=None, strata_speculation=False, strata_decoding=None,
                strata_expert_memory_gb=None, strata_context_tokens=None, training_receipt=None, thinking="default",
@@ -309,8 +309,12 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                adaptive_prefix_scheduling=False, auto_prefix_scheduling=False, capacity_prefix_scheduling=False,
                default_top_k=None, default_min_p=None, default_repetition_penalty=None,
                default_presence_penalty=None, default_frequency_penalty=None, default_seed=None,
-               manifests=None, registries=None):
+               manifests=None, registries=None, policy=None):
     """Render the start plan and local file identities without side effects."""
+    if policy is not None:
+        from .serving_plan import START_FIELDS, normalize_start
+        fields = normalize_start(policy)
+        return plan_start(**{name: fields[name] for name in START_FIELDS})
     prefix_mode = None
     for mode, enabled in (("serial", serial_prefix_scheduling), ("adaptive", adaptive_prefix_scheduling),
                           ("auto", auto_prefix_scheduling), ("capacity", capacity_prefix_scheduling)):
@@ -357,8 +361,11 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                          "Use --runtime auto or mlx-vlm with --jit, or omit --prefix-cache-gib.")
     if port is None and reuse_existing:
         port = _pick_ephemeral_port()
-    from . import inference_defaults
-    defaults = inference_defaults.plan_options(locals())
+    from .serving_plan import request_defaults_from_plan
+    defaults = {name: locals()[name] for name in (
+        "system_prompt", "default_temperature", "default_top_p", "default_top_k", "default_min_p",
+        "default_repetition_penalty", "default_presence_penalty", "default_frequency_penalty", "default_seed",
+    )}
     if runtime == "tasks":
         if (adapter_path is not None or training_receipt is not None or m5_prefill or prompt_lookup or vision_cache
                 or strata_decoding is not None or strata_speculation or strata_expert_memory_gb is not None
@@ -370,7 +377,7 @@ def plan_start(repo, runtime, recipes, port=None, max_tokens=MAX_TOKENS_DEFAULT,
                                   manifests=manifests, registries=registries)
         return _authenticated_plan(plan, api_key_sha256, access)
     try:
-        request_defaults = inference_defaults.from_plan(defaults)
+        request_defaults = request_defaults_from_plan(defaults)
     except ValueError as error:
         raise ServeError('invalid_arguments', str(error), 'Review the request defaults.') from None
     if request_defaults and not jit:

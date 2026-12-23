@@ -344,6 +344,7 @@
     "src/mlx_agent/separate.py",
     "src/mlx_agent/separate_runner.py",
     "src/mlx_agent/serve.py",
+    "src/mlx_agent/serve_cli.py",
     "src/mlx_agent/serve_profiles.py",
     "src/mlx_agent/served.py",
     "src/mlx_agent/service_registry.py",

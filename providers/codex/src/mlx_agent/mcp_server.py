@@ -7,6 +7,7 @@ import io
 import json
 import math
 import os
+import re
 from pathlib import Path
 import select
 import selectors
@@ -134,9 +135,10 @@ def _tool_result(arguments, core=None, execute=None):
             exit_code = int(error.code)
         else:
             exit_code = 1
-    except Exception:
+    except Exception as error:
         exit_code = 1
-        execution_error = "MLX-agent execution failed"
+        from .wiring import redact_secrets
+        execution_error = redact_secrets(str(error))[:2000] or "MLX-agent execution failed"
     return _execution_result(exit_code, stdout, stderr, execution_error)
 
 
@@ -166,8 +168,8 @@ def _run_process(command, cancelled, timeout, env):
     try:
         process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True)
-    except OSError:
-        return _execution_result(1, stdout, stderr, "Could not start the MLX-agent command.")
+    except OSError as error:
+        return _process_error(stdout, stderr, "Could not start the MLX-agent command", error)
 
     writers = (stdout, stderr)
     decoders = [codecs.getincrementaldecoder("utf-8")(errors="replace") for _ in writers]
@@ -203,8 +205,8 @@ def _run_process(command, cancelled, timeout, env):
         for writer, decoder in zip(writers, decoders):
             writer.write(decoder.decode(b"", final=True))
         return _execution_result(process.returncode, stdout, stderr)
-    except OSError:
-        return _execution_result(1, stdout, stderr, "Could not read the MLX-agent command output.")
+    except OSError as error:
+        return _process_error(stdout, stderr, "Could not read the MLX-agent command output", error)
     finally:
         try:
             if process.returncode is None:
@@ -217,6 +219,12 @@ def _run_process(command, cancelled, timeout, env):
         finally:
             process.stdout.close()
             process.stderr.close()
+
+
+def _process_error(stdout, stderr, message, error):
+    # Report the OS reason without including filenames or command arguments.
+    reason = os.strerror(error.errno) if error.errno is not None else type(error).__name__
+    return _execution_result(1, stdout, stderr, f"{message}: {reason}.")
 
 
 def _execute_cli(argv, cancelled):
@@ -313,9 +321,10 @@ def handle_request(request, core=None, execute=None):
         else:
             return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}}
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
-    except CommandArgumentError:
+    except CommandArgumentError as error:
+        message = str(error).strip() or "Invalid params"
         return {"jsonrpc": "2.0", "id": request_id, "error": {
-            "code": -32602, "message": "Invalid params", "data": {"retryable": False}}}
+            "code": -32602, "message": message, "data": {"retryable": False}}}
 
 
 def _finite_number(value):
@@ -325,16 +334,57 @@ def _finite_number(value):
     return number
 
 
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
+
+
+def _frame_request_id(prefix):
+    try:
+        # The read limit can split the final UTF-8 character.
+        frame, _ = codecs.utf_8_decode(prefix, "strict", False)
+    except UnicodeDecodeError:
+        return None
+    offset = _JSON_SPACE.match(frame).end()
+    if frame[offset:offset + 1] != "{":
+        return None
+    decoder = json.JSONDecoder(parse_float=_finite_number, parse_constant=_finite_number)
+    request_id = None
+    seen_id = False
+    while True:
+        start = _JSON_SPACE.match(frame, offset + 1).end()
+        if frame[start:start + 1] != '"':
+            return request_id
+        try:
+            name, end = decoder.raw_decode(frame, start)
+            if name == "id" and seen_id:
+                return None
+            colon = _JSON_SPACE.match(frame, end).end()
+            if frame[colon:colon + 1] != ":":
+                return request_id
+            value, end = decoder.raw_decode(frame, _JSON_SPACE.match(frame, colon + 1).end())
+        except (ValueError, RecursionError):
+            return request_id
+        offset = _JSON_SPACE.match(frame, end).end()
+        delimiter = frame[offset:offset + 1]
+        if delimiter not in (",", "}"):
+            return request_id
+        if name == "id":
+            seen_id = True
+            request_id = value if _valid_id(value) else None
+        if delimiter == "}":
+            return request_id
+
+
 def _requests():
     while True:
         line = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
         if not line:
             return
         if len(line) > MAX_REQUEST_BYTES or not line.endswith(b"\n"):
+            request_id = _frame_request_id(line)
             # Discard the entire rejected frame without buffering its remainder.
             while line and not line.endswith(b"\n"):
                 line = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
-            yield None, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+            yield None, {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32600, "message": "Invalid Request"}}
         else:
             try:
                 request = json.loads(line.decode("utf-8"), parse_float=_finite_number, parse_constant=_finite_number)

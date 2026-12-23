@@ -59,6 +59,7 @@ def extract_architecture(config):
         "head_dim": head_dim,
         "max_position_embeddings": _positive_int("max_position_embeddings", _MAX_INT),
     }
+    hybrid = _hybrid_attention_layers(config, layers)
     if config.get("model_type") == "nemotron_h":
         layout = _nemotron_layout(config, layers)
         if layout is None:
@@ -77,7 +78,37 @@ def extract_architecture(config):
             architecture["recurrent_reserve_bytes"] = fixed
     elif config.get("hybrid_override_pattern") is not None:
         return None
+    elif hybrid is not None:
+        attention, recurrent = hybrid
+        architecture.update(attention_layers=attention, recurrent_layers=recurrent)
+        if recurrent:
+            key_heads, key_width, value_heads, value_width, kernel = (_positive_int(key) for key in (
+                "linear_num_key_heads", "linear_key_head_dim", "linear_num_value_heads",
+                "linear_value_head_dim", "linear_conv_kernel_dim",
+            ))
+            fixed = None
+            if key_heads and key_width and value_heads and value_width and kernel and value_heads % key_heads == 0:
+                # Reserve four bytes per element for gated-delta state and the last K-1 convolution inputs.
+                value_dim = value_heads * value_width
+                state = value_dim * key_width
+                convolution = (kernel - 1) * (2 * key_heads * key_width + value_dim)
+                fixed = min(recurrent * 4 * (state + convolution), _MAX_INT)
+            architecture["recurrent_reserve_bytes"] = fixed
     return architecture
+
+
+def _hybrid_attention_layers(config, layers):
+    """Count layers that keep a growing attention cache in Qwen-style hybrids."""
+    types = config.get("layer_types")
+    if isinstance(types, list) and len(types) == layers and all(isinstance(item, str) for item in types):
+        if set(types) <= {"full_attention", "linear_attention", "attention"}:
+            attention = sum(item in ("full_attention", "attention") for item in types)
+            return attention, layers - attention
+    interval = config.get("full_attention_interval")
+    if isinstance(interval, int) and not isinstance(interval, bool) and 0 < interval <= layers:
+        attention = layers // interval
+        return attention, layers - attention
+    return None
 
 
 def kv_bytes_per_token(architecture, dtype_bytes=DEFAULT_DTYPE_BYTES):

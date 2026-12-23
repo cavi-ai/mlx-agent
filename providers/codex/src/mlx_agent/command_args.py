@@ -492,6 +492,8 @@ def _parse_task(tokens):
         allowed.add(required)
     if action == "list":
         allowed.add("--limit")
+    if action == "capabilities":
+        allowed.add("--model-path")
     while index < len(tokens):
         flag = tokens[index]
         if flag not in allowed or flag in seen:

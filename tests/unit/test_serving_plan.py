@@ -1,7 +1,9 @@
 """The serving plan's projections share one field set."""
 import unittest
 
-from mlx_agent.serving_plan import Contribution, memory_basis, preview_hash, receipt_fields, worker_config
+from mlx_agent.serving_plan import (
+    Contribution, cli_start_kwargs, memory_basis, preview_hash, receipt_fields, request_defaults, worker_config,
+)
 
 
 def _plan(**extra):
@@ -75,3 +77,28 @@ class ServingPlanTests(unittest.TestCase):
         config = worker_config(plan, control_token="token", state_path="/state", task_state_dir="/tasks")
         self.assertEqual(config["task_state_dir"], "/tasks")
         self.assertEqual(receipt_fields(plan)["task_kinds"], ["embedding"])
+
+    def test_cli_start_kwargs_and_request_defaults_share_the_plan_surface(self):
+        from types import SimpleNamespace
+        arguments = SimpleNamespace(
+            repo="pub/model", port=8080, max_tokens=32, adapter_path=None, training_receipt=None,
+            path=None, jit=False, api_key_file=None, api_key_sha256=None, receipts_dir=None, hf_cache=None,
+            strata_speculation=None, strata_decoding=None, strata_expert_memory_gb=None, strata_context_tokens=None,
+            thinking="default", m5_prefill=False, prompt_lookup=False, shared_prefix_cache_mib=None,
+            serial_prefix_scheduling=False, adaptive_prefix_scheduling=False, auto_prefix_scheduling=False,
+            capacity_prefix_scheduling=False, prefix_cache_gib=None, vision_cache=False, splash_draft_model=None,
+            splash_max_memory_gb=None, splash_max_context_tokens=None, splash_chat_template=None,
+            ssd_moe_expert_memory_gb=None, system_prompt=None, default_temperature=None, default_top_p=None,
+            default_top_k=None, default_min_p=None, default_repetition_penalty=None,
+            default_presence_penalty=None, default_frequency_penalty=None, default_seed=None,
+            keep_loaded=None, unload_under_pressure=None, splash_verify_rows=None, splash_cached_states=None,
+            splash_kv_format=None, splash_reasoning_effort=None, splash_thinking_token_budget=None,
+            splash_persistent_cache=None, splash_max_cache_disk_gb=None, splash_project_cache=None,
+        )
+        kwargs = cli_start_kwargs(arguments, "mlx_lm", {}, "/bin/mlx", None, None, False)
+        self.assertEqual(kwargs["repo"], "pub/model")
+        self.assertEqual(kwargs["runtime"], "mlx_lm")
+        self.assertEqual(kwargs["runtime_executable"], "/bin/mlx")
+        self.assertEqual(request_defaults({}), {})
+        with self.assertRaises(ValueError):
+            request_defaults({"unknown": 1})

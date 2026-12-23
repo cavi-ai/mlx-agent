@@ -1434,7 +1434,6 @@ def _run_serve_key(arguments):
 
 
 def _run_serve(arguments):
-    from . import inference_defaults
     if arguments.serve_command == "key":
         return _run_serve_key(arguments)
     if arguments.serve_command == "tailnet":
@@ -1624,47 +1623,10 @@ def _run_serve(arguments):
                 "--reuse-existing cannot be combined with --launchd.",
                 "Use serve start --reuse-existing or serve ensure without --launchd.",
             )
-        plan = plan_start(
-            arguments.repo,
-            runtime,
-            recipes,
-            port=arguments.port,
-            max_tokens=arguments.max_tokens,
-            adapter_path=arguments.adapter_path,
-            training_receipt=arguments.training_receipt,
-            path=arguments.path,
-            jit=arguments.jit,
-            api_key_file=arguments.api_key_file,
-            api_key_sha256=arguments.api_key_sha256,
-            receipts_dir=arguments.receipts_dir,
-            hf_cache=arguments.hf_cache,
-            runtime_executable=executable,
-            manifests=manifests,
-            registries=registries,
-            strata_speculation=arguments.strata_speculation == "on",
-            strata_decoding=arguments.strata_decoding,
-            strata_expert_memory_gb=arguments.strata_expert_memory_gb,
-            strata_context_tokens=arguments.strata_context_tokens,
-            memory_policy=_start_memory_policy(arguments, runtime),
-            thinking=arguments.thinking,
-            **inference_defaults.plan_options(vars(arguments)),
-            m5_prefill=arguments.m5_prefill,
-            prompt_lookup=arguments.prompt_lookup,
-            shared_prefix_cache_mib=arguments.shared_prefix_cache_mib,
-            serial_prefix_scheduling=arguments.serial_prefix_scheduling,
-            adaptive_prefix_scheduling=arguments.adaptive_prefix_scheduling,
-            auto_prefix_scheduling=arguments.auto_prefix_scheduling,
-            capacity_prefix_scheduling=arguments.capacity_prefix_scheduling,
-            prefix_cache_gib=arguments.prefix_cache_gib,
-            vision_cache=arguments.vision_cache,
-            splash_draft_model=arguments.splash_draft_model,
-            splash_max_memory_gb=arguments.splash_max_memory_gb,
-            splash_max_context_tokens=arguments.splash_max_context_tokens,
-            splash_tuning=_splash_tuning(arguments),
-            splash_chat_template=arguments.splash_chat_template,
-            ssd_moe_expert_memory_gb=arguments.ssd_moe_expert_memory_gb,
-            reuse_existing=reuse_existing,
-        )
+        from .serving_plan import cli_start_kwargs
+        plan = plan_start(**cli_start_kwargs(
+            arguments, runtime, recipes, executable, manifests, registries, reuse_existing,
+        ))
         if arguments.launchd:
             if plan.get("jit"):
                 raise ServeError("invalid_arguments", "JIT endpoints require the supervised serve lifecycle.",

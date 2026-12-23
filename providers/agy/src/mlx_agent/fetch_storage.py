@@ -138,7 +138,10 @@ def inspect(plan, root):
             if failed_launch(receipt) and not os.path.lexists(marker_path):
                 result["local_dir"] = str(destination)
                 return result
-            marker = read_json(marker_path)
+            try:
+                marker = read_json(marker_path)
+            except FileNotFoundError:
+                marker = {}
             bound = ("repo", "revision", "file", "subfolder", "additional_files", "local_dir", "preview_hash", "proof_token", "started_at", "downloads_dir", "downloads")
             pid = receipt.get("pid")
             if (receipt.get("proof_token") and marker.get("exit_status") in ("done", "failed")

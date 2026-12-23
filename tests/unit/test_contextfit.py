@@ -1,6 +1,7 @@
 import unittest
 
 from mlx_agent.contextfit import (
+    context_reserve_bytes,
     extract_architecture,
     kv_bytes_per_token,
     kv_cache_bytes,
@@ -19,7 +20,6 @@ QWEN3_32B_CONFIG = {
 
 class ExtractArchitectureTests(unittest.TestCase):
     def test_nemotron_attention_growth_and_fixed_state_are_distinct(self):
-        from mlx_agent.contextfit import context_reserve_bytes
         config = dict(model_type="nemotron_h", num_hidden_layers=52, num_key_value_heads=2, head_dim=128,
                       hybrid_override_pattern="MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
                       max_position_embeddings=1048576)
@@ -51,6 +51,27 @@ class ExtractArchitectureTests(unittest.TestCase):
         self.assertEqual(_memory_fit(1, budget, 8192, arch, None), (False, "position_limit"))
         self.assertEqual(_memory_fit(1, budget, 1024, None, None), (None, "context_unverified"))
         self.assertEqual(_memory_fit(None, budget, 1024, arch, None), (None, "unknown"))
+
+    def test_qwen_hybrid_counts_only_full_attention_layers(self):
+        config = dict(QWEN3_32B_CONFIG, num_hidden_layers=8, full_attention_interval=4,
+                      layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 2)
+        arch = extract_architecture(config)
+        self.assertEqual((arch["attention_layers"], arch["recurrent_layers"]), (2, 6))
+        self.assertEqual(kv_bytes_per_token(arch), 2 * 2 * 8 * 80 * 2)
+        self.assertIsNone(context_reserve_bytes(arch, 1024))
+        self.assertIsNone(max_context_tokens(arch, 1, 10**9))
+        config.update(linear_num_key_heads=2, linear_key_head_dim=64, linear_num_value_heads=4,
+                      linear_value_head_dim=128, linear_conv_kernel_dim=4)
+        arch = extract_architecture(config)
+        fixed = 6 * 4 * (4 * 128 * 64 + 3 * (2 * 2 * 64 + 4 * 128))
+        attention = kv_cache_bytes(arch, 1024)
+        self.assertEqual(context_reserve_bytes(arch, 1024), attention + fixed)
+        self.assertEqual(max_context_tokens(arch, 1, attention + fixed + 1), 1024)
+        interval_only = dict(QWEN3_32B_CONFIG, num_hidden_layers=8, full_attention_interval=4)
+        self.assertEqual(extract_architecture(interval_only)["attention_layers"], 2)
+        explicit_full = extract_architecture(dict(interval_only, layer_types=["full_attention"] * 8))
+        self.assertEqual((explicit_full["attention_layers"], explicit_full["recurrent_layers"]), (8, 0))
+        self.assertEqual(context_reserve_bytes(explicit_full, 1024), kv_cache_bytes(explicit_full, 1024))
 
     def test_gqa_config(self):
         arch = extract_architecture(QWEN3_32B_CONFIG)

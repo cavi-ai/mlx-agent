@@ -170,6 +170,7 @@ class MCPServerTests(unittest.TestCase):
     def test_invalid_arguments_declare_permanent_failure_in_error_data(self):
         response = self.task_call("capabilities --unsupported")
         self.assertEqual(-32602, response["error"]["code"])
+        self.assertIn("--unsupported", response["error"]["message"])
         self.assertEqual({"retryable": False}, response["error"]["data"])
 
     def test_valid_tool_call_reaches_core_as_an_argv_array_and_propagates_nonzero(self):

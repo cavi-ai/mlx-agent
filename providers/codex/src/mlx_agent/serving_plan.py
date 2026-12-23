@@ -163,3 +163,58 @@ def receipt_fields(plan):
     if plan["runtime"] == "splash":
         fields.update(splash_served_model=plan["splash_served_model"], splash_version=plan["splash_version"])
     return fields
+
+
+def request_defaults(defaults):
+    """Validate worker request defaults through the shared inference policy."""
+    from . import inference_defaults
+    return inference_defaults.from_config(defaults)
+
+
+def cli_start_kwargs(arguments, runtime, recipes, executable, manifests, registries, reuse_existing):
+    """Normalize serve-start CLI flags into the plan_start keyword surface."""
+    from . import inference_defaults
+    from .memory_policy import for_start
+    from .splash_runtime import TUNING
+    kwargs = {
+        "repo": arguments.repo,
+        "runtime": runtime,
+        "recipes": recipes,
+        "port": arguments.port,
+        "max_tokens": arguments.max_tokens,
+        "adapter_path": arguments.adapter_path,
+        "training_receipt": arguments.training_receipt,
+        "path": arguments.path,
+        "jit": arguments.jit,
+        "api_key_file": arguments.api_key_file,
+        "api_key_sha256": arguments.api_key_sha256,
+        "receipts_dir": arguments.receipts_dir,
+        "hf_cache": arguments.hf_cache,
+        "runtime_executable": executable,
+        "manifests": manifests,
+        "registries": registries,
+        "strata_speculation": arguments.strata_speculation == "on",
+        "strata_decoding": arguments.strata_decoding,
+        "strata_expert_memory_gb": arguments.strata_expert_memory_gb,
+        "strata_context_tokens": arguments.strata_context_tokens,
+        "memory_policy": for_start(arguments, runtime),
+        "thinking": arguments.thinking,
+        "m5_prefill": arguments.m5_prefill,
+        "prompt_lookup": arguments.prompt_lookup,
+        "shared_prefix_cache_mib": arguments.shared_prefix_cache_mib,
+        "serial_prefix_scheduling": arguments.serial_prefix_scheduling,
+        "adaptive_prefix_scheduling": arguments.adaptive_prefix_scheduling,
+        "auto_prefix_scheduling": arguments.auto_prefix_scheduling,
+        "capacity_prefix_scheduling": arguments.capacity_prefix_scheduling,
+        "prefix_cache_gib": arguments.prefix_cache_gib,
+        "vision_cache": arguments.vision_cache,
+        "splash_draft_model": arguments.splash_draft_model,
+        "splash_max_memory_gb": arguments.splash_max_memory_gb,
+        "splash_max_context_tokens": arguments.splash_max_context_tokens,
+        "splash_tuning": {key: getattr(arguments, key) for key in TUNING if getattr(arguments, key, None) is not None},
+        "splash_chat_template": arguments.splash_chat_template,
+        "ssd_moe_expert_memory_gb": arguments.ssd_moe_expert_memory_gb,
+        "reuse_existing": reuse_existing,
+    }
+    kwargs.update(inference_defaults.plan_options(vars(arguments)))
+    return kwargs

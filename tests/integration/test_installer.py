@@ -152,7 +152,10 @@ class InstallerRoundTripTests(unittest.TestCase):
         package = self.home / ".claude" / "plugins" / "mlx-agent"
         for capability in ("scout", "adopt", "wire"):
             self.assertTrue((package / "commands" / "mlx-{0}.md".format(capability)).is_file())
-        self.assertTrue((package / ".mcp.json").is_file())
+        registration = json.loads((package / ".claude-plugin" / "plugin.json").read_text())["mcpServers"]
+        self.assertEqual(registration["mlx-agent"], {
+            "command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/mlx-agent-mcp"],
+        })
         self.assertTrue((package / "scripts" / "mlx-agent-mcp").is_file())
         self.assertTrue((package / "src" / "mlx_agent" / "mcp_server.py").is_file())
 
@@ -444,7 +447,7 @@ class InstallerRoundTripTests(unittest.TestCase):
         self.assertNotIn("providers", {Path(path).parts[0] for path in installed})
         self.assertEqual(
             sorted({Path(path).parts[0] for path in installed}),
-            [".claude-plugin", ".mcp.json", "agents", "commands", "scripts", "src"],
+            [".claude-plugin", "agents", "commands", "scripts", "src"],
         )
         for path in installed:
             self.assertEqual((ROOT / path).read_bytes(), (package / path).read_bytes(), path)

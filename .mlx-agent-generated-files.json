@@ -4,7 +4,6 @@
     ".claude-plugin/marketplace.json",
     ".claude-plugin/plugin.json",
     ".codex-plugin/plugin.json",
-    ".mcp.json",
     "agents/mlx-advisor.md",
     "commands/mlx-adopt.md",
     "commands/mlx-bench.md",

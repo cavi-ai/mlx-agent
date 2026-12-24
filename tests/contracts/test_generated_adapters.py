@@ -472,11 +472,12 @@ class GeneratedAdapterTests(unittest.TestCase):
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         sources = [item["source"] for item in manifest["providers"]["claude"]["artifacts"]]
         self.assertEqual(
-            [".claude-plugin", ".mcp.json", "commands", "agents", "scripts/mlx-agent", "scripts/mlx-agent-mcp",
+            [".claude-plugin", "commands", "agents", "scripts/mlx-agent", "scripts/mlx-agent-mcp",
              "scripts/mlx-adopt.workflow.mjs", "src/mlx_agent"],
             sources,
         )
         self.assertFalse((ROOT / "providers" / "claude").exists())
+        self.assertFalse((ROOT / ".mcp.json").exists())
 
     def test_one_runtime_per_installed_package_and_none_elsewhere(self):
         generator = load_generator()

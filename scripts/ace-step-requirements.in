@@ -21,7 +21,7 @@ jinja2==3.1.6
 kiwisolver==1.4.9
 lightning==2.6.6
 lightning-utilities==0.15.2
-loguru==0.7.3
+loguru==0.8.0
 lycoris-lora==3.4.0
 markupsafe==3.0.4
 matplotlib==3.10.8

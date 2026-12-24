@@ -46,7 +46,7 @@ class McpProtocolTests(unittest.TestCase):
         self.assertEqual([mcp_server.TOOL_NAME, mcp_server.CAPABILITIES_TOOL_NAME], names)
         self.assertEqual(-32601, handle_request({"jsonrpc": "2.0", "id": 4, "method": "resources/list"})["error"]["code"])
         refused = handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": [1]})["error"]
-        self.assertEqual((-32602, False), (refused["code"], refused["data"]["retryable"]))
+        self.assertEqual((-32602, False, False), (refused["code"], refused["retryable"], refused["data"]["retryable"]))
         self.assertTrue(refused["message"])
         error = "Unexpected parameter. Call mlx_agent_capabilities with an empty arguments object {}."
         for field in ("x", "a" * 100, "multi\nline", "user supplied text"):
@@ -55,7 +55,8 @@ class McpProtocolTests(unittest.TestCase):
             self.assertEqual(error, result["structuredContent"]["error"])
             self.assertEqual(result["structuredContent"], json.loads(result["content"][0]["text"]))
         unknown = _call({}, name="shell")["error"]
-        self.assertEqual((-32602, "unknown tool", False), (unknown["code"], unknown["message"], unknown["data"]["retryable"]))
+        self.assertEqual((-32602, "unknown tool", False, False),
+                         (unknown["code"], unknown["message"], unknown["retryable"], unknown["data"]["retryable"]))
 
     def test_tool_arguments_are_bounded_text(self):
         for arguments in ("scout --json", {"capability": "scout"}, {"capability": "scout", "arguments": 7},
@@ -63,7 +64,7 @@ class McpProtocolTests(unittest.TestCase):
                           {"capability": "scout", "arguments": "--json " * 1000}):
             with self.subTest(arguments=str(arguments)[:40]):
                 error = _call(arguments, core=lambda argv: 0)["error"]
-                self.assertEqual((-32602, False), (error["code"], error["data"]["retryable"]))
+                self.assertEqual((-32602, False, False), (error["code"], error["retryable"], error["data"]["retryable"]))
                 self.assertTrue(error["message"])
                 self.assertNotEqual(error["message"], "Invalid params")
 
@@ -106,6 +107,7 @@ class McpProtocolTests(unittest.TestCase):
         error = _call({"capability": "task", "arguments": "capabilities --unsupported"})["error"]
         self.assertEqual(-32602, error["code"])
         self.assertIn("--unsupported", error["message"])
+        self.assertFalse(error["retryable"])
         self.assertFalse(error["data"]["retryable"])
 
     def test_oversized_frame_keeps_a_parseable_request_id(self):

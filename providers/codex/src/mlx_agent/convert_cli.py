@@ -346,4 +346,3 @@ def _convert_status_human(entries):
             entry["repo"], entry["q_bits"], entry["out"], entry["state"]
         ))
     return "Convert jobs:\n" + "\n".join(lines)
-

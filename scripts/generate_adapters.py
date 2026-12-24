@@ -735,6 +735,9 @@ def _plugin_metadata(manifest: Mapping[str, object]) -> str:
         "repository": "https://github.com/cavi-ai/mlx-agent",
         "license": "MIT",
         "keywords": ["mlx", "apple-silicon", "local-llm", "agent-adapter"],
+        "mcpServers": {
+            "mlx-agent": {"command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/mlx-agent-mcp"]},
+        },
     }
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
@@ -790,8 +793,6 @@ def _codex_plugin_metadata(manifest: Mapping[str, object]) -> str:
         "license": "MIT",
         "keywords": ["mlx", "apple-silicon", "local-llm", "agent-adapter"],
         "skills": "./providers/codex/skills/",
-        # Do not auto-load Claude's root .mcp.json in Codex.
-        "mcpServers": {},
         "interface": {
             "displayName": "MLX Agent",
             "shortDescription": "Discover, adopt, and wire local MLX models.",
@@ -1007,7 +1008,7 @@ def _allowed_surface_paths(surface: Optional[Path]) -> set:
     if surface is None:
         return {
             Path(".claude-plugin/plugin.json"), Path(".claude-plugin/marketplace.json"),
-            *CODEX_ROOT_FILES, Path(".mcp.json"),
+            *CODEX_ROOT_FILES, Path(".mcp.json"),  # Remove the former generated root registration.
             Path("agents/mlx-advisor.md"), Path("scripts/mlx-adopt.workflow.mjs"),
             *(Path("commands/mlx-{0}.md".format(capability)) for capability in CAPABILITIES),
         }
@@ -1105,7 +1106,6 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
         claude_paths = {
             Path(".claude-plugin/plugin.json"): _plugin_metadata(manifest),
             Path(".claude-plugin/marketplace.json"): _marketplace_metadata(manifest),
-            Path(".mcp.json"): json.dumps({"mcpServers": {"mlx-agent": {"command": "python3", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/mlx-agent-mcp"]}}}, indent=2) + "\n",
             Path("agents/mlx-advisor.md"): _advisor_markdown(manifest),
             Path("scripts/mlx-adopt.workflow.mjs"): _workflow(manifest),
         }

@@ -605,9 +605,8 @@ def _emit_wire_result(result, as_json, human=None):
 
 
 def _receipt_data(receipt):
-    value = receipt.to_dict()
-    value["receipt_path"] = receipt.receipt_path
-    return value
+    from .envelopes import _receipt_data as receipt_data
+    return receipt_data(receipt)
 
 
 def _wire_failure(operation, code, message, remediation, data=None):
@@ -1122,20 +1121,8 @@ def _run_serve(arguments):
 
 
 def _emit_serve_result(result, as_json, human=None):
-    if as_json:
-        print(json.dumps(result.to_dict(), indent=2))
-    elif human:
-        print(human)
-    elif result.status == "ok":
-        print(json.dumps(result.to_dict()["data"], indent=2))
-    else:
-        payload = result.to_dict()["error"]
-        print("{0} failed [{1}]: {2}\nremediation: {3}".format(
-            result.operation, payload["code"], payload["message"], payload["remediation"]
-        ))
-        if result.data.get('existing_services'):
-            print(json.dumps(result.data['existing_services'], indent=2))
-    return 0 if result.status == "ok" else 2
+    from .envelopes import _emit_serve_result as emit
+    return emit(result, as_json, human)
 
 
 

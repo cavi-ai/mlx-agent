@@ -6,16 +6,7 @@ import sys
 from pathlib import Path
 
 from .contracts import ResultEnvelope
-
-
-def _emit_serve_result(result, as_json, human=None):
-    from .cli import _emit_serve_result as emit
-    return emit(result, as_json, human)
-
-
-def _receipt_data(receipt):
-    from .cli import _receipt_data as receipt_data
-    return receipt_data(receipt)
+from .envelopes import _emit_serve_result, _receipt_data
 
 
 def _splash_tuning(arguments):

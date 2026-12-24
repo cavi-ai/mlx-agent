@@ -300,11 +300,11 @@ def _run_serve(arguments):
                 "--reuse-existing cannot be combined with --launchd.",
                 "Use serve start --reuse-existing or serve ensure without --launchd.",
             )
-        from .serving_plan import START_FIELDS, cli_start_kwargs, normalize_start
+        from .serving_plan import cli_start_kwargs, normalize_start
         policy = normalize_start(cli_start_kwargs(
             arguments, runtime, recipes, executable, manifests, registries, reuse_existing,
         ))
-        plan = plan_start(**{name: policy[name] for name in START_FIELDS})
+        plan = plan_start(policy=policy)
         if arguments.launchd:
             if plan.get("jit"):
                 raise ServeError("invalid_arguments", "JIT endpoints require the supervised serve lifecycle.",

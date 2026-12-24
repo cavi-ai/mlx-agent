@@ -48,9 +48,12 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="mlx-service-", dir="/tmp") as directory:
         # The secure state writer refuses symlink components, including macOS /tmp.
         directory = str(Path(directory).resolve())
-        plan = plan_start(None, "mlx_lm", load_recipes(), path=args.model, jit=True,
-                          receipts_dir=directory, port=args.port, max_tokens=args.max_tokens,
-                          api_key_file=args.api_key_file, runtime_executable=args.runtime_executable)
+        from .serving_plan import normalize_start
+        plan = plan_start(policy=normalize_start({
+            "repo": None, "runtime": "mlx_lm", "recipes": load_recipes(), "path": args.model, "jit": True,
+            "receipts_dir": directory, "port": args.port, "max_tokens": args.max_tokens,
+            "api_key_file": args.api_key_file, "runtime_executable": args.runtime_executable,
+        }))
         from .worker_transport import gateway_config
         config = gateway_config(plan, control_token=secrets.token_hex(32),
                                 state_path=str(Path(directory) / "state.json"))

@@ -241,6 +241,13 @@ def normalize_start(policy):
     return normalized
 
 
+def bind_start_policy(policy=None, **kwargs):
+    """Normalize a serve-start policy, collecting kwargs when policy is omitted."""
+    if policy is None:
+        policy = kwargs
+    return normalize_start(policy)
+
+
 def cli_start_kwargs(arguments, runtime, recipes, executable, manifests, registries, reuse_existing):
     """Normalize serve-start CLI flags into the plan_start keyword surface."""
     from . import inference_defaults

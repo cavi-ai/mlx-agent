@@ -159,7 +159,7 @@ class ServeProfileTests(unittest.TestCase):
         model.mkdir()
         captured = []
         def fake_plan_start(*args, **kwargs):
-            captured.append(kwargs.get('ssd_moe_expert_memory_gb'))
+            captured.append(kwargs['policy']['ssd_moe_expert_memory_gb'])
             return {'repo': None, 'path': str(model), 'port': 8080, 'argv': ['mlx_lm.server'],
                     'readiness': 'http://127.0.0.1:8080/v1/models', 'preview_hash': 'd' * 64, 'jit': True}
         with patch('mlx_agent.serve.resolve_serve_runtime', return_value=('mlx_lm', '/usr/bin/mlx_lm')), \

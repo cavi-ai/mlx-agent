@@ -2,8 +2,8 @@
 import unittest
 
 from mlx_agent.serving_plan import (
-    Contribution, cli_start_kwargs, memory_basis, normalize_start, preview_hash, receipt_fields,
-    request_defaults, request_defaults_from_plan, worker_config,
+    Contribution, START_FIELDS, cli_start_kwargs, memory_basis, normalize_start, preview_hash,
+    receipt_fields, request_defaults, request_defaults_from_plan, worker_config,
 )
 
 
@@ -127,3 +127,16 @@ class ServingPlanTests(unittest.TestCase):
             through_policy = plan_start(policy=normalize_start(kwargs))
             self.assertEqual(through_policy["preview_hash"], direct["preview_hash"])
             self.assertEqual(through_policy["argv"], direct["argv"])
+
+    def test_plan_start_kwargs_defaults_match_normalized_policy(self):
+        import inspect
+        from mlx_agent.serve import MAX_TOKENS_DEFAULT, plan_start
+        from mlx_agent.serving_plan import _START_DEFAULTS
+        parameters = inspect.signature(plan_start).parameters
+        self.assertEqual(("repo", "runtime", "recipes") + tuple(_START_DEFAULTS), START_FIELDS)
+        self.assertEqual(MAX_TOKENS_DEFAULT, _START_DEFAULTS["max_tokens"])
+        for name in START_FIELDS:
+            if name in {"repo", "runtime", "recipes"}:
+                self.assertIsNone(parameters[name].default)
+            else:
+                self.assertEqual(parameters[name].default, _START_DEFAULTS[name], name)

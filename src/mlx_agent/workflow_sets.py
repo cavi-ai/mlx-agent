@@ -153,16 +153,18 @@ def _member_plan(member, root, *, load_backends=load_serve_backends):
     policy = validate_policy(policy_from_profile(profile))
     if runtime != 'tasks':
         enforce_launch(policy, runtime, True)
-    return plan_start(repo, runtime, recipes, port=member['port'], path=path, jit=True,
-                      receipts_dir=root, runtime_executable=executable, memory_policy=policy,
-                      manifests=manifests, registries=registries,
-                      api_key_file=member.get('api_key_file'),
-                      strata_context_tokens=profile.get('strata_context_tokens'),
-                      strata_decoding=profile.get('strata_decoding'),
-                      splash_max_memory_gb=profile.get('splash_max_memory_gb'),
-                      splash_max_context_tokens=profile.get('splash_max_context_tokens'),
-                      splash_tuning={key: profile[key] for key in SPLASH_TUNING if key in profile},
-                      ssd_moe_expert_memory_gb=profile.get('ssd_moe_expert_memory_gb'))
+    from .serving_plan import normalize_start
+    return plan_start(policy=normalize_start({
+        "repo": repo, "runtime": runtime, "recipes": recipes, "port": member['port'], "path": path,
+        "jit": True, "receipts_dir": root, "runtime_executable": executable, "memory_policy": policy,
+        "manifests": manifests, "registries": registries, "api_key_file": member.get('api_key_file'),
+        "strata_context_tokens": profile.get('strata_context_tokens'),
+        "strata_decoding": profile.get('strata_decoding'),
+        "splash_max_memory_gb": profile.get('splash_max_memory_gb'),
+        "splash_max_context_tokens": profile.get('splash_max_context_tokens'),
+        "splash_tuning": {key: profile[key] for key in SPLASH_TUNING if key in profile},
+        "ssd_moe_expert_memory_gb": profile.get('ssd_moe_expert_memory_gb'),
+    }))
 
 
 def _hash(value):

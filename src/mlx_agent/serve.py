@@ -31,7 +31,7 @@ from pathlib import Path
 from .identity_pass import recheck_bound_identity
 from .model_doctor import scan_wired_configs
 from .process_table import group as live_group
-from .serving_plan import preview_hash, receipt_fields
+from .serving_plan import bind_start_policy, preview_hash, receipt_fields
 from .transactions import _atomic_in_directory, _target_locks
 from .wiring import require_secret_free_config, validate_health_endpoint
 
@@ -311,10 +311,77 @@ def plan_start(repo=None, runtime=None, recipes=None, port=None, max_tokens=MAX_
                default_presence_penalty=None, default_frequency_penalty=None, default_seed=None,
                manifests=None, registries=None, policy=None):
     """Render the start plan and local file identities without side effects."""
-    if policy is not None:
-        from .serving_plan import START_FIELDS, normalize_start
-        fields = normalize_start(policy)
-        return plan_start(**{name: fields[name] for name in START_FIELDS})
+    fields = bind_start_policy(
+        policy,
+        repo=repo, runtime=runtime, recipes=recipes, port=port, max_tokens=max_tokens,
+        adapter_path=adapter_path, path=path, jit=jit, receipts_dir=receipts_dir, hf_cache=hf_cache,
+        memory_policy=memory_policy, runtime_executable=runtime_executable,
+        strata_speculation=strata_speculation, strata_decoding=strata_decoding,
+        strata_expert_memory_gb=strata_expert_memory_gb, strata_context_tokens=strata_context_tokens,
+        training_receipt=training_receipt, thinking=thinking, m5_prefill=m5_prefill,
+        prompt_lookup=prompt_lookup, vision_cache=vision_cache, api_key_file=api_key_file,
+        api_key_sha256=api_key_sha256, system_prompt=system_prompt,
+        default_temperature=default_temperature, default_top_p=default_top_p,
+        shared_prefix_cache_mib=shared_prefix_cache_mib, splash_draft_model=splash_draft_model,
+        splash_max_memory_gb=splash_max_memory_gb, splash_max_context_tokens=splash_max_context_tokens,
+        splash_tuning=splash_tuning, splash_chat_template=splash_chat_template,
+        ssd_moe_expert_memory_gb=ssd_moe_expert_memory_gb, reuse_existing=reuse_existing,
+        prefix_cache_gib=prefix_cache_gib, serial_prefix_scheduling=serial_prefix_scheduling,
+        adaptive_prefix_scheduling=adaptive_prefix_scheduling,
+        auto_prefix_scheduling=auto_prefix_scheduling,
+        capacity_prefix_scheduling=capacity_prefix_scheduling, default_top_k=default_top_k,
+        default_min_p=default_min_p, default_repetition_penalty=default_repetition_penalty,
+        default_presence_penalty=default_presence_penalty,
+        default_frequency_penalty=default_frequency_penalty, default_seed=default_seed,
+        manifests=manifests, registries=registries,
+    )
+    repo = fields["repo"]
+    runtime = fields["runtime"]
+    recipes = fields["recipes"]
+    port = fields["port"]
+    max_tokens = fields["max_tokens"]
+    adapter_path = fields["adapter_path"]
+    path = fields["path"]
+    jit = fields["jit"]
+    receipts_dir = fields["receipts_dir"]
+    hf_cache = fields["hf_cache"]
+    memory_policy = fields["memory_policy"]
+    runtime_executable = fields["runtime_executable"]
+    strata_speculation = fields["strata_speculation"]
+    strata_decoding = fields["strata_decoding"]
+    strata_expert_memory_gb = fields["strata_expert_memory_gb"]
+    strata_context_tokens = fields["strata_context_tokens"]
+    training_receipt = fields["training_receipt"]
+    thinking = fields["thinking"]
+    m5_prefill = fields["m5_prefill"]
+    prompt_lookup = fields["prompt_lookup"]
+    vision_cache = fields["vision_cache"]
+    api_key_file = fields["api_key_file"]
+    api_key_sha256 = fields["api_key_sha256"]
+    system_prompt = fields["system_prompt"]
+    default_temperature = fields["default_temperature"]
+    default_top_p = fields["default_top_p"]
+    shared_prefix_cache_mib = fields["shared_prefix_cache_mib"]
+    splash_draft_model = fields["splash_draft_model"]
+    splash_max_memory_gb = fields["splash_max_memory_gb"]
+    splash_max_context_tokens = fields["splash_max_context_tokens"]
+    splash_tuning = fields["splash_tuning"]
+    splash_chat_template = fields["splash_chat_template"]
+    ssd_moe_expert_memory_gb = fields["ssd_moe_expert_memory_gb"]
+    reuse_existing = fields["reuse_existing"]
+    prefix_cache_gib = fields["prefix_cache_gib"]
+    serial_prefix_scheduling = fields["serial_prefix_scheduling"]
+    adaptive_prefix_scheduling = fields["adaptive_prefix_scheduling"]
+    auto_prefix_scheduling = fields["auto_prefix_scheduling"]
+    capacity_prefix_scheduling = fields["capacity_prefix_scheduling"]
+    default_top_k = fields["default_top_k"]
+    default_min_p = fields["default_min_p"]
+    default_repetition_penalty = fields["default_repetition_penalty"]
+    default_presence_penalty = fields["default_presence_penalty"]
+    default_frequency_penalty = fields["default_frequency_penalty"]
+    default_seed = fields["default_seed"]
+    manifests = fields["manifests"]
+    registries = fields["registries"]
     prefix_mode = None
     for mode, enabled in (("serial", serial_prefix_scheduling), ("adaptive", adaptive_prefix_scheduling),
                           ("auto", auto_prefix_scheduling), ("capacity", capacity_prefix_scheduling)):

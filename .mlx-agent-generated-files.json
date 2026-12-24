@@ -13,6 +13,7 @@
     "commands/mlx-task.md",
     "commands/mlx-watch.md",
     "commands/mlx-wire.md",
+    "mcp.json",
     "scripts/mlx-adopt.workflow.mjs"
   ],
   "schema_version": 3,

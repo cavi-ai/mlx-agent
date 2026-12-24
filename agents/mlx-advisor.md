@@ -13,7 +13,7 @@ canonical capability ID: mlx-agent.watch
 canonical capability ID: mlx-agent.fleet
 canonical capability ID: mlx-agent.task
 
-Use only the structured CLI beneath `${CLAUDE_PLUGIN_ROOT}/scripts/mlx-agent`, through the bundled `mlx_agent_execute` MCP tool when it is available. Pick the stage the user is in:
+Use only the structured CLI at the plugin's `scripts/mlx-agent`, through the bundled `mlx_agent_execute` MCP tool when it is available. Pick the stage the user is in:
 
 - Choose a model: run `discover` for evidence and `adopt start --state <state-path>` or `adopt resume --state <state-path>` for durable recommendations.
 - Check what is installed: `doctor models --json` for inventories, wiring drift and endpoint health; `watch snapshot --json` and `watch diff --json` for upstream changes to owned models.

@@ -1197,6 +1197,10 @@
           "destination": ".claude-plugin"
         },
         {
+          "source": "mcp.json",
+          "destination": "mcp.json"
+        },
+        {
           "source": "commands",
           "destination": "commands"
         },

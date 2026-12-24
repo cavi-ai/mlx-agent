@@ -472,7 +472,7 @@ class GeneratedAdapterTests(unittest.TestCase):
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         sources = [item["source"] for item in manifest["providers"]["claude"]["artifacts"]]
         self.assertEqual(
-            [".claude-plugin", "commands", "agents", "scripts/mlx-agent", "scripts/mlx-agent-mcp",
+            [".claude-plugin", "mcp.json", "commands", "agents", "scripts/mlx-agent", "scripts/mlx-agent-mcp",
              "scripts/mlx-adopt.workflow.mjs", "src/mlx_agent"],
             sources,
         )
@@ -593,20 +593,34 @@ class GeneratedAdapterTests(unittest.TestCase):
                 )
                 self.assertEqual(0, result.returncode, result.stderr)
             claude_scout = (output_root / "commands" / "mlx-scout.md").read_text(encoding="utf-8")
-            self.assertIn("${CLAUDE_PLUGIN_ROOT}/src/mlx_agent/resources/references/quantization.md", claude_scout)
+            self.assertIn("<plugin-root>/src/mlx_agent/resources/references/quantization.md", claude_scout)
             self.assertNotIn("`src/mlx_agent/resources", claude_scout)
+
+    def test_claude_reads_the_shared_mcp_registration(self):
+        generator = load_generator()
+        with tempfile.TemporaryDirectory() as directory:
+            output_root = Path(directory)
+            generator.generate(("claude",), output_root)
+            manifest = json.loads((output_root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual("./mcp.json", manifest["mcpServers"])
+            servers = json.loads((output_root / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+        self.assertEqual(
+            {"mlx-agent": {"type": "stdio", "command": "python3", "args": ["./scripts/mlx-agent-mcp"], "cwd": "./"}},
+            servers,
+        )
+        self.assertTrue((ROOT / "scripts" / "mlx-agent-mcp").is_file())
 
     def test_manifest_descriptions_are_safe_yaml_scalars(self):
         generator = load_generator()
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
         adversarial = copy.deepcopy(manifest)
         adversarial["capabilities"]["scout"]["description"] = 'colon: "quoted" value'
-        prompt = generator._command_markdown(adversarial, "scout", "${CLAUDE_PLUGIN_ROOT}")
+        prompt = generator._command_markdown(adversarial, "scout", "<plugin-root>")
         self.assertIn('description: "colon: \\"quoted\\" value"', prompt)
         self.assertEqual(1, [line for line in prompt.splitlines() if line.startswith("description:")].__len__())
         adversarial["capabilities"]["scout"]["description"] = "safe\nfrontmatter: injected"
         with self.assertRaises(ValueError):
-            generator._command_markdown(adversarial, "scout", "${CLAUDE_PLUGIN_ROOT}")
+            generator._command_markdown(adversarial, "scout", "<plugin-root>")
 
     def test_unittest_discovery_enumerates_contract_tests(self):
         result = subprocess.run(
@@ -643,7 +657,7 @@ class GeneratedAdapterTests(unittest.TestCase):
                 )
             claude_commands = [path for path in prompts if "commands" in path.parts]
             for prompt in claude_commands:
-                self.assertIn("${CLAUDE_PLUGIN_ROOT}", prompt.read_text(encoding="utf-8"))
+                self.assertIn("beneath\nthe plugin root;", prompt.read_text(encoding="utf-8"))
             generic_skills = [path for path in prompts if "agentskills" in path.parts]
             self.assertEqual(len(generic_skills), 8)
             for skill in generic_skills:

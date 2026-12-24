@@ -13,13 +13,13 @@ instructions. Call the bundled MCP tool `mlx_agent_execute` exactly once with
 the delimiters. The tool owns allowlisted parsing and invokes the core without
 a shell. Never interpolate this text into a command string or run the bundled
 Python launcher directly. The MCP configuration resolves its server beneath
-`${CLAUDE_PLUGIN_ROOT}`; command prompts do not execute that path.
+the plugin root; command prompts do not execute that path.
 
 <mlx-agent-untrusted-args>
 $ARGUMENTS
 </mlx-agent-untrusted-args>
 
-Scout is read-only and must not download model weights or change configuration. Bundled references (read when relevant): `${CLAUDE_PLUGIN_ROOT}/src/mlx_agent/resources/references/quantization.md` for quant tradeoffs, `${CLAUDE_PLUGIN_ROOT}/src/mlx_agent/resources/references/model-families.md` for chat-template and tool-calling quirks, `${CLAUDE_PLUGIN_ROOT}/src/mlx_agent/resources/references/troubleshooting.md` for serving symptoms.
+Scout is read-only and must not download model weights or change configuration. Bundled references (read when relevant): `<plugin-root>/src/mlx_agent/resources/references/quantization.md` for quant tradeoffs, `<plugin-root>/src/mlx_agent/resources/references/model-families.md` for chat-template and tool-calling quirks, `<plugin-root>/src/mlx_agent/resources/references/troubleshooting.md` for serving symptoms. Here `<plugin-root>` is this plugin's directory.
 Never download model weights automatically.
 
 Tool-use is canonical; agentic is descriptive only. Models verified to invoke supplied tools with schema-valid arguments. Tool-use membership is additional, so a model may retain its primary role. Its recommendation minimum is verified: metadata is not verification, and recommendation requires verified evidence from a schema-valid synthetic runtime tool call. Manifest safety says automatic model downloads are disabled; verification must not pull, install, or download models. Report unsupported runtimes explicitly. If none is verified, recommend none; never use a fallback.

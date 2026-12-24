@@ -324,7 +324,7 @@ def handle_request(request, core=None, execute=None):
     except CommandArgumentError as error:
         message = str(error).strip() or "Invalid params"
         return {"jsonrpc": "2.0", "id": request_id, "error": {
-            "code": -32602, "message": message, "data": {"retryable": False}}}
+            "code": -32602, "message": message, "retryable": False, "data": {"retryable": False}}}
 
 
 def _finite_number(value):

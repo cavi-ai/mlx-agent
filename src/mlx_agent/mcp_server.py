@@ -20,6 +20,7 @@ from contextlib import redirect_stderr, redirect_stdout
 
 from . import __version__
 from .command_args import CommandArgumentError, parse_command_arguments
+from .wiring import redact_secrets
 
 
 MAX_ARGUMENT_BYTES = 4096
@@ -415,9 +416,10 @@ def main():
             try:
                 response = handle_request(request, execute=lambda argv: _execute_cli(
                     argv, lambda: cancelled.is_set() or bool(output.poll(0))))
-            except Exception:
+            except Exception as error:
+                message = redact_secrets(str(error))[:2000] or "Could not complete the MLX-agent command."
                 response = {"jsonrpc": "2.0", "id": request["id"],
-                            "error": {"code": -32603, "message": "Could not complete the MLX-agent command."}}
+                            "error": {"code": -32603, "message": message}}
             if not cancelled.is_set() and not output.poll(0):
                 send(response, cancelled)
         except OSError:

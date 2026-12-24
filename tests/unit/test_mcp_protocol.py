@@ -103,6 +103,32 @@ class McpProtocolTests(unittest.TestCase):
         self.assertEqual(-32600, responses[4]["error"]["code"])
         self.assertEqual(5, len(responses))
 
+    def test_unexpected_handler_failure_returns_a_redacted_cause(self):
+        frames = (
+            b'{"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "mlx_agent_execute",'
+            b' "arguments": {"capability": "task", "arguments": "capabilities --json"}}}\n'
+        )
+        output = io.StringIO()
+        with patch.object(mcp_server, "handle_request", side_effect=RuntimeError("boom token=bare-secret")), \
+                patch.object(mcp_server.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(frames))), \
+                patch.object(mcp_server.sys, "stdout", output):
+            self.assertEqual(0, mcp_server.main())
+        response = json.loads(output.getvalue().splitlines()[0])
+        self.assertEqual(21, response["id"])
+        self.assertEqual(-32603, response["error"]["code"])
+        self.assertIn("boom", response["error"]["message"])
+        self.assertNotIn("bare-secret", response["error"]["message"])
+        self.assertIn("<redacted>", response["error"]["message"])
+
+        long_output = io.StringIO()
+        with patch.object(mcp_server, "handle_request", side_effect=RuntimeError("x" * 2500)), \
+                patch.object(mcp_server.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(frames))), \
+                patch.object(mcp_server.sys, "stdout", long_output):
+            self.assertEqual(0, mcp_server.main())
+        long_response = json.loads(long_output.getvalue().splitlines()[0])
+        self.assertEqual(-32603, long_response["error"]["code"])
+        self.assertEqual(2000, len(long_response["error"]["message"]))
+
     def test_unsupported_task_flag_returns_the_grammar_correction(self):
         error = _call({"capability": "task", "arguments": "capabilities --unsupported"})["error"]
         self.assertEqual(-32602, error["code"])

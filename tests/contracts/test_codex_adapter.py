@@ -50,7 +50,7 @@ class CodexAdapterContractTests(unittest.TestCase):
         self.assertEqual("./", entry["source"]["path"])
         root = ROOT / entry["source"]["path"]
         metadata = json.loads((root / ".codex-plugin/plugin.json").read_text())
-        self.assertEqual({}, metadata["mcpServers"])
+        self.assertNotIn("mcpServers", metadata)
         self.assertTrue((root / metadata["skills"] / "mlx-scout/SKILL.md").is_file())
         self.assertTrue((root / "scripts/mlx-agent").is_file())
 

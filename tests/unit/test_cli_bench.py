@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from mlx_agent import __version__, cli
+from mlx_agent import __version__, bench_cli, cli
 from mlx_agent.bench import BenchError
 from mlx_agent.host import HostInventory
 from tests.unit.test_bench import FakeStreamingRuntime
@@ -49,25 +49,25 @@ class BenchCliTests(unittest.TestCase):
             create_access_key(path)
             for origin in (None, "https://example.org", "http://127.0.0.1:9999/path"):
                 with self.assertRaises(ValueError):
-                    cli._bench_runtime_client("mlx_lm", origin, api_key_file=path)
-            client = cli._bench_runtime_client("mlx_lm", "http://127.0.0.1:9999", api_key_file=path)
+                    bench_cli._bench_runtime_client("mlx_lm", origin, api_key_file=path)
+            client = bench_cli._bench_runtime_client("mlx_lm", "http://127.0.0.1:9999", api_key_file=path)
             self.assertNotIn(path.read_text().strip(), repr(client))
             path.chmod(0o644)
             with self.assertRaises(ValueError):
-                cli._bench_runtime_client("mlx_lm", "http://127.0.0.1:9999", api_key_file=path)
+                bench_cli._bench_runtime_client("mlx_lm", "http://127.0.0.1:9999", api_key_file=path)
 
     def test_mlx_lm_default_measures_only_the_selected_repo(self):
         primary = "mlx-community/Qwen3-0.6B-4bit"
         for args, selected in (([], primary), (["--repo", "org/other"], "org/other")):
             runtime = FakeStreamingRuntime(["org/other", primary], include_openai_usage=True)
-            with self.subTest(args=args), patch("mlx_agent.cli._bench_runtime_client", return_value=runtime):
+            with self.subTest(args=args), patch("mlx_agent.bench_cli._bench_runtime_client", return_value=runtime):
                 code, text = run(["bench", "run", "--runtime", "mlx_lm", "--runs", "1", "--json"] + args)
                 self.assertEqual(code, 0, text)
                 self.assertEqual(json.loads(text)["data"]["measurement"]["repo"], selected)
 
     def test_missing_primary_never_falls_back_to_another_model(self):
         runtime = FakeStreamingRuntime(["org/other"])
-        with patch("mlx_agent.cli._bench_runtime_client", return_value=runtime):
+        with patch("mlx_agent.bench_cli._bench_runtime_client", return_value=runtime):
             code, text = run(["bench", "run", "--runtime", "mlx_lm", "--json"])
         self.assertNotEqual(code, 0)
         error = json.loads(text)["error"]
@@ -77,8 +77,8 @@ class BenchCliTests(unittest.TestCase):
         self.assertEqual(runtime.calls, 0)
 
     def test_missing_repo_for_other_runtimes_stops_before_inventory(self):
-        with patch("mlx_agent.cli._bench_runtime_client") as client:
-            for name in cli._BENCH_RUNTIMES:
+        with patch("mlx_agent.bench_cli._bench_runtime_client") as client:
+            for name in bench_cli._BENCH_RUNTIMES:
                 if name == "mlx_lm":
                     continue
                 with self.subTest(runtime=name):
@@ -96,7 +96,7 @@ class BenchCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(output), \
                 patch("mlx_agent.host.subprocess.check_output", side_effect=sysctl), \
                 patch("mlx_agent.verification._http_json_get", return_value={}), \
-                patch("mlx_agent.cli._bench_runtime_client", return_value=runtime):
+                patch("mlx_agent.bench_cli._bench_runtime_client", return_value=runtime):
             destination = Path(directory) / "export.jsonl"
             code = cli.main(["bench", "run", "--repo", "org/model", "--runtime", "ollama",
                              "--runs", "1", "--export", str(destination), "--json"])
@@ -105,11 +105,11 @@ class BenchCliTests(unittest.TestCase):
             self.assertEqual(json.loads(destination.read_text())["chip"], "Apple M4")
 
     def test_runtime_clients_cover_every_supported_runtime(self):
-        for name in cli._BENCH_RUNTIMES:
+        for name in bench_cli._BENCH_RUNTIMES:
             with self.subTest(name=name):
-                self.assertIsNotNone(cli._bench_runtime_client(name))
+                self.assertIsNotNone(bench_cli._bench_runtime_client(name))
         with self.assertRaisesRegex(ValueError, "unsupported bench runtime: vllm"):
-            cli._bench_runtime_client("vllm")
+            bench_cli._bench_runtime_client("vllm")
 
     def test_run_reports_measurement_and_evidence(self):
         measurement = _Measurement(ttft_ms=120, prefill_toks=900.0)
@@ -186,7 +186,7 @@ class ReplayCliTests(unittest.TestCase):
         args = ["bench", "run", "--repo", "org/model", "--runtime", "mlx_lm", "--workload", "replay",
                 "--concurrency", "2", "--turns", "2", "--seed", "41", "--runs", "1",
                 "--ttft-budget-ms", "200", "--latency-budget-ms", "1000", "--json"]
-        with patch.object(cli, "_bench_runtime_client", return_value=FakeStreamingRuntime(["org/model"])):
+        with patch.object(bench_cli, "_bench_runtime_client", return_value=FakeStreamingRuntime(["org/model"])):
             code, raw = run(args)
         self.assertEqual(code, 0)
         data = json.loads(raw)["data"]

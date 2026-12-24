@@ -8,7 +8,7 @@ from unittest import mock
 
 from jsonschema import Draft202012Validator
 
-from mlx_agent import cli
+from mlx_agent import cli, intake_cli
 from mlx_agent.backends import load_manifests, load_registries
 from mlx_agent.huggingface import HuggingFaceHTTPError
 from mlx_agent.intake import _empty_payload, resolve
@@ -515,12 +515,12 @@ class ResolveTests(unittest.TestCase):
     def test_human_output_lists_conversions_before_warnings(self):
         payload = _empty_payload("org/name", {"repo": "org/name", "revision": "main", "file": None})
         payload["warnings"] = ["w"]
-        self.assertNotIn("MLX conversions", cli._intake_resolve_human(payload))
+        self.assertNotIn("MLX conversions", intake_cli._intake_resolve_human(payload))
         payload["mlx_conversions"] = [
             {"repo": "a/b", "downloads": 9, "library_name": "mlx"},
             {"repo": "c/d", "downloads": 0, "library_name": None},
         ]
-        lines = cli._intake_resolve_human(payload).split("\n")
+        lines = intake_cli._intake_resolve_human(payload).split("\n")
         header = lines.index("  MLX conversions on the Hub:")
         self.assertEqual(lines[header + 1:header + 3], ["    a/b (9 downloads)", "    c/d (0 downloads)"])
         self.assertLess(header, lines.index("  warning: w"))

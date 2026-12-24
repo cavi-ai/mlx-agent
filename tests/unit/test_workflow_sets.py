@@ -469,8 +469,9 @@ class WorkflowTests(unittest.TestCase):
         member = {'path': str(model), 'runtime': 'mlx_lm', 'port': 8086, 'profile': 'moe-tiered'}
         captured = {}
         def fake_plan_start(*args, **kwargs):
-            captured.update(kwargs)
-            return {'preview_hash': 'c' * 64, 'runtime': args[1], 'port': kwargs['port']}
+            fields = kwargs['policy']
+            captured.update(fields)
+            return {'preview_hash': 'c' * 64, 'runtime': fields['runtime'], 'port': fields['port']}
         with patch('mlx_agent.workflow_sets.resolve_serve_runtime', return_value=('mlx_lm', '/usr/bin/mlx_lm')), \
              patch('mlx_agent.workflow_sets.plan_start', side_effect=fake_plan_start):
             plan = workflows._member_plan(member, self.root)

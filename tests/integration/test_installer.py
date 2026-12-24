@@ -62,19 +62,6 @@ class InstallerRoundTripTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def _install_skill_fixture(self, *providers):
-        """Use real skill manifests and a complete Scout runtime for lifecycle tests."""
-        definitions = self.registry.definitions()
-        for provider in providers:
-            definition = definitions[provider]
-            artifacts = tuple(
-                artifact for artifact in definition.artifacts
-                if artifact.destination.name == "SKILL.md"
-                or artifact.destination.parts[:2] == ("skills", "mlx-scout")
-            )
-            definitions[provider] = replace(definition, artifacts=artifacts)
-        self.enterContext(patch.object(self.registry, "definitions", return_value=definitions))
-
     def test_cli_registry_routes_opencode_and_receipts_to_xdg_roots(self):
         native_home = self.root / "native-home"
         xdg_config = self.root / "custom-xdg-config"
@@ -103,7 +90,6 @@ class InstallerRoundTripTests(unittest.TestCase):
         self.assertEqual(hermes_home.resolve(), definitions["hermes"].user_root)
 
     def test_openclaw_and_hermes_install_runnable_skills_into_native_roots_in_both_scopes(self):
-        self._install_skill_fixture("openclaw", "hermes")
         roots = {
             ("openclaw", "user"): self.home / ".openclaw" / "skills",
             ("openclaw", "project"): self.project / "skills",
@@ -116,14 +102,15 @@ class InstallerRoundTripTests(unittest.TestCase):
                 plan = self.installer.plan("install", [provider], scope, self.project)
                 receipt = self.installer.execute(plan, confirmed=plan.preview["preview_hash"])
                 self.assertEqual("applied", receipt.status)
-                for capability in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet"):
+                for capability in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"):
                     skill = skills / "mlx-{0}".format(capability)
+                    self.assertEqual(["SKILL.md"], self._files(skill))
                     self.assertEqual(
                         (ROOT / "providers" / "agentskills" / skill.name / "SKILL.md").read_text(),
                         (skill / "SKILL.md").read_text(),
                     )
                 result = subprocess.run(
-                    ["python3", str(skills / "mlx-scout" / "scripts" / "mlx-agent"), "discover", "--limit", "1", "--json"],
+                    ["python3", str(skills / ".mlx-agent" / "scripts" / "mlx-agent"), "discover", "--limit", "1", "--json"],
                     cwd=self.root, env=dict(os.environ, MLX_AGENT_FIXTURE=str(fixture)),
                     text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
@@ -135,6 +122,7 @@ class InstallerRoundTripTests(unittest.TestCase):
                     self.installer.execute(removal, confirmed=removal.preview["preview_hash"]).status,
                 )
                 self.assertFalse((skills / "mlx-scout").exists())
+                self.assertFalse((skills / ".mlx-agent").exists())
 
     def test_multi_provider_install_is_confirmed_and_doctor_reports_clean_install(self):
         plan = self.installer.plan("install", ["claude", "codex"], "user", self.project)
@@ -273,13 +261,12 @@ class InstallerRoundTripTests(unittest.TestCase):
         self.assertEqual(["provider_untested"], [item["code"] for item in result["warnings"]])
 
     def test_agentskills_uninstall_removes_empty_owned_skill_directories_in_both_scopes(self):
-        self._install_skill_fixture("agentskills")
         for scope in ("user", "project"):
             with self.subTest(scope=scope):
                 plan = self.installer.plan("install", ["agentskills"], scope, self.project)
                 self.assertEqual("applied", self.installer.execute(plan, confirmed=plan.preview["preview_hash"]).status)
                 root = self.home / ".agents" if scope == "user" else self.project / ".agents"
-                launcher = root / "skills" / "mlx-scout" / "scripts" / "mlx-agent"
+                launcher = root / "skills" / ".mlx-agent" / "scripts" / "mlx-agent"
                 result = subprocess.run(
                     ["python3", str(launcher), "discover", "--limit", "1", "--json"],
                     env=dict(os.environ, MLX_AGENT_FIXTURE=str(ROOT / "tests" / "fixtures" / "scout_responses.json")),
@@ -288,7 +275,7 @@ class InstallerRoundTripTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
                 removal = self.installer.plan("uninstall", ["agentskills"], scope, self.project)
                 self.assertEqual("rolled_back", self.installer.execute(removal, confirmed=removal.preview["preview_hash"]).status)
-                for capability in ("mlx-scout", "mlx-adopt", "mlx-wire"):
+                for capability in ("mlx-scout", "mlx-adopt", "mlx-wire", ".mlx-agent"):
                     self.assertFalse((root / "skills" / capability).exists())
 
     def test_legacy_lock_migration_keeps_agentskills_uninstall_clean_and_doctor_rejects_recreation(self):
@@ -466,7 +453,7 @@ class InstallerRoundTripTests(unittest.TestCase):
             [path for path in installed if path.startswith("scripts/")],
         )
 
-    def test_agentskills_install_copies_the_root_runtime_into_every_skill_and_each_runs_alone(self):
+    def test_agentskills_install_shares_one_complete_runtime_across_all_skills(self):
         plan = self.installer.plan("install", ["agentskills"], "user", self.project)
         self.installer.execute(plan, confirmed=plan.preview["preview_hash"])
         skills = self.home / ".agents" / "skills"
@@ -477,38 +464,41 @@ class InstallerRoundTripTests(unittest.TestCase):
             for path in (ROOT / "src" / "mlx_agent").rglob("*")
             if path.is_file() and "__pycache__" not in path.parts and "_lab" not in path.relative_to(ROOT / "src" / "mlx_agent").parts[:1] and path.suffix != ".pyc"
         )
-        for capability in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet"):
+        self.assertEqual(
+            sorted(["scripts/mlx-agent", "scripts/mlx-agent-mcp"] + ["src/mlx_agent/" + path for path in runtime]),
+            self._files(skills / ".mlx-agent"),
+        )
+        for capability in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"):
             skill = skills / "mlx-{0}".format(capability)
             with self.subTest(skill=skill.name):
-                self.assertEqual(
-                    sorted(["SKILL.md", "scripts/mlx-agent", "scripts/mlx-agent-mcp"] + ["src/mlx_agent/" + path for path in runtime]),
-                    self._files(skill),
-                )
+                self.assertEqual(["SKILL.md"], self._files(skill))
                 skill_text = (skill / "SKILL.md").read_text()
                 self.assertEqual(
                     (ROOT / "providers" / "agentskills" / skill.name / "SKILL.md").read_text(), skill_text
                 )
-                self.assertIn("<skill-dir>/scripts/mlx-agent", skill_text)
-                result = subprocess.run(
-                    ["python3", str(skill / "scripts" / "mlx-agent"), "discover", "--help"],
-                    cwd=unrelated, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                )
-                self.assertEqual(0, result.returncode, result.stderr)
-                self.assertIn("usage:", result.stdout)
+                self.assertIn("../.mlx-agent", skill_text)
+                self.assertIn("<runtime-root>/scripts/mlx-agent", skill_text)
+        result = subprocess.run(
+            ["python3", str(skills / ".mlx-agent/scripts/mlx-agent"), "discover", "--help"],
+            cwd=unrelated, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("usage:", result.stdout)
 
     def test_codex_and_agy_install_one_package_root_runtime_shared_by_every_skill(self):
         plan = self.installer.plan("install", ["codex", "agy"], "user", self.project)
         self.installer.execute(plan, confirmed=plan.preview["preview_hash"])
         unrelated = self.root / "unrelated"
         unrelated.mkdir()
-        for package in (self.home / "plugins" / "mlx-agent", self.home / ".gemini" / "config" / "plugins" / "mlx-agent"):
-            with self.subTest(package=package.name):
-                installed = self._files(package)
-                self.assertEqual([], [path for path in installed if path.startswith("skills/") and not path.endswith("/SKILL.md")])
-                for capability in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet"):
-                    skill = package / "skills" / "mlx-{0}".format(capability)
+        for package, skill_dir in (
+            (self.home / "plugins/mlx-agent", "providers/codex/skills"),
+            (self.home / ".gemini/config/plugins/mlx-agent", "skills"),
+        ):
+            with self.subTest(package=package):
+                self.assertEqual(["src/mlx_agent/cli.py"], [p for p in self._files(package) if p.endswith("src/mlx_agent/cli.py")])
+                for capability in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"):
+                    skill = package / skill_dir / "mlx-{0}".format(capability)
                     self.assertEqual(["SKILL.md"], self._files(skill))
-                    self.assertTrue((skill.parent.parent / "scripts" / "mlx-agent").is_file())
                 result = subprocess.run(
                     ["python3", str(package / "scripts" / "mlx-agent"), "discover", "--help"],
                     cwd=unrelated, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -841,7 +831,7 @@ class InstallerRoundTripTests(unittest.TestCase):
         receipt = installer.execute(plan, confirmed=plan.preview["preview_hash"])
         self.assertEqual("rolled_back", receipt.status)
         self.assertFalse((self.home / ".claude" / "plugins" / "mlx-agent" / "commands" / "mlx-scout.md").exists())
-        self.assertFalse((self.home / "plugins" / "mlx-agent" / "skills" / "mlx-scout" / "SKILL.md").exists())
+        self.assertFalse((self.home / "plugins/mlx-agent/providers/codex/skills/mlx-scout/SKILL.md").exists())
         self.assertTrue(Path(receipt.batch_path).is_file())
         self.assertEqual("rolled_back", json.loads(Path(receipt.batch_path).read_text())["status"])
 
@@ -934,7 +924,7 @@ class InstallerRoundTripTests(unittest.TestCase):
         with self.assertRaises(InstallerConflictError):
             installer.execute(removal, confirmed=removal.preview["preview_hash"])
         self.assertTrue((self.home / ".claude" / "plugins" / "mlx-agent" / "commands" / "mlx-scout.md").is_file())
-        self.assertFalse((self.home / "plugins" / "mlx-agent" / "skills" / "mlx-scout" / "SKILL.md").exists())
+        self.assertFalse((self.home / "plugins/mlx-agent/providers/codex/skills/mlx-scout/SKILL.md").exists())
         journals = [json.loads(path.read_text()) for path in (self.config / "mlx-agent" / "installer-receipts" / "batches").glob("*/batch.json")]
         self.assertIn("recovery_required", [item["status"] for item in journals])
         journal = next(item for item in journals if item["status"] == "recovery_required")
@@ -954,7 +944,7 @@ class InstallerRoundTripTests(unittest.TestCase):
         with self.assertRaises(InstallerConflictError):
             installer.execute(removal, confirmed=removal.preview["preview_hash"])
         self.assertFalse((self.home / ".claude" / "plugins" / "mlx-agent" / "commands" / "mlx-scout.md").exists())
-        self.assertTrue((self.home / "plugins" / "mlx-agent" / "skills" / "mlx-scout" / "SKILL.md").is_file())
+        self.assertTrue((self.home / "plugins/mlx-agent/providers/codex/skills/mlx-scout/SKILL.md").is_file())
         journals = [json.loads(path.read_text()) for path in (self.config / "mlx-agent" / "installer-receipts" / "batches").glob("*/batch.json")]
         self.assertIn("recovery_required", [item["status"] for item in journals])
         journal = next(item for item in journals if item["status"] == "recovery_required")

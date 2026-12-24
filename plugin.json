@@ -1268,50 +1268,13 @@
       "user_root": "{home}/plugins/mlx-agent",
       "project_root": "{project}/plugins/mlx-agent",
       "artifacts": [
-        {
-          "source": "providers/codex/.codex-plugin",
-          "destination": ".codex-plugin"
-        },
-        {
-          "source": "providers/codex/skills/mlx-scout",
-          "destination": "skills/mlx-scout"
-        },
-        {
-          "source": "providers/codex/skills/mlx-adopt",
-          "destination": "skills/mlx-adopt"
-        },
-        {
-          "source": "providers/codex/skills/mlx-wire",
-          "destination": "skills/mlx-wire"
-        },
-        {
-          "source": "providers/codex/skills/mlx-bench",
-          "destination": "skills/mlx-bench"
-        },
-        {
-          "source": "providers/codex/skills/mlx-doctor",
-          "destination": "skills/mlx-doctor"
-        },
-        {
-          "source": "providers/codex/skills/mlx-watch",
-          "destination": "skills/mlx-watch"
-        },
-        {
-          "source": "providers/codex/skills/mlx-fleet",
-          "destination": "skills/mlx-fleet"
-        },
-        {
-          "source": "providers/codex/skills/mlx-task",
-          "destination": "skills/mlx-task"
-        },
-        {
-          "source": "providers/codex/scripts",
-          "destination": "scripts"
-        },
-        {
-          "source": "providers/codex/src",
-          "destination": "src"
-        }
+        {"source": ".codex-plugin/plugin.json", "destination": ".codex-plugin/plugin.json"},
+        {"source": "providers/codex/skills", "destination": "providers/codex/skills"},
+        {"source": "scripts/mlx-agent", "destination": "scripts/mlx-agent"},
+        {"source": "scripts/mlx-agent-mcp", "destination": "scripts/mlx-agent-mcp"},
+        {"source": "requirements-lab.txt", "destination": "requirements-lab.txt"},
+        {"source": "requirements-lab-inference.txt", "destination": "requirements-lab-inference.txt"},
+        {"source": "src/mlx_agent", "destination": "src/mlx_agent"}
       ],
       "config_paths": []
     },
@@ -1356,10 +1319,14 @@
       "user_root": "{home}/.gemini/config/plugins/mlx-agent",
       "project_root": "{project}/.agents/plugins/mlx-agent",
       "artifacts": [
-        {
-          "source": "providers/agy",
-          "destination": "."
-        }
+        {"source": "providers/agy/plugin.json", "destination": "plugin.json"},
+        {"source": "providers/agy/assets", "destination": "assets"},
+        {"source": "providers/agy/skills", "destination": "skills"},
+        {"source": "scripts/mlx-agent", "destination": "scripts/mlx-agent"},
+        {"source": "scripts/mlx-agent-mcp", "destination": "scripts/mlx-agent-mcp"},
+        {"source": "requirements-lab.txt", "destination": "requirements-lab.txt"},
+        {"source": "requirements-lab-inference.txt", "destination": "requirements-lab-inference.txt"},
+        {"source": "src/mlx_agent", "destination": "src/mlx_agent"}
       ],
       "config_paths": []
     },
@@ -1500,134 +1467,17 @@
       "user_root": "{openclaw_state_dir}",
       "project_root": "{project}",
       "artifacts": [
-        {
-          "source": "providers/agentskills/mlx-scout/SKILL.md",
-          "destination": "skills/mlx-scout/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-scout/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-scout/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-scout/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-adopt/SKILL.md",
-          "destination": "skills/mlx-adopt/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-adopt/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-adopt/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-adopt/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-wire/SKILL.md",
-          "destination": "skills/mlx-wire/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-wire/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-wire/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-wire/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-bench/SKILL.md",
-          "destination": "skills/mlx-bench/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-bench/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-bench/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-bench/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-doctor/SKILL.md",
-          "destination": "skills/mlx-doctor/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-doctor/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-doctor/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-doctor/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-watch/SKILL.md",
-          "destination": "skills/mlx-watch/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-watch/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-watch/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-watch/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-fleet/SKILL.md",
-          "destination": "skills/mlx-fleet/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-fleet/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-fleet/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-fleet/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-task/SKILL.md",
-          "destination": "skills/mlx-task/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-task/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-task/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-task/scripts/mlx-agent-mcp"
-        }
+        {"source": "providers/agentskills/mlx-scout/SKILL.md", "destination": "skills/mlx-scout/SKILL.md"},
+        {"source": "providers/agentskills/mlx-adopt/SKILL.md", "destination": "skills/mlx-adopt/SKILL.md"},
+        {"source": "providers/agentskills/mlx-wire/SKILL.md", "destination": "skills/mlx-wire/SKILL.md"},
+        {"source": "providers/agentskills/mlx-bench/SKILL.md", "destination": "skills/mlx-bench/SKILL.md"},
+        {"source": "providers/agentskills/mlx-doctor/SKILL.md", "destination": "skills/mlx-doctor/SKILL.md"},
+        {"source": "providers/agentskills/mlx-watch/SKILL.md", "destination": "skills/mlx-watch/SKILL.md"},
+        {"source": "providers/agentskills/mlx-fleet/SKILL.md", "destination": "skills/mlx-fleet/SKILL.md"},
+        {"source": "providers/agentskills/mlx-task/SKILL.md", "destination": "skills/mlx-task/SKILL.md"},
+        {"source": "scripts/mlx-agent", "destination": "skills/.mlx-agent/scripts/mlx-agent"},
+        {"source": "scripts/mlx-agent-mcp", "destination": "skills/.mlx-agent/scripts/mlx-agent-mcp"},
+        {"source": "src/mlx_agent", "destination": "skills/.mlx-agent/src/mlx_agent"}
       ],
       "config_paths": []
     },
@@ -1672,134 +1522,17 @@
       "user_root": "{hermes_home}",
       "project_root": "{project}/.hermes",
       "artifacts": [
-        {
-          "source": "providers/agentskills/mlx-scout/SKILL.md",
-          "destination": "skills/mlx-scout/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-scout/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-scout/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-scout/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-adopt/SKILL.md",
-          "destination": "skills/mlx-adopt/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-adopt/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-adopt/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-adopt/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-wire/SKILL.md",
-          "destination": "skills/mlx-wire/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-wire/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-wire/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-wire/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-bench/SKILL.md",
-          "destination": "skills/mlx-bench/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-bench/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-bench/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-bench/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-doctor/SKILL.md",
-          "destination": "skills/mlx-doctor/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-doctor/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-doctor/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-doctor/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-watch/SKILL.md",
-          "destination": "skills/mlx-watch/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-watch/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-watch/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-watch/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-fleet/SKILL.md",
-          "destination": "skills/mlx-fleet/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-fleet/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-fleet/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-fleet/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-task/SKILL.md",
-          "destination": "skills/mlx-task/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-task/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-task/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-task/scripts/mlx-agent-mcp"
-        }
+        {"source": "providers/agentskills/mlx-scout/SKILL.md", "destination": "skills/mlx-scout/SKILL.md"},
+        {"source": "providers/agentskills/mlx-adopt/SKILL.md", "destination": "skills/mlx-adopt/SKILL.md"},
+        {"source": "providers/agentskills/mlx-wire/SKILL.md", "destination": "skills/mlx-wire/SKILL.md"},
+        {"source": "providers/agentskills/mlx-bench/SKILL.md", "destination": "skills/mlx-bench/SKILL.md"},
+        {"source": "providers/agentskills/mlx-doctor/SKILL.md", "destination": "skills/mlx-doctor/SKILL.md"},
+        {"source": "providers/agentskills/mlx-watch/SKILL.md", "destination": "skills/mlx-watch/SKILL.md"},
+        {"source": "providers/agentskills/mlx-fleet/SKILL.md", "destination": "skills/mlx-fleet/SKILL.md"},
+        {"source": "providers/agentskills/mlx-task/SKILL.md", "destination": "skills/mlx-task/SKILL.md"},
+        {"source": "scripts/mlx-agent", "destination": "skills/.mlx-agent/scripts/mlx-agent"},
+        {"source": "scripts/mlx-agent-mcp", "destination": "skills/.mlx-agent/scripts/mlx-agent-mcp"},
+        {"source": "src/mlx_agent", "destination": "skills/.mlx-agent/src/mlx_agent"}
       ],
       "config_paths": []
     },
@@ -1911,134 +1644,17 @@
       "user_root": "{home}/.agents",
       "project_root": "{project}/.agents",
       "artifacts": [
-        {
-          "source": "providers/agentskills/mlx-scout/SKILL.md",
-          "destination": "skills/mlx-scout/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-scout/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-scout/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-scout/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-adopt/SKILL.md",
-          "destination": "skills/mlx-adopt/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-adopt/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-adopt/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-adopt/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-wire/SKILL.md",
-          "destination": "skills/mlx-wire/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-wire/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-wire/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-wire/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-bench/SKILL.md",
-          "destination": "skills/mlx-bench/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-bench/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-bench/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-bench/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-doctor/SKILL.md",
-          "destination": "skills/mlx-doctor/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-doctor/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-doctor/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-doctor/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-watch/SKILL.md",
-          "destination": "skills/mlx-watch/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-watch/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-watch/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-watch/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-fleet/SKILL.md",
-          "destination": "skills/mlx-fleet/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-fleet/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-fleet/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-fleet/scripts/mlx-agent-mcp"
-        },
-        {
-          "source": "providers/agentskills/mlx-task/SKILL.md",
-          "destination": "skills/mlx-task/SKILL.md"
-        },
-        {
-          "source": "src/mlx_agent",
-          "destination": "skills/mlx-task/src/mlx_agent"
-        },
-        {
-          "source": "scripts/mlx-agent",
-          "destination": "skills/mlx-task/scripts/mlx-agent"
-        },
-        {
-          "source": "scripts/mlx-agent-mcp",
-          "destination": "skills/mlx-task/scripts/mlx-agent-mcp"
-        }
+        {"source": "providers/agentskills/mlx-scout/SKILL.md", "destination": "skills/mlx-scout/SKILL.md"},
+        {"source": "providers/agentskills/mlx-adopt/SKILL.md", "destination": "skills/mlx-adopt/SKILL.md"},
+        {"source": "providers/agentskills/mlx-wire/SKILL.md", "destination": "skills/mlx-wire/SKILL.md"},
+        {"source": "providers/agentskills/mlx-bench/SKILL.md", "destination": "skills/mlx-bench/SKILL.md"},
+        {"source": "providers/agentskills/mlx-doctor/SKILL.md", "destination": "skills/mlx-doctor/SKILL.md"},
+        {"source": "providers/agentskills/mlx-watch/SKILL.md", "destination": "skills/mlx-watch/SKILL.md"},
+        {"source": "providers/agentskills/mlx-fleet/SKILL.md", "destination": "skills/mlx-fleet/SKILL.md"},
+        {"source": "providers/agentskills/mlx-task/SKILL.md", "destination": "skills/mlx-task/SKILL.md"},
+        {"source": "scripts/mlx-agent", "destination": "skills/.mlx-agent/scripts/mlx-agent"},
+        {"source": "scripts/mlx-agent-mcp", "destination": "skills/.mlx-agent/scripts/mlx-agent-mcp"},
+        {"source": "src/mlx_agent", "destination": "skills/.mlx-agent/src/mlx_agent"}
       ],
       "config_paths": []
     }

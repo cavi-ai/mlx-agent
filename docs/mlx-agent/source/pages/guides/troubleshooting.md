@@ -29,7 +29,7 @@ Restart the host after installing. Run
 `python3 scripts/mlx-agent doctor <provider> --scope user --json` from the checkout.
 Use the same project scope if that is where you installed. Codex invokes skills
 as `$mlx-agent:mlx-scout`; Agy uses named skills. For portable AgentSkills, use
-the universal installer so the runtime is copied with each skill. Unowned older
+the universal installer to restore the shared `skills/.mlx-agent/` runtime. Unowned older
 skill folders must be moved aside before the installer can manage them.
 
 ## Discovery fails offline

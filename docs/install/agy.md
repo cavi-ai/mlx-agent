@@ -1,11 +1,13 @@
 # Agy
 
-Agy loads a plugin from a directory containing `plugin.json` and its `skills/`
-subdirectory. Install the generated native package with Agy's lifecycle:
+Agy needs a complete plugin directory. From the checkout, assemble the skills
+and runtime in an empty directory before installing.
 
 ```bash
-agy plugin validate providers/agy
-agy plugin install providers/agy
+package="$(mktemp -d)"
+python3 scripts/generate_adapters.py --provider agy --package-dir "$package"
+agy plugin validate --strict "$package"
+agy plugin install "$package"
 agy plugin list
 ```
 

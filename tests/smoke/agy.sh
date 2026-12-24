@@ -19,8 +19,9 @@ export XDG_CONFIG_HOME="$SMOKE_ROOT/xdg-config"
 export XDG_STATE_HOME="$SMOKE_ROOT/xdg-state"
 mkdir -p "$HOME"
 
-agy plugin validate --strict "$ROOT/providers/agy"
-agy plugin install "$ROOT/providers/agy"
+python3 "$ROOT/scripts/generate_adapters.py" --provider agy --package-dir "$SMOKE_ROOT/agy"
+agy plugin validate --strict "$SMOKE_ROOT/agy"
+agy plugin install "$SMOKE_ROOT/agy"
 AGY_PLUGINS="$(agy plugin list 2>&1)"
 printf '%s\n' "$AGY_PLUGINS" | grep -F "mlx-agent" >/dev/null
 MLX_AGENT_FIXTURE="$ROOT/tests/fixtures/scout_responses.json" \

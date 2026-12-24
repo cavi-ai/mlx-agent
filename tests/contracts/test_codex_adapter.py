@@ -25,7 +25,6 @@ from mlx_agent.providers import ProviderRegistry
 
 ROOT = Path(__file__).resolve().parents[2]
 GENERATOR_PATH = ROOT / "scripts" / "generate_adapters.py"
-CAPABILITIES = ("scout", "adopt", "wire")
 OFFICIAL_PLUGIN_SPEC = (
     "https://github.com/openai/codex/blob/main/codex-rs/skills/src/assets/"
     "samples/plugin-creator/references/plugin-json-spec.md"
@@ -48,7 +47,12 @@ class CodexAdapterContractTests(unittest.TestCase):
         self.assertEqual("mlx-agent", marketplace["name"])
         entry = marketplace["plugins"][0]
         self.assertEqual("mlx-agent", entry["name"])
-        self.assertEqual("./providers/codex", entry["source"]["path"])
+        self.assertEqual("./", entry["source"]["path"])
+        root = ROOT / entry["source"]["path"]
+        metadata = json.loads((root / ".codex-plugin/plugin.json").read_text())
+        self.assertEqual({}, metadata["mcpServers"])
+        self.assertTrue((root / metadata["skills"] / "mlx-scout/SKILL.md").is_file())
+        self.assertTrue((root / "scripts/mlx-agent").is_file())
 
     def test_smoke_script_proves_codex_skill_discovery_and_noninteractive_execution(self):
         smoke = ROOT / "tests" / "smoke" / "codex.sh"
@@ -190,18 +194,18 @@ esac
             codex["commands"],
         )
 
-    def test_generated_plugin_has_the_official_manifest_and_seven_skill_entries(self):
+    def test_packaged_plugin_has_the_official_manifest_and_eight_skills(self):
         generator = load_generator()
         with tempfile.TemporaryDirectory() as directory:
             output_root = Path(directory)
-            generator.generate(("codex",), output_root)
-            plugin_root = output_root / "providers" / "codex"
+            plugin_root = output_root / "package"
+            generator.package("codex", plugin_root)
             metadata = json.loads(
                 (plugin_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
             )
             self.assertEqual("mlx-agent", metadata["name"])
             self.assertEqual(mlx_agent.__version__, metadata["version"])
-            self.assertEqual("./skills/", metadata["skills"])
+            self.assertEqual("./providers/codex/skills/", metadata["skills"])
             publisher = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))["publisher"]
             self.assertEqual(publisher["name"], metadata["author"]["name"])
             self.assertEqual(publisher["organization_url"], metadata["author"]["url"])
@@ -209,9 +213,9 @@ esac
             self.assertNotIn("github.com/sasan1200", json.dumps(metadata))
             self.assertIn("interface", metadata)
             self.assertFalse((plugin_root / "commands").exists())
-            self.assertEqual([], generator._check(("codex",), output_root))
-            for capability in CAPABILITIES:
-                skill = plugin_root / "skills" / "mlx-{0}".format(capability) / "SKILL.md"
+            self.assertTrue((plugin_root / generator.CODEX_MARKETPLACE).is_file())
+            for capability in generator.CAPABILITIES:
+                skill = plugin_root / metadata["skills"] / "mlx-{0}".format(capability) / "SKILL.md"
                 content = skill.read_text(encoding="utf-8")
                 self.assertIn('name: "mlx-{0}"'.format(capability), content)
                 self.assertIn("canonical capability ID: mlx-agent.{0}".format(capability), content)
@@ -253,7 +257,7 @@ esac
             unrelated = root / "unrelated"
             unrelated.mkdir()
             executable = root / "home" / "plugins" / "mlx-agent" / "scripts" / "mlx-agent"
-            self.assertFalse((root / "home" / "plugins" / "mlx-agent" / "skills" / "mlx-scout" / "scripts").exists())
+            self.assertFalse((root / "home/plugins/mlx-agent/providers/codex/skills/mlx-scout/scripts").exists())
             result = subprocess.run(
                 [sys.executable, str(executable), "discover", "--limit", "1", "--json"],
                 cwd=str(unrelated),

@@ -12,6 +12,7 @@ from unittest import mock
 
 from mlx_agent import gguf_runner
 from mlx_agent.gguf_runner import _paths_without_script_dir
+from tests.contracts.test_generated_adapters import load_generator
 
 
 class MLXLMConfigTests(unittest.TestCase):
@@ -118,14 +119,17 @@ class PortDispatchTests(unittest.TestCase):
 
 class GGUFRunnerScriptTests(unittest.TestCase):
     def test_runner_uses_shadow_resistant_gguf_import(self):
-        all_runners, _ = self._collect_gguf_runners()
-        self._assert_shadow_free_execution([all_runners[0]], "root")
+        self._assert_shadow_free_execution([gguf_runner.__file__], "root")
 
     def test_provider_adapter_runners_avoid_shadowed_gguf(self):
-        _, provider_runners = self._collect_gguf_runners()
-        packages = {Path(runner).relative_to(Path(__file__).resolve().parents[2]).parts[1] for runner in provider_runners}
-        self.assertLessEqual({"codex", "agy"}, packages)
-        self._assert_shadow_free_execution(provider_runners, "provider-copy")
+        with TemporaryDirectory() as directory:
+            generator = load_generator()
+            runners = []
+            for provider in ("codex", "agy"):
+                root = Path(directory) / provider
+                generator.package(provider, root)
+                runners.append(root / "src/mlx_agent/gguf_runner.py")
+            self._assert_shadow_free_execution(runners, "provider-package")
 
     def test_no_provider_skill_carries_its_own_runtime_copy(self):
         repository_root = Path(__file__).resolve().parents[2]
@@ -139,6 +143,8 @@ class GGUFRunnerScriptTests(unittest.TestCase):
             )
 
         for pattern in (
+            "providers/codex/src", "providers/codex/scripts",
+            "providers/agy/src", "providers/agy/scripts",
             "providers/codex/skills/*/src", "providers/codex/skills/*/scripts",
             "providers/agy/skills/*/src", "providers/agy/skills/*/scripts",
             "providers/opencode/skills/*/src", "providers/opencode/skills/*/scripts",
@@ -148,24 +154,6 @@ class GGUFRunnerScriptTests(unittest.TestCase):
             with self.subTest(pattern=pattern):
                 self.assertEqual([], runtime_files(pattern))
         self.assertEqual([], runtime_files("providers/claude"))
-
-    @unittest.skipUnless(os.environ.get("CI"), "adapter discovery ordering is CI-only")
-    def test_adapter_runner_discovery_order_is_stable(self):
-        _, provider_runners = self._collect_gguf_runners()
-        self.assertEqual(provider_runners, sorted(provider_runners, key=str))
-        if not provider_runners:
-            self.fail("no gguf runner adapter copies discovered in this checkout")
-
-    def _collect_gguf_runners(self):
-        repository_root = Path(__file__).resolve().parents[2]
-        canonical_runner = str(repository_root / "src/mlx_agent/gguf_runner.py")
-        provider_runners = sorted(
-            str(path)
-            for path in repository_root.glob(
-                "providers/*/src/mlx_agent/gguf_runner.py"
-            )
-        )
-        return [canonical_runner] + provider_runners, provider_runners
 
     def _assert_shadow_free_execution(self, runners, marker_prefix):
         with TemporaryDirectory() as raw:

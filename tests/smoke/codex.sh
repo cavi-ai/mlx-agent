@@ -17,7 +17,7 @@ cleanup() {
   cleanup_status=0
   set +e
   if [ "$PLUGIN_INSTALLED" -eq 1 ]; then
-    codex plugin remove mlx-agent --marketplace mlx-agent-smoke
+    codex plugin remove mlx-agent --marketplace mlx-agent
     cleanup_status=$?
     if [ "$cleanup_status" -eq 0 ]; then
       echo 'PASS: Codex isolated plugin cleanup completed'
@@ -43,33 +43,15 @@ export HOME="$SMOKE_ROOT/home"
 export XDG_CONFIG_HOME="$SMOKE_ROOT/config"
 export XDG_CACHE_HOME="$SMOKE_ROOT/cache"
 MARKETPLACE_ROOT="$SMOKE_ROOT/marketplace"
-MARKETPLACE_PATH="$MARKETPLACE_ROOT/.agents/plugins/marketplace.json"
-mkdir -p "$CODEX_HOME" "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$(dirname "$MARKETPLACE_PATH")" "$MARKETPLACE_ROOT/plugins"
+mkdir -p "$CODEX_HOME" "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
 # Keep the caller's credential private: copy only its auth file into the
 # disposable Codex home, never print it, and remove the whole home on exit.
 cp "$CALLER_CODEX_HOME/auth.json" "$CODEX_HOME/auth.json"
 chmod 600 "$CODEX_HOME/auth.json"
-cp -R "$ROOT/providers/codex" "$MARKETPLACE_ROOT/plugins/mlx-agent"
-
-python3 -c '
-import json
-import pathlib
-import sys
-path = pathlib.Path(sys.argv[1])
-path.write_text(json.dumps({
-    "name": "mlx-agent-smoke",
-    "interface": {"displayName": "MLX Agent Smoke"},
-    "plugins": [{
-        "name": "mlx-agent",
-        "source": {"source": "local", "path": "./plugins/mlx-agent"},
-        "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
-        "category": "Developer Tools",
-    }],
-}, indent=2) + "\n", encoding="utf-8")
-' "$MARKETPLACE_PATH"
+python3 "$ROOT/scripts/generate_adapters.py" --provider codex --package-dir "$MARKETPLACE_ROOT"
 
 codex plugin marketplace add "$MARKETPLACE_ROOT"
-AVAILABLE="$(codex plugin list --marketplace mlx-agent-smoke --available --json)"
+AVAILABLE="$(codex plugin list --marketplace mlx-agent --available --json)"
 python3 -c '
 import json
 import sys
@@ -82,7 +64,7 @@ def contains_mlx_agent(value):
 if not contains_mlx_agent(json.loads(sys.argv[1])):
     raise SystemExit("mlx-agent not listed by isolated Codex marketplace")
 ' "$AVAILABLE"
-codex plugin add mlx-agent --marketplace mlx-agent-smoke
+codex plugin add mlx-agent --marketplace mlx-agent
 PLUGIN_INSTALLED=1
 
 # Ask Codex itself to render a model-visible prompt after installation. This
@@ -127,7 +109,7 @@ for expected in (
 # Keep direct launcher execution as a separate self-contained bundle proof; it
 # does not substitute for the Codex session invocation above.
 MLX_AGENT_FIXTURE="$ROOT/tests/fixtures/scout_responses.json" \
-  python3 "$MARKETPLACE_ROOT/plugins/mlx-agent/scripts/mlx-agent" discover --limit 1 --json >/dev/null
-codex plugin remove mlx-agent --marketplace mlx-agent-smoke
+  python3 "$MARKETPLACE_ROOT/scripts/mlx-agent" discover --limit 1 --json >/dev/null
+codex plugin remove mlx-agent --marketplace mlx-agent
 PLUGIN_INSTALLED=0
 echo 'PASS: Codex plugin installed, exposed $mlx-agent:mlx-scout, and removed in an isolated Codex home'

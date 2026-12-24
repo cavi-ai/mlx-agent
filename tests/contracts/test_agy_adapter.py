@@ -38,12 +38,11 @@ class AgyAdapterContractTests(unittest.TestCase):
         generator = load_generator()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            generator.generate(("agy",), root)
-            package = root / "providers" / "agy"
+            package = root / "agy"
+            generator.package("agy", package)
             metadata = json.loads((package / "plugin.json").read_text(encoding="utf-8"))
             self.assertEqual("mlx-agent", metadata["name"])
             self.assertEqual("CAVI AI", metadata["author"]["organization"])
-            self.assertEqual([], generator._check(("agy",), root))
             for capability in CAPABILITIES:
                 skill = package / "skills" / "mlx-{}".format(capability)
                 self.assertTrue((skill / "SKILL.md").is_file())

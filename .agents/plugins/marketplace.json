@@ -13,7 +13,7 @@
       "name": "mlx-agent",
       "source": {
         "source": "local",
-        "path": "./providers/codex"
+        "path": "./"
       },
       "policy": {
         "installation": "AVAILABLE",

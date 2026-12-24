@@ -49,6 +49,18 @@ class ProviderRegistryTests(unittest.TestCase):
                     self.assertTrue(definition.artifacts)
                     self.assertTrue(all(item.source.is_file() for item in definition.artifacts))
 
+    def test_each_provider_installs_one_runtime_from_the_canonical_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            definitions = ProviderRegistry(ROOT / "plugin.json", home=directory).definitions()
+            for provider, definition in definitions.items():
+                for scope in ("user", "project"):
+                    with self.subTest(provider=provider, scope=scope):
+                        sources = [
+                            item.source for item in definition.artifacts
+                            if scope in item.scopes and item.destination.parts[-3:] == ("src", "mlx_agent", "cli.py")
+                        ]
+                        self.assertEqual([ROOT / "src/mlx_agent/cli.py"], sources)
+
     def test_detection_uses_injected_executable_lookup_without_installing_anything(self):
         with tempfile.TemporaryDirectory() as directory:
             registry = ProviderRegistry(
@@ -188,7 +200,7 @@ class ProviderRegistryTests(unittest.TestCase):
             self.assertEqual((root / "home" / ".openclaw").resolve(), registry.openclaw_state_dir)
             self.assertEqual((root / "home" / ".hermes").resolve(), registry.hermes_home)
 
-    def test_per_skill_providers_exclude_lab_while_plugin_roots_keep_lab(self):
+    def test_shared_skill_runtimes_exclude_lab_while_plugin_roots_keep_lab(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             definitions = ProviderRegistry(
@@ -215,13 +227,13 @@ class ProviderRegistryTests(unittest.TestCase):
             self.assertEqual((root / "volume" / ".hermes").resolve(), definitions["hermes"].user_root)
             self.assertEqual(Path("."), definitions["openclaw"].project_root)
             self.assertEqual(Path(".hermes"), definitions["hermes"].project_root)
-            for provider_id in ("openclaw", "hermes"):
-                destinations = {str(item.destination) for item in definitions[provider_id].artifacts}
-                for capability in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet"):
+            for provider_id in ("openclaw", "hermes", "agentskills"):
+                destinations = [str(item.destination) for item in definitions[provider_id].artifacts]
+                for suffix in ("scripts/mlx-agent", "scripts/mlx-agent-mcp", "src/mlx_agent/cli.py"):
+                    self.assertEqual(["skills/.mlx-agent/" + suffix], [p for p in destinations if p.endswith(suffix)])
+                for capability in ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task"):
                     with self.subTest(provider=provider_id, capability=capability):
                         self.assertIn("skills/mlx-{0}/SKILL.md".format(capability), destinations)
-                        self.assertIn("skills/mlx-{0}/scripts/mlx-agent".format(capability), destinations)
-                        self.assertIn("skills/mlx-{0}/src/mlx_agent/cli.py".format(capability), destinations)
 
     def test_openclaw_and_hermes_reject_roots_outside_their_native_skill_locations(self):
         cases = (
@@ -239,7 +251,7 @@ class ProviderRegistryTests(unittest.TestCase):
                 manifest["providers"] = {provider_id: manifest["providers"][provider_id]}
                 manifest["providers"][provider_id]["artifacts"] = [
                     {"source": "SKILL.md", "destination": "skills/mlx-scout/SKILL.md"},
-                    {"source": "mlx-agent", "destination": "skills/mlx-scout/scripts/mlx-agent"},
+                    {"source": "mlx-agent", "destination": "skills/.mlx-agent/scripts/mlx-agent"},
                 ]
                 manifest["providers"][provider_id][key] = template
                 path = root / "plugin.json"

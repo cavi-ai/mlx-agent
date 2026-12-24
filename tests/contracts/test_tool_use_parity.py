@@ -122,50 +122,27 @@ class ToolUseGeneratedParityTests(unittest.TestCase):
             root = Path(directory)
             generator.generate(generator.SUPPORTED_PROVIDERS, root)
             canonical_adoption = (ROOT / "src" / "mlx_agent" / "adoption.py").read_bytes()
-            runtime_packages = ("codex", "agy")
-            for provider in ("opencode", "gemini", "pi", "agentskills"):
+            for provider in ("codex", "agy", "opencode", "gemini", "pi", "agentskills"):
                 with self.subTest(provider=provider):
                     self.assertEqual([], [
                         path for path in inventory_paths(root / "providers" / provider)
                         if path.parts[-2:] == ("mlx_agent", "cli.py")
                     ])
-            for provider in runtime_packages:
-                surface = root / "providers" / provider
-                cli_paths = [
-                    path
-                    for path in inventory_paths(surface)
-                    if path.parts[-2:] == ("mlx_agent", "cli.py")
-                ]
-                self.assertEqual([Path("src/mlx_agent/cli.py")], cli_paths, provider)
-                for cli_path in cli_paths:
-                    src_index = cli_path.parts.index("src")
-                    bundle_root = surface.joinpath(*cli_path.parts[:src_index])
-                    with self.subTest(provider=provider, bundle=str(bundle_root)):
-                        adoption = bundle_root / "src" / "mlx_agent" / "adoption.py"
-                        self.assertEqual(canonical_adoption, adoption.read_bytes())
-                        self.assertIn("tool-use", adoption.read_text(encoding="utf-8"))
-                        completed = subprocess.run(
-                            [
-                                sys.executable,
-                                "-c",
-                                (
-                                    "from mlx_agent.cli import build_parser; "
-                                    "value = build_parser().parse_args("
-                                    "['adopt', 'start', '--state', 'state.json', "
-                                    "'--role', 'tool-use']); "
-                                    "assert value.roles == ['tool-use']"
-                                ),
-                            ],
-                            cwd=str(bundle_root),
-                            env=dict(
-                                os.environ,
-                                PYTHONPATH=str(bundle_root / "src"),
-                            ),
-                            text=True,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                        )
-                        self.assertEqual(0, completed.returncode, completed.stderr)
+            for provider in ("codex", "agy"):
+                with self.subTest(provider=provider):
+                    bundle = root / provider
+                    generator.package(provider, bundle)
+                    self.assertEqual(canonical_adoption, (bundle / "src/mlx_agent/adoption.py").read_bytes())
+                    state = root / f"{provider}.json"
+                    environment = dict(os.environ, MLX_AGENT_FIXTURE=str(ROOT / "tests/fixtures/scout_responses.json"))
+                    environment.pop("PYTHONPATH", None)
+                    completed = subprocess.run(
+                        [sys.executable, str(bundle / "scripts/mlx-agent"), "adopt", "start",
+                         "--state", str(state), "--role", "tool-use", "--fast", "--no-network", "--json"],
+                        cwd=root, env=environment, text=True, capture_output=True,
+                    )
+                    self.assertEqual(0, completed.returncode, completed.stderr or completed.stdout)
+                    self.assertEqual(["tool-use"], json.loads(state.read_text())["request"]["roles"])
 
     def test_drift_checker_detects_stale_tool_use_artifact(self):
         generator = load_generator()

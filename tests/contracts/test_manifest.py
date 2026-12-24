@@ -90,7 +90,7 @@ class ManifestTests(unittest.TestCase):
         )
         native_manifests = (
             ROOT / ".claude-plugin" / "plugin.json",
-            ROOT / "providers" / "codex" / ".codex-plugin" / "plugin.json",
+            ROOT / ".codex-plugin" / "plugin.json",
             ROOT / "providers" / "agy" / "plugin.json",
         )
         for path in native_manifests:

@@ -4,7 +4,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from mlx_agent import cli
+from mlx_agent import cli, intake_cli
 from mlx_agent.backends import BackendError
 from mlx_agent.intake_fetch import FetchError
 from mlx_agent.intake_source import IntakeSourceError
@@ -47,7 +47,7 @@ class IntakeCliTests(unittest.TestCase):
         dense = _runtime_features("qwen3", {"chat_template": "{{ enable_thinking }}"}, hits, registry, facts)
         self.assertEqual(dense["thinking"], "template_option")
         self.assertEqual(dense["shared_prefix"], "runtime_match")
-        rendered = cli._intake_resolve_human(dict(RESOLVED, mlx_lm_features=hybrid))
+        rendered = intake_cli._intake_resolve_human(dict(RESOLVED, mlx_lm_features=hybrid))
         self.assertIn("shared_prefix=incompatible_state", rendered)
 
     def test_local_destinations_refuse_unresolved_revisions(self):

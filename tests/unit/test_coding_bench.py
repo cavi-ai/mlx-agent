@@ -241,7 +241,7 @@ class CodingTransportTests(unittest.TestCase):
 class CodingCliTests(unittest.TestCase):
     def run_cli(self, *extra, sources=(FIRST, SECOND)):
         output = io.StringIO()
-        with redirect_stdout(output), patch("mlx_agent.cli._bench_runtime_client", return_value=ChatRuntime(Clock(), sources=sources)):
+        with redirect_stdout(output), patch("mlx_agent.bench_cli._bench_runtime_client", return_value=ChatRuntime(Clock(), sources=sources)):
             code = cli.main(["bench", "coding", "--repo", "org/model", "--json", *extra])
         return code, json.loads(output.getvalue())
 

@@ -6,17 +6,17 @@ metadata: { "openclaw": { "requires": { "bins": ["python3"] } } }
 
 # MLX Adopt
 
-Resolve `<skill-dir>` (`{baseDir}` in OpenClaw) as the absolute directory containing this SKILL.md. Never resolve the bundled executable from the shell working directory.
+Resolve `<runtime-root>` to the absolute path of `../.mlx-agent` relative to the directory containing this SKILL.md (`{baseDir}` in OpenClaw). Never resolve the bundled executable from the shell working directory.
 
 canonical capability ID: mlx-agent.adopt
 
 Use the durable adoption state owned by the structured CLI. Start with a user-visible state path and requested roles:
 
-`python3 <skill-dir>/scripts/mlx-agent adopt start --state <state-path> --role <role> --json`
+`python3 <runtime-root>/scripts/mlx-agent adopt start --state <state-path> --role <role> --json`
 
 If the state already exists or an earlier run was interrupted, continue it with:
 
-`python3 <skill-dir>/scripts/mlx-agent adopt resume --state <state-path> --json`
+`python3 <runtime-root>/scripts/mlx-agent adopt resume --state <state-path> --json`
 
 Report the CLI state and recommendations. Do not recreate adoption policy in this adapter. This operation must not download model weights or change configuration; any later download or mutation requires explicit user confirmation and the reviewed CLI preview.
 

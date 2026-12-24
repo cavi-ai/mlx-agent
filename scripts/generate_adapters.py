@@ -15,11 +15,20 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT / "src"))
+
+from mlx_agent.providers import ProviderRegistry
+
+
 SUPPORTED_PROVIDERS = ("claude", "codex", "agy", "opencode", "gemini", "pi", "agentskills")
+PACKAGE_PROVIDERS = ("agy", "codex")
 CAPABILITIES = ("scout", "adopt", "wire", "bench", "doctor", "watch", "fleet", "task")
 INVENTORY_NAME = ".mlx-agent-generated-files.json"
 INVENTORY_SCHEMA_VERSION = 3
 CODEX_MARKETPLACE = Path(".agents/plugins/marketplace.json")
+CODEX_MANIFEST = Path(".codex-plugin/plugin.json")
+CODEX_ROOT_FILES = {CODEX_MARKETPLACE, CODEX_MANIFEST}
 Content = Union[str, bytes]
 
 
@@ -315,26 +324,22 @@ Never download model weights automatically.
     ), capability)
 
 
-def _generic_skill_markdown(manifest: Mapping[str, object], capability: str, plugin_package: bool = False) -> str:
-    """Render a SKILL.md that runs a launcher it can resolve from its own location.
-
-    An AgentSkills skill is installed alone, so its runtime sits inside the skill
-    directory (``<skill-dir>``). Codex and Agy install the whole plugin, so one
-    runtime sits at the plugin root, two directories above the skill's folder
-    (``<plugin-root>``).
-    """
+def _generic_skill_markdown(manifest: Mapping[str, object], capability: str, plugin_package: bool = False,
+                            levels: str = "two") -> str:
+    """Resolve the shared launcher relative to the installed skill."""
 
     if plugin_package:
         root = "<plugin-root>"
         resolution = (
-            "Resolve `<plugin-root>` as the absolute directory two levels above the directory "
+            f"Resolve `<plugin-root>` as the absolute directory {levels} levels above the directory "
             "containing this SKILL.md; it holds `scripts/` and `src/`. Never resolve the "
             "bundled executable from the shell working directory."
         )
     else:
-        root = "<skill-dir>"
+        root = "<runtime-root>"
         resolution = (
-            "Resolve `<skill-dir>` (`{baseDir}` in OpenClaw) as the absolute directory containing this SKILL.md. "
+            "Resolve `<runtime-root>` to the absolute path of `../.mlx-agent` relative to the "
+            "directory containing this SKILL.md (`{baseDir}` in OpenClaw). "
             "Never resolve the bundled executable from the shell working directory."
         )
     content = _command_markdown(manifest, capability, root)
@@ -354,7 +359,7 @@ def _generic_skill_markdown(manifest: Mapping[str, object], capability: str, plu
 def _codex_skill_markdown(manifest: Mapping[str, object], capability: str) -> str:
     """Render a Codex skill rather than an unsupported custom slash command."""
 
-    content = _generic_skill_markdown(manifest, capability, plugin_package=True)
+    content = _generic_skill_markdown(manifest, capability, plugin_package=True, levels="four")
     invocation = "$mlx-agent:mlx-{0}".format(capability)
     marker = "\n# MLX {0}\n".format(capability.title())
     return content.replace(
@@ -759,7 +764,7 @@ def _codex_marketplace_metadata(manifest: Mapping[str, object]) -> str:
         "interface": {"displayName": "MLX Agent"},
         "plugins": [{
             "name": manifest["identity"],
-            "source": {"source": "local", "path": "./providers/codex"},
+            "source": {"source": "local", "path": "./"},
             "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
             "category": "Developer Tools",
         }],
@@ -784,7 +789,9 @@ def _codex_plugin_metadata(manifest: Mapping[str, object]) -> str:
         "repository": "https://github.com/cavi-ai/mlx-agent",
         "license": "MIT",
         "keywords": ["mlx", "apple-silicon", "local-llm", "agent-adapter"],
-        "skills": "./skills/",
+        "skills": "./providers/codex/skills/",
+        # Do not auto-load Claude's root .mcp.json in Codex.
+        "mcpServers": {},
         "interface": {
             "displayName": "MLX Agent",
             "shortDescription": "Discover, adopt, and wire local MLX models.",
@@ -856,19 +863,6 @@ def _production_bundle_sources(source_root: Optional[Path] = None) -> List[Path]
     if not files:
         raise ValueError("production runtime bundle has no declared files")
     return files
-
-
-def _runtime_bundle(destination: Path, source_root: Optional[Path] = None) -> Dict[Path, Content]:
-    root = Path(source_root) if source_root is not None else ROOT / "src" / "mlx_agent"
-    bundle = {
-        destination / "scripts" / "mlx-agent": (ROOT / "scripts" / "mlx-agent").read_text(encoding="utf-8"),
-        destination / "scripts" / "mlx-agent-mcp": (ROOT / "scripts" / "mlx-agent-mcp").read_text(encoding="utf-8"),
-    }
-    for requirements in ("requirements-lab.txt", "requirements-lab-inference.txt"):
-        bundle[destination / requirements] = (ROOT / requirements).read_bytes()
-    for source in _production_bundle_sources(root):
-        bundle[destination / "src" / "mlx_agent" / source.relative_to(root)] = source.read_bytes()
-    return bundle
 
 
 def _pi_provider_extension() -> str:
@@ -1013,7 +1007,7 @@ def _allowed_surface_paths(surface: Optional[Path]) -> set:
     if surface is None:
         return {
             Path(".claude-plugin/plugin.json"), Path(".claude-plugin/marketplace.json"),
-            CODEX_MARKETPLACE, Path(".mcp.json"),
+            *CODEX_ROOT_FILES, Path(".mcp.json"),
             Path("agents/mlx-advisor.md"), Path("scripts/mlx-adopt.workflow.mjs"),
             *(Path("commands/mlx-{0}.md".format(capability)) for capability in CAPABILITIES),
         }
@@ -1121,8 +1115,7 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
     if "codex" in selected:
         rendered[CODEX_MARKETPLACE] = _codex_marketplace_metadata(manifest)
         codex_root = Path("providers/codex")
-        rendered[codex_root / ".codex-plugin" / "plugin.json"] = _codex_plugin_metadata(manifest)
-        rendered.update(_runtime_bundle(codex_root))
+        rendered[CODEX_MANIFEST] = _codex_plugin_metadata(manifest)
         for capability in CAPABILITIES:
             skill_root = codex_root / "skills" / "mlx-{0}".format(capability)
             rendered[skill_root / "SKILL.md"] = _codex_skill_markdown(manifest, capability)
@@ -1130,7 +1123,6 @@ def _render(manifest: Mapping[str, object], provider_ids: Sequence[str]) -> Dict
         agy_root = Path("providers/agy")
         rendered[agy_root / "plugin.json"] = _agy_plugin_metadata(manifest)
         rendered[agy_root / "assets" / "logo.svg"] = _agy_logo_svg()
-        rendered.update(_runtime_bundle(agy_root))
         for capability in CAPABILITIES:
             skill_root = agy_root / "skills" / "mlx-{0}".format(capability)
             rendered[skill_root / "SKILL.md"] = _generic_skill_markdown(manifest, capability, plugin_package=True)
@@ -1416,9 +1408,9 @@ def _reconcile_inventory(root: Path, inventory: Path, rendered: Dict[Path, Conte
         # Codex and Claude share a single inventory. Only carry over entries
         # from the validated inventory, never from a walk of the working tree.
         if "claude" not in selected:
-            ignored = _allowed_surface_paths(None) - {CODEX_MARKETPLACE}
+            ignored = _allowed_surface_paths(None) - CODEX_ROOT_FILES
         if "codex" not in selected:
-            ignored.add(CODEX_MARKETPLACE)
+            ignored.update(CODEX_ROOT_FILES)
         desired.update(previous & ignored)
         rendered[inventory] = _inventory_content(None, desired)
     return previous - desired, desired | ignored
@@ -1447,6 +1439,24 @@ def generate(provider_ids: Iterable[str], output_root: Path, path_race_hook=None
     selected = tuple(provider_ids)
     rendered = _render(manifest, selected)
     _remove_stale_inventoried_files(root, rendered, selected)
+    return _write_files(root, rendered, path_race_hook)
+
+
+def package(provider: str, output_root: Path) -> List[Path]:
+    """Assemble a standalone native plugin using the installer's exact file mapping."""
+    if provider not in PACKAGE_PROVIDERS:
+        raise ValueError("unsupported native package: " + provider)
+    root = Path(output_root)
+    if root.is_symlink() or (root.exists() and (not root.is_dir() or any(root.iterdir()))):
+        raise ValueError("package output must be a new or empty directory")
+    definition = ProviderRegistry(ROOT / "plugin.json").definitions()[provider]
+    sources = {artifact.destination: artifact.source.relative_to(ROOT) for artifact in definition.artifacts}
+    if provider == "codex":
+        sources[CODEX_MARKETPLACE] = CODEX_MARKETPLACE
+    return _write_files(root, {path: _read_regular_no_follow(ROOT, sources[path]) for path in sorted(sources)})
+
+
+def _write_files(root: Path, rendered: Mapping[Path, Content], path_race_hook=None) -> List[Path]:
     written = []
     for relative_path, content in rendered.items():
         _assert_safe_generated_path(root, relative_path, _surface(relative_path))
@@ -1515,10 +1525,21 @@ def _check(provider_ids: Sequence[str], output_root: Path = ROOT, path_race_hook
 
 def main(argv: Sequence[str] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="fail if generated adapters drift")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="fail if generated adapters drift")
+    mode.add_argument("--package-dir", type=Path, help="assemble one Agy or Codex plugin in an empty directory")
     parser.add_argument("--provider", dest="providers", action="append", choices=SUPPORTED_PROVIDERS)
     arguments = parser.parse_args(argv)
     provider_ids = tuple(arguments.providers or SUPPORTED_PROVIDERS)
+    if arguments.package_dir is not None:
+        if len(provider_ids) != 1 or provider_ids[0] not in PACKAGE_PROVIDERS:
+            parser.error("--package-dir requires one --provider agy or --provider codex")
+        try:
+            package(provider_ids[0], arguments.package_dir)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print("packaged {0} in {1}".format(provider_ids[0], arguments.package_dir))
+        return 0
     if arguments.check:
         drift = _check(provider_ids)
         if drift:

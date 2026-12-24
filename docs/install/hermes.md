@@ -1,6 +1,6 @@
 # Hermes Agent
 
-Hermes loads each installed skill as `/mlx-scout`, `/mlx-adopt`, `/mlx-wire`, `/mlx-bench`, `/mlx-doctor`, `/mlx-watch`, `/mlx-fleet`, and `/mlx-task`. Every skill folder carries its own launcher and Python runtime.
+Hermes loads the skills as `/mlx-scout`, `/mlx-adopt`, `/mlx-wire`, `/mlx-bench`, `/mlx-doctor`, `/mlx-watch`, `/mlx-fleet`, and `/mlx-task`. They share the launcher and Python runtime in `skills/.mlx-agent/`.
 
 Use the receipt-owned installer; it never edits `config.yaml`:
 

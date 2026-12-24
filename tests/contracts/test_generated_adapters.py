@@ -29,8 +29,8 @@ class GeneratedAdapterTests(unittest.TestCase):
         generator = load_generator()
         with tempfile.TemporaryDirectory() as directory:
             output_root = Path(directory)
-            generator.generate(("agy",), output_root)
             package = output_root / "providers" / "agy"
+            generator.package("agy", package)
             manifest = json.loads((package / "plugin.json").read_text(encoding="utf-8"))
 
             self.assertEqual("mlx-agent", manifest["name"])
@@ -102,15 +102,17 @@ class GeneratedAdapterTests(unittest.TestCase):
                 self.assertLess(preview, confirmation, str(prompt))
                 self.assertLess(confirmation, apply, str(prompt))
 
-    def test_provider_and_every_installed_generic_skill_run_from_an_unrelated_working_directory(self):
+    def test_packaged_and_shared_launchers_run_from_an_unrelated_working_directory(self):
         generator = load_generator()
         fixture = ROOT / "tests" / "fixtures" / "scout_responses.json"
         with tempfile.TemporaryDirectory() as directory:
             output_root = Path(directory) / "package"
-            generator.generate(("claude", "codex", "agy", "agentskills"), output_root)
+            for provider in ("codex", "agy"):
+                generator.package(provider, output_root / provider)
             unrelated = Path(directory) / "unrelated"
             unrelated.mkdir()
             environment = dict(os.environ, MLX_AGENT_FIXTURE=str(fixture))
+            environment.pop("PYTHONPATH", None)
             config_root = Path(directory) / "config"
             project_root = Path(directory) / "project"
             project_root.mkdir()
@@ -118,6 +120,7 @@ class GeneratedAdapterTests(unittest.TestCase):
             installer = Installer(ProviderRegistry(ROOT / "plugin.json", home=home_root, config_root=config_root), project_root=project_root)
             plan = installer.plan("install", ["agentskills"], "user", project_root)
             installer.execute(plan, confirmed=plan.preview["preview_hash"])
+            shared = home_root / ".agents/skills/.mlx-agent/scripts/mlx-agent"
             executions = [
                 (
                     ROOT / "scripts" / "mlx-agent",
@@ -125,12 +128,12 @@ class GeneratedAdapterTests(unittest.TestCase):
                     "discover",
                 ),
                 (
-                    home_root / ".agents" / "skills" / "mlx-scout" / "scripts" / "mlx-agent",
+                    shared,
                     ["discover", "--limit", "1", "--json"],
                     "discover",
                 ),
                 (
-                    home_root / ".agents" / "skills" / "mlx-adopt" / "scripts" / "mlx-agent",
+                    shared,
                     [
                         "adopt", "start", "--state", str(unrelated / "adoption.json"),
                         "--shortlist-limit", "1", "--fast", "--no-network", "--json",
@@ -138,7 +141,7 @@ class GeneratedAdapterTests(unittest.TestCase):
                     "adopt-start",
                 ),
                 (
-                    home_root / ".agents" / "skills" / "mlx-wire" / "scripts" / "mlx-agent",
+                    shared,
                     [
                         "wire", "render", "mlx-community/Test-4bit", "--target", "mlx_lm",
                         "--path", str(unrelated / "mlx-lm.json"), "--json",
@@ -146,12 +149,12 @@ class GeneratedAdapterTests(unittest.TestCase):
                     "wire-render",
                 ),
                 (
-                    output_root / "providers" / "agy" / "scripts" / "mlx-agent",
+                    output_root / "agy" / "scripts" / "mlx-agent",
                     ["discover", "--limit", "1", "--json"],
                     "discover",
                 ),
                 (
-                    output_root / "providers" / "codex" / "scripts" / "mlx-agent",
+                    output_root / "codex" / "scripts" / "mlx-agent",
                     ["discover", "--limit", "1", "--json"],
                     "discover",
                 ),
@@ -169,10 +172,10 @@ class GeneratedAdapterTests(unittest.TestCase):
         fixture = ROOT / "tests" / "fixtures" / "scout_responses.json"
         with tempfile.TemporaryDirectory() as directory:
             output_root = Path(directory) / "package"
-            generator.generate(("codex", "agy"), output_root)
             unrelated = Path(directory) / "unrelated"
             unrelated.mkdir()
             environment = dict(os.environ, MLX_AGENT_FIXTURE=str(fixture))
+            environment.pop("PYTHONPATH", None)
             request = {
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -183,7 +186,8 @@ class GeneratedAdapterTests(unittest.TestCase):
                 },
             }
             for provider in ("codex", "agy"):
-                executable = output_root / "providers" / provider / "scripts" / "mlx-agent-mcp"
+                generator.package(provider, output_root / provider)
+                executable = output_root / provider / "scripts" / "mlx-agent-mcp"
                 result = subprocess.run(
                     [sys.executable, str(executable)], input=json.dumps(request) + "\n",
                     cwd=str(unrelated), env=environment, text=True,
@@ -215,6 +219,7 @@ class GeneratedAdapterTests(unittest.TestCase):
             for selected, other, path in (
                 ("codex", "claude", Path("commands/mlx-scout.md")),
                 ("claude", "codex", Path(".agents/plugins/marketplace.json")),
+                ("claude", "codex", Path(".codex-plugin/plugin.json")),
             ):
                 with self.subTest(provider=selected):
                     target = root / path
@@ -392,22 +397,18 @@ class GeneratedAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid generated inventory"):
                 generator.generate(("claude", "agentskills"), output_root)
 
-    def test_runtime_bundle_contract_is_recursive_and_copies_nested_resources(self):
+    def test_packaging_refuses_to_mix_a_plugin_with_existing_files(self):
         generator = load_generator()
         with tempfile.TemporaryDirectory() as directory:
-            source_root = Path(directory) / "mlx_agent"
-            (source_root / "resources" / "nested").mkdir(parents=True)
-            (source_root / "__init__.py").write_text("\n", encoding="utf-8")
-            (source_root / "resources" / "nested" / "fixture.txt").write_text("fixture\n", encoding="utf-8")
-            (source_root / "resources" / "nested" / "fixture.bin").write_bytes(b"\x00\xffresource")
-            (source_root / "__pycache__").mkdir()
-            (source_root / "__pycache__" / "ignored.pyc").write_bytes(b"ignored")
-            bundle = generator._runtime_bundle(Path("package"), source_root=source_root)
-            self.assertIn(Path("package/src/mlx_agent/resources/nested/fixture.txt"), bundle)
-            self.assertEqual(b"\x00\xffresource", bundle[Path("package/src/mlx_agent/resources/nested/fixture.bin")])
-            self.assertNotIn(Path("package/src/mlx_agent/__pycache__/ignored.pyc"), bundle)
+            root = Path(directory)
+            sentinel = root / "plugin.json"
+            sentinel.write_bytes(b"unrelated")
+            with self.assertRaisesRegex(ValueError, "empty directory"):
+                generator.package("agy", root)
+            self.assertEqual(b"unrelated", sentinel.read_bytes())
+            self.assertEqual([sentinel], list(root.iterdir()))
 
-    def test_check_detects_missing_nested_non_python_runtime_resource(self):
+    def test_check_rejects_reintroduced_runtime_copies(self):
         generator = load_generator()
         resource = ROOT / "src" / "mlx_agent" / "resources" / "adapter-runtime.json"
         self.assertTrue(resource.is_file())
@@ -416,14 +417,12 @@ class GeneratedAdapterTests(unittest.TestCase):
             providers = ("claude", "codex", "agy", "opencode", "agentskills")
             generator.generate(providers, output_root)
             relative = Path("src/mlx_agent/resources/adapter-runtime.json")
-            for package in ("codex", "agy"):
-                self.assertTrue((output_root / "providers" / package / relative).is_file(), package)
-            for capability in generator.CAPABILITIES:
-                self.assertFalse((output_root / "providers" / "agentskills" / "mlx-{0}".format(capability) / relative).exists())
-                self.assertFalse((output_root / "providers" / "codex" / "skills" / "mlx-{0}".format(capability) / relative).exists())
-            self.assertFalse((output_root / "providers" / "opencode" / relative).exists())
-            (output_root / "providers" / "codex" / relative).unlink()
-            self.assertIn(Path("providers/codex") / relative, generator._check(providers, output_root))
+            copies = [Path("providers") / package / relative for package in ("agy", "codex")]
+            for copy_path in copies:
+                target = output_root / copy_path
+                target.parent.mkdir(parents=True)
+                target.write_bytes(resource.read_bytes())
+            self.assertEqual(copies, generator._check(providers, output_root))
 
     def test_check_detects_uninventoried_stale_file_in_allowed_generated_surface(self):
         generator = load_generator()
@@ -456,20 +455,18 @@ class GeneratedAdapterTests(unittest.TestCase):
                 generator._check(("opencode",), output_root),
             )
 
-    def test_manifest_installs_the_root_runtime_into_each_portable_agentskills_skill(self):
+    def test_portable_skills_share_one_installation_per_host(self):
         generator = load_generator()
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
-        artifacts = manifest["providers"]["agentskills"]["artifacts"]
-        self.assertEqual(4 * len(generator.CAPABILITIES), len(artifacts))
-        for capability in generator.CAPABILITIES:
-            skill = "mlx-{0}".format(capability)
-            for source, destination in (
-                ("providers/agentskills/{0}/SKILL.md".format(skill), "skills/{0}/SKILL.md".format(skill)),
-                ("src/mlx_agent", "skills/{0}/src/mlx_agent".format(skill)),
-                ("scripts/mlx-agent", "skills/{0}/scripts/mlx-agent".format(skill)),
-                ("scripts/mlx-agent-mcp", "skills/{0}/scripts/mlx-agent-mcp".format(skill)),
-            ):
-                self.assertIn({"source": source, "destination": destination}, artifacts)
+        expected = [
+            {"source": f"providers/agentskills/mlx-{name}/SKILL.md", "destination": f"skills/mlx-{name}/SKILL.md"}
+            for name in generator.CAPABILITIES
+        ] + [
+            {"source": name, "destination": "skills/.mlx-agent/" + name}
+            for name in ("scripts/mlx-agent", "scripts/mlx-agent-mcp", "src/mlx_agent")
+        ]
+        for provider in ("openclaw", "hermes", "agentskills"):
+            self.assertCountEqual(expected, manifest["providers"][provider]["artifacts"], provider)
 
     def test_claude_installs_the_repository_root_and_no_generated_provider_copy(self):
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
@@ -503,7 +500,12 @@ class GeneratedAdapterTests(unittest.TestCase):
                 if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
             )
             for package in ("codex", "agy"):
-                runtime = providers / package / "src" / "mlx_agent"
+                self.assertFalse((providers / package / "src").exists())
+                self.assertFalse((providers / package / "scripts").exists())
+                packaged = output_root / package
+                generated = generator.package(package, packaged)
+                self.assertEqual(generated, sorted(generated))
+                runtime = packaged / "src" / "mlx_agent"
                 self.assertEqual(
                     source_files,
                     sorted(path.relative_to(runtime) for path in runtime.rglob("*") if path.is_file()),
@@ -511,7 +513,9 @@ class GeneratedAdapterTests(unittest.TestCase):
                 for relative in source_files:
                     self.assertEqual((ROOT / "src" / "mlx_agent" / relative).read_bytes(), (runtime / relative).read_bytes(), str(relative))
                 for launcher in ("mlx-agent", "mlx-agent-mcp"):
-                    self.assertEqual((ROOT / "scripts" / launcher).read_bytes(), (providers / package / "scripts" / launcher).read_bytes())
+                    self.assertEqual((ROOT / "scripts" / launcher).read_bytes(), (packaged / "scripts" / launcher).read_bytes())
+                for name in ("requirements-lab.txt", "requirements-lab-inference.txt"):
+                    self.assertEqual((ROOT / name).read_bytes(), (packaged / name).read_bytes())
             self.assertEqual([], sorted(providers.glob("*/skills/*/src")) + sorted(providers.glob("*/skills/*/scripts")))
             self.assertEqual([], sorted(providers.glob("agentskills/*/src")) + sorted(providers.glob("agentskills/*/scripts")))
             self.assertFalse((providers / "opencode" / "src").exists())
@@ -560,28 +564,29 @@ class GeneratedAdapterTests(unittest.TestCase):
                 self.assertFalse(copy_path.exists(), str(copy_path))
             self.assertEqual([], generator._check(("codex", "agentskills"), output_root))
 
-    def test_plugin_package_skills_resolve_the_single_runtime_two_levels_above_the_skill(self):
+    def test_plugin_package_skills_resolve_their_own_package_root(self):
         generator = load_generator()
         fixture = ROOT / "tests" / "fixtures" / "scout_responses.json"
         with tempfile.TemporaryDirectory() as directory:
             output_root = Path(directory)
-            generator.generate(("codex", "agy", "agentskills", "claude"), output_root)
-            for package in ("codex", "agy"):
+            generator.generate(("claude",), output_root)
+            for package, skill_dir, levels in (("codex", "providers/codex/skills", "four"), ("agy", "skills", "two")):
+                plugin_root = output_root / package
+                generator.package(package, plugin_root)
                 for capability in generator.CAPABILITIES:
-                    skill = output_root / "providers" / package / "skills" / "mlx-{0}".format(capability) / "SKILL.md"
+                    skill = plugin_root / skill_dir / "mlx-{0}".format(capability) / "SKILL.md"
                     content = skill.read_text(encoding="utf-8")
-                    self.assertIn("two levels above the directory containing this SKILL.md", content)
+                    self.assertIn(f"{levels} levels above the directory containing this SKILL.md", content)
                     self.assertIn("`python3 <plugin-root>/scripts/mlx-agent ", content)
                     self.assertNotIn("<skill-dir>", content)
-                    plugin_root = skill.parent.parent.parent
                     self.assertTrue((plugin_root / "scripts" / "mlx-agent").is_file())
-                scout = output_root / "providers" / package / "skills" / "mlx-scout" / "SKILL.md"
+                scout = plugin_root / skill_dir / "mlx-scout" / "SKILL.md"
                 packs = scout.read_text(encoding="utf-8")
                 for name in ("quantization.md", "model-families.md", "troubleshooting.md"):
                     self.assertIn("<plugin-root>/src/mlx_agent/resources/references/" + name, packs)
-                    self.assertTrue((scout.parent.parent.parent / "src" / "mlx_agent" / "resources" / "references" / name).is_file())
+                    self.assertTrue((plugin_root / "src" / "mlx_agent" / "resources" / "references" / name).is_file())
                 result = subprocess.run(
-                    [sys.executable, str(scout.parent.parent.parent / "scripts" / "mlx-agent"), "discover", "--limit", "1", "--json"],
+                    [sys.executable, str(plugin_root / "scripts" / "mlx-agent"), "discover", "--limit", "1", "--json"],
                     cwd=str(output_root), env=dict(os.environ, MLX_AGENT_FIXTURE=str(fixture)), text=True,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
@@ -643,8 +648,8 @@ class GeneratedAdapterTests(unittest.TestCase):
             for skill in generic_skills:
                 content = skill.read_text(encoding="utf-8")
                 self.assertNotIn("CLAUDE_", content)
-                self.assertIn("absolute directory containing this SKILL.md", content)
-                self.assertIn("<skill-dir>/scripts/mlx-agent", content)
+                self.assertIn("`../.mlx-agent` relative to the directory containing this SKILL.md", content)
+                self.assertIn("<runtime-root>/scripts/mlx-agent", content)
 
     def test_claude_adopt_workflow_only_delegates_to_durable_adoption_state(self):
         generator = load_generator()

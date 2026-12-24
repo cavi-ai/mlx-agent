@@ -17,9 +17,9 @@ that run models. Development validators require `requirements-dev.txt`.
 | `docs/mlx-agent/source/` | Documentation navigation and publishable pages |
 
 The legacy `skills/mlx-scout/scripts/scout.py` launcher wraps the shared core.
-Use `scripts/mlx-agent` for new CLI examples. Installed AgentSkills packages
-carry their own runtime; Codex and Agy packages share one runtime at their
-provider package root.
+Use `scripts/mlx-agent` for new CLI examples. All providers use `src/mlx_agent/`.
+OpenClaw, Hermes and AgentSkills share one runtime per installation under
+`skills/.mlx-agent/`. Codex and Agy use the runtime at the plugin root.
 
 ## Local checks
 
@@ -40,6 +40,10 @@ Repeat `--provider` to include more adapters. Add `--check` to report drift with
 writing files. Both commands leave unselected adapters alone, including the
 Claude and Codex files that share the root inventory. Omit `--provider` to check
 or regenerate all adapters.
+
+To assemble a standalone plugin from the installer's file list, run
+`python3 scripts/generate_adapters.py --provider agy --package-dir <empty-directory>`.
+Use `--provider codex` for a standalone Codex marketplace.
 
 Pull requests run the full Python 3.12 suite on Linux and native checks on
 Apple Silicon. If GitHub cannot allocate a macOS runner, rerun the failed job.

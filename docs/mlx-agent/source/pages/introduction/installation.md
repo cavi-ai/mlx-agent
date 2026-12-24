@@ -40,10 +40,13 @@ Restart Codex, then invoke `$mlx-agent:mlx-scout` and the other skills. Codex do
 
 ## Agy
 
+From the checkout, assemble a standalone package for Agy.
+
 ```bash
-git clone --depth 1 --branch v0.18.0 https://github.com/cavi-ai/mlx-agent.git
-agy plugin validate ./mlx-agent/providers/agy
-agy plugin install ./mlx-agent/providers/agy
+package="$(mktemp -d)"
+python3 scripts/generate_adapters.py --provider agy --package-dir "$package"
+agy plugin validate --strict "$package"
+agy plugin install "$package"
 ```
 
 Restart Agy, use `/skills` to confirm the package, then ask it to use `mlx-scout` or another packaged skill.
@@ -128,9 +131,8 @@ python3 scripts/mlx-agent install agentskills --scope user --dry-run --json
 python3 scripts/mlx-agent install agentskills --scope user --confirm --preview-hash <preview-hash> --json
 ```
 
-Restart the host and check its skill list. The installer copies a launcher and
-runtime into each installed skill so it can operate on its own. Generated skill
-definitions copied by hand from the repository do not include that runtime.
+Restart the host and check its skill list. The eight skills share one launcher
+and runtime under `skills/.mlx-agent/`. Keep that directory alongside the skills.
 Move unowned older `mlx-*` skill folders aside before the first managed install.
 
 ## Universal installer

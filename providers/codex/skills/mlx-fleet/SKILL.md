@@ -7,7 +7,7 @@ Use `$mlx-agent:mlx-fleet` to invoke this installed Codex skill explicitly. Code
 
 # MLX Fleet
 
-Resolve `<plugin-root>` as the absolute directory two levels above the directory containing this SKILL.md; it holds `scripts/` and `src/`. Never resolve the bundled executable from the shell working directory.
+Resolve `<plugin-root>` as the absolute directory four levels above the directory containing this SKILL.md; it holds `scripts/` and `src/`. Never resolve the bundled executable from the shell working directory.
 
 canonical capability ID: mlx-agent.fleet
 

@@ -22,14 +22,14 @@ class ReferencePackTests(unittest.TestCase):
     def test_packs_ship_once_per_package_that_installs_the_whole_plugin(self):
         generator = load_generator()
         with tempfile.TemporaryDirectory() as directory:
-            generated = generator.generate(("agentskills", "claude", "codex", "agy", "opencode"), Path(directory))
             bundled = {
                 path.relative_to(directory)
-                for path in generated
+                for provider in generator.PACKAGE_PROVIDERS
+                for path in generator.package(provider, Path(directory) / provider)
                 if "references" in path.parts and path.name in PACKS
             }
         expected = {
-            Path("providers", provider, "src/mlx_agent/resources/references", name)
+            Path(provider, "src/mlx_agent/resources/references", name)
             for provider in ("codex", "agy")
             for name in PACKS
         }
@@ -46,7 +46,7 @@ class ReferencePackTests(unittest.TestCase):
             self.assertIn("references/quantization.md", skill)
             self.assertIn("references/model-families.md", skill)
             self.assertIn("references/troubleshooting.md", skill)
-            self.assertIn("<skill-dir>/src/mlx_agent/resources/references/quantization.md", skill)
+            self.assertIn("<runtime-root>/src/mlx_agent/resources/references/quantization.md", skill)
 
 
 if __name__ == "__main__":

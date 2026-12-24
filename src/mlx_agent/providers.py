@@ -398,10 +398,7 @@ class ProviderRegistry:
             raise ValueError("provider openclaw.user_root must target the OpenClaw state directory")
         if project_root != Path("."):
             raise ValueError("provider openclaw.project_root must target the workspace root")
-        if not any(item.destination == Path("skills/mlx-scout/SKILL.md") for item in artifacts):
-            raise ValueError("provider openclaw must install native skills")
-        if not any(item.destination == Path("skills/mlx-scout/scripts/mlx-agent") for item in artifacts):
-            raise ValueError("provider openclaw must install each skill's bundled launcher")
+        self._validate_shared_skills("openclaw", artifacts)
 
     def _validate_hermes_layout(self, user_root, project_root, artifacts):
         """Keep Hermes's profile and project skill roots exact."""
@@ -409,10 +406,16 @@ class ProviderRegistry:
             raise ValueError("provider hermes.user_root must target the Hermes home directory")
         if project_root != Path(".hermes"):
             raise ValueError("provider hermes.project_root must target .hermes")
-        if not any(item.destination == Path("skills/mlx-scout/SKILL.md") for item in artifacts):
-            raise ValueError("provider hermes must install native skills")
-        if not any(item.destination == Path("skills/mlx-scout/scripts/mlx-agent") for item in artifacts):
-            raise ValueError("provider hermes must install each skill's bundled launcher")
+        self._validate_shared_skills("hermes", artifacts)
+
+    @staticmethod
+    def _validate_shared_skills(provider_id, artifacts):
+        destinations = {item.destination for item in artifacts}
+        if Path("skills/mlx-scout/SKILL.md") not in destinations:
+            raise ValueError(f"provider {provider_id} must install native skills")
+        runtime = Path("skills/.mlx-agent")
+        if not {runtime / "scripts/mlx-agent", runtime / "src/mlx_agent/cli.py"} <= destinations:
+            raise ValueError(f"provider {provider_id} must install the shared skill runtime")
 
     def _validate_gemini_layout(self, user_root, project_root, artifacts):
         """Keep Gemini CLI's extension roots and canonical runtime artifacts exact."""

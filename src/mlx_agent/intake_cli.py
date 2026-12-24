@@ -3,11 +3,7 @@
 import json
 
 from .contracts import ResultEnvelope
-
-
-def _emit_serve_result(result, as_json, human=None):
-    from .cli import _emit_serve_result as emit
-    return emit(result, as_json, human)
+from .envelopes import _emit_serve_result
 
 
 def _intake_resolve_human(payload):

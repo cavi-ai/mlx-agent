@@ -870,6 +870,7 @@ def _add_serve_chat_arguments(actions):
     chat = actions.add_parser("chat", help="send one prompt to a keyed loopback endpoint")
     chat.add_argument("--base-url", required=True, help="loopback origin of the served endpoint")
     chat.add_argument("--api-key-file", required=True, help="path to the private serving key")
+    chat.add_argument("--model", help="model name or route alias (default: default_model)")
     chat.add_argument("--prompt", required=True, help="user prompt to send")
     chat.add_argument("--json", action="store_true")
 

@@ -112,7 +112,7 @@ def _run_serve_key(arguments):
 
 
 def _run_serve_chat(arguments):
-    from .verification import OpenAICompatibleRuntimeClient, _generation_text
+    from .verification import OpenAICompatibleRuntimeClient
 
     operation = "serve-chat"
     prompt = arguments.prompt
@@ -128,14 +128,20 @@ def _run_serve_chat(arguments):
             operation, "chat_refused", str(error),
             "Use a loopback --base-url and an owned private --api-key-file."), arguments.json)
     try:
-        text, _hidden = _generation_text(client.complete(prompt))
-        if not text:
+        response = client.complete(prompt, model=arguments.model)
+        choices = response.get("choices") if isinstance(response, dict) else None
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        message = choice.get("message") if isinstance(choice, dict) else None
+        text = None
+        if isinstance(message, dict) and message.get("role", "assistant") == "assistant":
+            text = message.get("content")
+        if not isinstance(text, str) or not text:
             raise ValueError("The endpoint returned no completion.")
     except (OSError, TimeoutError, http.client.HTTPException, json.JSONDecodeError,
             UnicodeDecodeError, ValueError):
         return _emit_serve_result(ResultEnvelope.fail(
             operation, "chat_unavailable", "The keyed endpoint did not return a completion.",
-            "Check that the loopback endpoint is running and the key file matches."), arguments.json)
+            "Check the loopback endpoint, serving key file, and --model."), arguments.json)
     return _emit_serve_result(
         ResultEnvelope.ok(operation, {"completion": text}), arguments.json, human=text)
 

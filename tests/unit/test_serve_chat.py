@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from mlx_agent.cli import build_parser, main
+from mlx_agent.front_door import FrontDoorServer
 from mlx_agent.serving_access import create_access_key, read_access_key
 
 
@@ -97,6 +98,32 @@ class ServeChatTests(unittest.TestCase):
         self.assertEqual([], _ChatHandler.records)
         self.assertNotIn(self.key, output)
 
+    def test_chat_selects_a_named_model_through_the_keyed_front_door(self):
+        _, digest = read_access_key(self.key_path)
+        route = {
+            "repo": "example/Chat-9B",
+            "runtime": "mlx-lm",
+            "jit": True,
+            "api_key_sha256": digest,
+            "port": self.server.server_port,
+            "alive": True,
+            "argv_match": True,
+        }
+        front_door = FrontDoorServer(
+            ("127.0.0.1", 0), {"api_key_sha256": digest}, lambda: {"services": [route], "errors": []},
+        )
+        self.addCleanup(front_door.server_close)
+        threading.Thread(target=front_door.serve_forever, daemon=True).start()
+        self.addCleanup(front_door.shutdown)
+
+        code, output = self._run([
+            "serve", "chat", "--base-url", f"http://127.0.0.1:{front_door.server_port}",
+            "--api-key-file", str(self.key_path), "--model", "example/Chat-9B", "--prompt", "ping",
+        ])
+        self.assertEqual(0, code, output)
+        self.assertEqual("pong:ping\n", output)
+        self.assertEqual("example/Chat-9B", _ChatHandler.records[0]["body"]["model"])
+
     def test_chat_reports_an_invalid_completion_body_as_unavailable(self):
         _ChatHandler.response_body = b"not-json"
         code, output = self._run([
@@ -109,6 +136,24 @@ class ServeChatTests(unittest.TestCase):
         self.assertEqual(1, len(_ChatHandler.records))
         self.assertNotIn(self.key, output)
         self.assertNotIn("not-json", output)
+
+    def test_chat_reports_valid_json_with_an_invalid_completion_schema_as_unavailable(self):
+        invalid_responses = (
+            "unexpected plain text",
+            {"choices": {"message": {}}},
+            {"choices": 1},
+            {"choices": [{"message": {"content": {"text": "unexpected object"}}}]},
+            {"choices": [{"message": {"role": "user", "content": "unexpected role"}}]},
+        )
+        for response in invalid_responses:
+            with self.subTest(response=response):
+                _ChatHandler.response_body = json.dumps(response).encode("utf-8")
+                code, output = self._run([
+                    "serve", "chat", "--base-url", self.base_url, "--api-key-file", str(self.key_path),
+                    "--prompt", "ping", "--json",
+                ])
+                self.assertEqual(2, code, output)
+                self.assertEqual("chat_unavailable", json.loads(output)["error"]["code"])
 
     def test_full_parser_registers_serve_chat(self):
         parsed = build_parser().parse_args([

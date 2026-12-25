@@ -781,13 +781,13 @@ class OpenAICompatibleRuntimeClient:
             timeout=10.0,
         )
 
-    def complete(self, prompt, timeout=120.0):
+    def complete(self, prompt, timeout=120.0, *, model=None):
         """Send one user prompt and return the JSON chat completion."""
         return _http_json_request(
             "{0}/v1/chat/completions".format(self._base_url),
             "POST",
             payload={
-                "model": "default_model",
+                "model": "default_model" if model is None else model,
                 "messages": [{"role": "user", "content": prompt}],
             },
             timeout=timeout,

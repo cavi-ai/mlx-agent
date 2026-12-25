@@ -866,12 +866,21 @@ def _add_serve_discover_arguments(actions):
     discover.add_argument("--json", action="store_true")
 
 
+def _add_serve_chat_arguments(actions):
+    chat = actions.add_parser("chat", help="send one prompt to a keyed loopback endpoint")
+    chat.add_argument("--base-url", required=True, help="loopback origin of the served endpoint")
+    chat.add_argument("--api-key-file", required=True, help="path to the private serving key")
+    chat.add_argument("--prompt", required=True, help="user prompt to send")
+    chat.add_argument("--json", action="store_true")
+
+
 # These commands do not need launch options, runtime probes or the SSD MoE index.
 # Keep the full parser for help, unknown commands and callers inspecting the CLI.
 _SERVE_FOCUSED_PARSERS = {
     "key": _add_serve_key_arguments,
     "status": _add_serve_status_arguments,
     "discover": _add_serve_discover_arguments,
+    "chat": _add_serve_chat_arguments,
 }
 
 
@@ -1017,6 +1026,7 @@ def _add_serve_arguments(parser, selected=None):
         action.add_argument("--receipts-dir", default=None)
         action.add_argument("--json", action="store_true")
     _add_serve_discover_arguments(actions)
+    _add_serve_chat_arguments(actions)
     from .ssd_moe_cli import add_inspect_ssd_moe_subcommand
     add_inspect_ssd_moe_subcommand(actions)
 

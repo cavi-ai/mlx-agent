@@ -797,6 +797,12 @@ with `store` (the default) are kept in gateway memory, the most recent 64, and
 
 ### Strata model budgets
 
+On Apple silicon, install [Strata Terminal 0.2.42](https://github.com/Niko1221/Strata/releases/tag/v0.2.42)
+and run `strata update --want-engine` to install the signed Metal engine. The
+Strata worker uses the bundled Control and Metal engine build 0.1.94. It prepares
+a temporary pack from the local GGUF shards when the model loads. With MTP
+selected, it also packs the local draft-head weights.
+
 For a prepared Strata GGUF profile, add `--memory-budget-gb` to its JIT preview
 and confirmation. The estimated total includes dense weights, expert storage,
 context and runtime working memory. Choose `--strata-decoding plain` (the default),

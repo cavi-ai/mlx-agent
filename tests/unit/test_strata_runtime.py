@@ -1,5 +1,7 @@
 import json
 import os
+import selectors
+import signal
 import sys
 import struct
 import subprocess
@@ -63,6 +65,24 @@ class StrataProfileTests(unittest.TestCase):
         with self.assertRaises(strata.StrataError) as error:
             strata.memory_estimate(strata.read_model(self.root), 8, 8192)
         self.assertEqual(error.exception.code, "strata_memory_unknown")
+
+    def test_metal_engine_receives_reviewed_arena_and_local_shard(self):
+        self.tensor_model()
+        model = strata.read_model(self.root)
+        runtime = {"root": str(self.root), "engine": str(self.root / "strata"), "metal": True}
+        config = strata.frontend_config(model, runtime, expert_memory_gb=8, decoding="lookup")
+        self.assertEqual(config["env"]["STRATA_METAL_STREAM"], "1")
+        self.assertEqual(config["env"]["STRATA_METAL_ARENA_GB"], "8")
+        self.assertEqual(config["args"][config["args"].index("--ple-gguf") + 1], model["ple_gguf"])
+        self.assertEqual(config["args"][config["args"].index("--prefill") + 1], "auto")
+        self.assertEqual(config["args"][config["args"].index("--spec") + 1], "2")
+        self.assertEqual(config["args"][config["args"].index("--suffix-draft") + 1], "1")
+        self.assertNotIn("--expert-memory", config["args"])
+        self.assertNotIn("--mtp", config["args"])
+
+        resident = strata.frontend_config(model, runtime)
+        self.assertEqual(resident["env"]["STRATA_METAL_STREAM"], "0")
+        self.assertNotIn("STRATA_METAL_ARENA_GB", resident["env"])
 
     def test_eager_admission_refuses_unknown_and_insufficient_memory_before_spawn(self):
         self.tensor_model()
@@ -178,6 +198,97 @@ class StrataProfileTests(unittest.TestCase):
         with self.assertRaises(strata.StrataError) as error:
             strata.installed_runtime(self.root)
         self.assertEqual(error.exception.code, "strata_not_installed")
+
+    def terminal_installation(self):
+        runtime = self.root / "terminal"
+        engine = self.root / "component/strata"
+        for path in (runtime / "bin/strata", runtime / "python/bin/python3", runtime / "serve/server.py", runtime / "strata.py",
+                     runtime / "tools/iq_pack.py", runtime / "tools/mtp_pack.py", engine,
+                     engine.with_name("engine-component.json")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture")
+            path.chmod(0o700)
+        (runtime / "VERSION").write_text("0.1.94\n")
+        component = {"ok": True, "usable": True, "engine": {"exe": str(engine), "platform": "macos-arm64",
+                                                            "version": "0.1.94", "backend": "metal", "signed": True}}
+        return runtime, engine, component
+
+    def test_terminal_runtime_requires_signed_metal_and_binds_control_source(self):
+        runtime, engine, component = self.terminal_installation()
+        with patch.object(strata.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps(component)
+            first = strata.installed_runtime(runtime)
+            self.assertEqual(first["engine"], str(engine))
+            self.assertIn("--full", run.call_args.args[0])
+            self.assertEqual(run.call_args.args[0][0], str(runtime / "python/bin/python3"))
+            (runtime / "serve/server.py").write_text("changed")
+            self.assertNotEqual(first["fingerprint"], strata.installed_runtime(runtime)["fingerprint"])
+
+            component["engine"]["signed"] = False
+            run.return_value.stdout = json.dumps(component)
+            with self.assertRaises(strata.StrataError) as error:
+                strata.installed_runtime(runtime)
+            self.assertEqual(error.exception.code, "strata_not_installed")
+
+    def test_changed_terminal_launcher_is_rejected_before_the_component_probe(self):
+        self.valid_model()
+        runtime, engine, component = self.terminal_installation()
+        with patch.dict(os.environ, {"MLX_AGENT_STRATA_ROOT": str(runtime)}), patch.object(strata.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps(component)
+            plan = plan_start(None, "strata", load_recipes(), path=str(self.root), jit=True)
+            argv = plan["worker_argv"]
+            self.assertEqual(argv[argv.index("--reviewed-metal-engine") + 1], str(engine))
+            argv[argv.index("{worker_port}")] = "0"
+            (runtime / "bin/strata").write_text("changed")
+            run.reset_mock()
+            with patch.object(sys, "argv", argv[1:]), self.assertRaises(strata.StrataError) as error:
+                strata.main()
+            self.assertEqual(error.exception.code, "preview_stale")
+            run.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "Strata worker shutdown uses POSIX signals")
+    def test_terminating_metal_worker_reaps_packer_and_removes_partial_pack(self):
+        self.valid_model()
+        runtime, _, component = self.terminal_installation()
+        python = runtime / "python/bin/python3"
+        python.unlink()
+        python.symlink_to(sys.executable)
+        (runtime / "bin/strata").write_text('#!/bin/sh\nexec "$STRATA_PYTHON" "$(dirname "$0")/../strata.py" "$@"\n')
+        (runtime / "strata.py").write_text(f"print({json.dumps(component)!r})\n")
+        (runtime / "tools/iq_pack.py").write_text(
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "pack = Path(sys.argv[sys.argv.index('--out') + 1])\n"
+            "pack.mkdir()\n"
+            "(pack / 'partial').touch()\n"
+            "print(json.dumps([os.getpid(), str(pack)]), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        temp = self.root / "worker-tmp"
+        temp.mkdir()
+        with patch.dict(os.environ, {"MLX_AGENT_STRATA_ROOT": str(runtime)}):
+            plan = plan_start(None, "strata", load_recipes(), path=str(self.root), jit=True)
+        argv = ["0" if value == "{worker_port}" else value for value in plan["worker_argv"]]
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              env={**os.environ, "TMPDIR": str(temp)}, start_new_session=True) as worker:
+            try:
+                with selectors.DefaultSelector() as ready:
+                    ready.register(worker.stdout, selectors.EVENT_READ)
+                    self.assertTrue(ready.select(10), "Metal worker never started packing")
+                packer_pid, pack = json.loads(worker.stdout.readline())
+                self.assertTrue((Path(pack) / "partial").is_file())
+                worker.terminate()
+                _, error = worker.communicate(timeout=5)
+                self.assertEqual(list(temp.iterdir()), [], error)
+                self.assertEqual(worker.returncode, 128 + signal.SIGTERM, error)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(packer_pid, 0)
+            finally:
+                if worker.poll() is None or list(temp.iterdir()):
+                    try:
+                        os.killpg(worker.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def test_source_change_changes_runtime_fingerprint(self):
         for folder in ("engine/strata_mlx", "http/serve", "http/tools"):
@@ -365,8 +476,19 @@ worker.close()
         with self.assertRaises(strata.StrataError):
             strata.installed_runtime(runtime)
 
-    def installed(self):
-        runtime = self.root / "runtime"
+    def test_unrelated_strata_on_path_preserves_the_cached_runtime(self):
+        runtime = self.installed(self.root / ".cache/mlx-agent/strata")
+        executable = self.root / "bin/strata"
+        executable.parent.mkdir()
+        executable.write_text("#!/bin/sh\nexit 1\n")
+        executable.chmod(0o700)
+        with patch.dict(os.environ, {"HOME": str(self.root), "PATH": str(executable.parent)}):
+            del os.environ["MLX_AGENT_STRATA_ROOT"]
+            self.assertEqual(strata.installed_runtime()["root"], str(runtime))
+
+    def installed(self, runtime=None):
+        if runtime is None:
+            runtime = self.root / "runtime"
         for folder in ("engine/strata_mlx", "engine/.venv/bin", "http/serve", "http/tools"):
             (runtime / folder).mkdir(parents=True, exist_ok=True)
         for source in ("engine/strata_mlx/serve.py", "http/serve/server.py", "http/tools/strata_tokenizer.py"):

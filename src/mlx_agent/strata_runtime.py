@@ -11,9 +11,11 @@ import re
 import runpy
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 ENGINE_REVISION = "94817fd011fb90d49a66d68c802a8d80bfe2d859"
@@ -79,16 +81,38 @@ def source_digest(root):
     return digest.hexdigest()
 
 
-def _metal_runtime(root):
+def _metal_fingerprint(root, exe):
+    if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
+        raise ValueError("The verified Strata Metal executable is unavailable.")
+    manifest = exe.with_name("engine-component.json")
+    digest = hashlib.sha256()
+    digest.update(str(exe).encode())
+    digest.update(manifest.read_bytes())
+    sources = [root / "bin/strata", root / "strata.py", root / "VERSION"]
+    for name in ("serve", "strata_control", "tools", "third_party"):
+        sources.extend((root / name).rglob("*.py"))
+    for path in sorted(sources):
+        digest.update(str(path.relative_to(root)).encode() + b"\0")
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _metal_runtime(root, expected_fingerprint, reviewed_engine):
     python = root / "python/bin/python3"
-    launcher = root / "bin/strata"
+    if expected_fingerprint is not None:
+        try:
+            matches = reviewed_engine is not None and _metal_fingerprint(root, Path(reviewed_engine)) == expected_fingerprint
+        except (OSError, ValueError):
+            matches = False
+        if not matches:
+            raise StrataError("preview_stale", "The Strata runtime changed after the serving preview.")
     if ((root / "VERSION").read_text().strip() != _METAL_BUILD
-            or not os.access(python, os.X_OK) or not os.access(launcher, os.X_OK)
-            or not all((root / name).is_file() for name in ("serve/server.py", "tools/iq_pack.py", "tools/mtp_pack.py"))):
+            or not os.access(python, os.X_OK) or not os.access(root / "bin/strata", os.X_OK)
+            or not all((root / name).is_file() for name in ("strata.py", "serve/server.py", "tools/iq_pack.py", "tools/mtp_pack.py"))):
         raise ValueError("Strata Terminal must provide Control build " + _METAL_BUILD + ".")
     result = subprocess.run(
-        [str(launcher), "components", "engine", "--full", "--output", "json"],
-        env={**os.environ, "STRATA_PYTHON": str(python), "STRATA_NO_ACQUIRE": "1"},
+        [str(python), "-E", "-s", "-B", str(root / "strata.py"), "components", "engine", "--full", "--output", "json"],
+        env={**os.environ, "STRATA_NO_ACQUIRE": "1"},
         stdin=subprocess.DEVNULL, capture_output=True, check=True, text=True, timeout=20,
     )
     report = json.loads(result.stdout)
@@ -99,31 +123,29 @@ def _metal_runtime(root):
             or engine.get("backend") != "metal"):
         raise ValueError("Install the signed Strata Metal engine build " + _METAL_BUILD + ".")
     exe = Path(engine["exe"])
-    if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
-        raise ValueError("The verified Strata Metal executable is unavailable.")
-    manifest = exe.with_name("engine-component.json")
-    digest = hashlib.sha256()
-    digest.update(str(exe).encode())
-    digest.update(manifest.read_bytes())
-    sources = [launcher, root / "strata.py", root / "VERSION"]
-    for name in ("serve", "strata_control", "tools", "third_party"):
-        sources.extend((root / name).rglob("*.py"))
-    for path in sorted(sources):
-        digest.update(str(path.relative_to(root)).encode() + b"\0")
-        digest.update(path.read_bytes())
     return {"root": str(root), "python": str(python), "engine": str(exe),
-            "fingerprint": digest.hexdigest(), "metal": True}
+            "fingerprint": _metal_fingerprint(root, exe), "metal": True}
 
 
-def installed_runtime(root=None):
+def _terminal_root():
+    for executable in (shutil.which("strata"), Path.home() / ".local/bin/strata"):
+        if not executable or not Path(executable).is_file():
+            continue
+        launcher = Path(executable).resolve()
+        root = launcher.parent.parent
+        if (launcher == root / "bin/strata" and (root / "VERSION").is_file()
+                and (root / "strata.py").is_file() and (root / "python/bin/python3").is_file()):
+            return root
+    return None
+
+
+def installed_runtime(root=None, *, expected_fingerprint=None, reviewed_engine=None):
     try:
         if root is None and "MLX_AGENT_STRATA_ROOT" not in os.environ:
-            launcher = shutil.which("strata") or Path.home() / ".local/bin/strata"
-            if Path(launcher).is_file():
-                root = Path(launcher).resolve().parent.parent
+            root = _terminal_root()
         root = Path(root).absolute() if root is not None else runtime_root()
         if (root / "VERSION").is_file():
-            return _metal_runtime(root)
+            return _metal_runtime(root, expected_fingerprint, reviewed_engine)
         marker = _json(root / INSTALL_MARKER)
         python = root / "engine/.venv/bin/python"
         engine = root / "strata-mlx"
@@ -438,6 +460,19 @@ def _prepare_metal_model(source, runtime, model, config, directory):
         args[args.index("--mtp") + 1] = str(draft_runtime)
 
 
+def _metal_startup_signals(stack):
+    stopping = False
+
+    def terminate(signum, _frame):
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    stack.callback(signal.signal, signal.SIGTERM, previous)
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
@@ -453,8 +488,10 @@ def main():
     parser.add_argument("--context-tokens", type=int, default=131072)
     parser.add_argument("--expected-model-fingerprint", required=True)
     parser.add_argument("--expected-runtime-fingerprint", required=True)
+    parser.add_argument("--reviewed-metal-engine")
     args = parser.parse_args()
-    runtime = installed_runtime(args.runtime_root)
+    runtime = installed_runtime(args.runtime_root, expected_fingerprint=args.expected_runtime_fingerprint,
+                                reviewed_engine=args.reviewed_metal_engine)
     model = read_model(args.model)
     if model["fingerprint"] != args.expected_model_fingerprint or runtime["fingerprint"] != args.expected_runtime_fingerprint:
         raise StrataError("preview_stale", "The model assets or Strata runtime changed after the serving preview.")
@@ -468,7 +505,11 @@ def main():
     else:
         source /= "http"
     sys.path[:0] = [str(source), str(source / "tools")]
-    with tempfile.TemporaryDirectory(prefix="mlx-agent-strata-") as directory:
+    with ExitStack() as startup:
+        if runtime.get("metal"):
+            # The frontend replaces this handler when it takes over shutdown.
+            _metal_startup_signals(startup)
+        directory = startup.enter_context(tempfile.TemporaryDirectory(prefix="mlx-agent-strata-"))
         location = Path(directory) / "server.json"
         if runtime.get("metal"):
             _prepare_metal_model(source, runtime, model, config, Path(directory))
@@ -518,6 +559,8 @@ def plan_contribution(local_path, has_path, adapter_path, strata_speculation, st
             "--decoding", decoding, "--context-tokens", str(context),
             "--expected-model-fingerprint", model["fingerprint"],
             "--expected-runtime-fingerprint", runtime["fingerprint"]]
+    if runtime.get("metal"):
+        argv += ["--reviewed-metal-engine", runtime["engine"]]
     if strata_expert_memory_gb is not None:
         argv += ["--expert-memory-gb", str(strata_expert_memory_gb)]
     if allocation is not None:

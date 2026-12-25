@@ -20,6 +20,7 @@ from contextlib import redirect_stderr, redirect_stdout
 
 from . import __version__
 from .command_args import CommandArgumentError, parse_command_arguments
+from .wiring import redact_secrets
 
 
 MAX_ARGUMENT_BYTES = 4096
@@ -221,10 +222,13 @@ def _run_process(command, cancelled, timeout, env):
             process.stderr.close()
 
 
-def _process_error(stdout, stderr, message, error):
+def _os_error_reason(error):
     # Report the OS reason without including filenames or command arguments.
-    reason = os.strerror(error.errno) if error.errno is not None else type(error).__name__
-    return _execution_result(1, stdout, stderr, f"{message}: {reason}.")
+    return os.strerror(error.errno) if error.errno is not None else type(error).__name__
+
+
+def _process_error(stdout, stderr, message, error):
+    return _execution_result(1, stdout, stderr, f"{message}: {_os_error_reason(error)}.")
 
 
 def _execute_cli(argv, cancelled):
@@ -394,6 +398,21 @@ def _requests():
                 yield request, None
 
 
+def _unexpected_error_message(error):
+    fallback = "Could not complete the MLX-agent command."
+    try:
+        if isinstance(error, OSError):
+            message = _os_error_reason(error)
+        elif isinstance(error, subprocess.SubprocessError):
+            message = type(error).__name__
+        else:
+            message = redact_secrets(str(error))
+        return message[:2000] or fallback
+    except Exception:
+        # Formatting a failure must never stop the tool worker.
+        return fallback
+
+
 def main():
     reply_lock = threading.Lock()
     output = select.poll()
@@ -415,9 +434,10 @@ def main():
             try:
                 response = handle_request(request, execute=lambda argv: _execute_cli(
                     argv, lambda: cancelled.is_set() or bool(output.poll(0))))
-            except Exception:
+            except Exception as error:
+                message = _unexpected_error_message(error)
                 response = {"jsonrpc": "2.0", "id": request["id"],
-                            "error": {"code": -32603, "message": "Could not complete the MLX-agent command."}}
+                            "error": {"code": -32603, "message": message}}
             if not cancelled.is_set() and not output.poll(0):
                 send(response, cancelled)
         except OSError:

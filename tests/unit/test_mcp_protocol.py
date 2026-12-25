@@ -2,6 +2,8 @@ import errno
 import io
 import json
 import os
+import subprocess
+import sys
 import types
 import unittest
 from unittest.mock import patch
@@ -102,6 +104,57 @@ class McpProtocolTests(unittest.TestCase):
         self.assertEqual({"jsonrpc": "2.0", "id": 2, "result": {}}, responses[3])
         self.assertEqual(-32600, responses[4]["error"]["code"])
         self.assertEqual(5, len(responses))
+
+    def test_unexpected_handler_failure_returns_a_redacted_cause(self):
+        frames = (
+            b'{"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "mlx_agent_execute",'
+            b' "arguments": {"capability": "task", "arguments": "capabilities --json"}}}\n'
+        )
+        output = io.StringIO()
+        with patch.object(mcp_server, "handle_request", side_effect=RuntimeError("boom token=bare-secret")), \
+                patch.object(mcp_server.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(frames))), \
+                patch.object(mcp_server.sys, "stdout", output):
+            self.assertEqual(0, mcp_server.main())
+        response = json.loads(output.getvalue().splitlines()[0])
+        self.assertEqual(21, response["id"])
+        self.assertEqual(-32603, response["error"]["code"])
+        self.assertIn("boom", response["error"]["message"])
+        self.assertNotIn("bare-secret", response["error"]["message"])
+        self.assertIn("<redacted>", response["error"]["message"])
+
+        long_output = io.StringIO()
+        with patch.object(mcp_server, "handle_request", side_effect=RuntimeError("x" * 2500)), \
+                patch.object(mcp_server.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(frames))), \
+                patch.object(mcp_server.sys, "stdout", long_output):
+            self.assertEqual(0, mcp_server.main())
+        long_response = json.loads(long_output.getvalue().splitlines()[0])
+        self.assertEqual(-32603, long_response["error"]["code"])
+        self.assertEqual(2000, len(long_response["error"]["message"]))
+
+    def test_unexpected_tool_errors_return_safe_messages(self):
+        class UnprintableError(Exception):
+            def __str__(self):
+                raise ValueError("could not format exception")
+
+        frame = json.dumps({"jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                            "params": {"name": mcp_server.CAPABILITIES_TOOL_NAME}}).encode() + b"\n"
+        fallback = "Could not complete the MLX-agent command."
+        depth = sys.getrecursionlimit()
+        cases = (
+            (UnprintableError(), fallback),
+            (RuntimeError("[" * depth + "0" + "]" * depth), fallback),
+            (PermissionError(errno.EACCES, "Permission denied", "/private/executable"), os.strerror(errno.EACCES)),
+            (subprocess.TimeoutExpired(["mlx-agent", "/private/model"], 3), "TimeoutExpired"),
+        )
+        for cause, expected in cases:
+            with self.subTest(cause=type(cause).__name__):
+                output = io.StringIO()
+                with patch.object(mcp_server, "_execute_cli", side_effect=cause), \
+                        patch.object(mcp_server.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(frame))), \
+                        patch.object(mcp_server.sys, "stdout", output):
+                    self.assertEqual(0, mcp_server.main())
+                self.assertEqual({"jsonrpc": "2.0", "id": 21, "error": {"code": -32603, "message": expected}},
+                                 json.loads(output.getvalue()))
 
     def test_unsupported_task_flag_returns_the_grammar_correction(self):
         error = _call({"capability": "task", "arguments": "capabilities --unsupported"})["error"]

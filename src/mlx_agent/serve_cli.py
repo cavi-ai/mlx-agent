@@ -1,5 +1,6 @@
 """Serve command runners. Argparse stays in cli.py."""
 
+import http.client
 import json
 import os
 import sys
@@ -110,9 +111,46 @@ def _run_serve_key(arguments):
     return _emit_serve_result(result, arguments.json)
 
 
+def _run_serve_chat(arguments):
+    from .verification import OpenAICompatibleRuntimeClient
+
+    operation = "serve-chat"
+    prompt = arguments.prompt
+    if not isinstance(prompt, str) or not prompt.strip():
+        return _emit_serve_result(ResultEnvelope.fail(
+            operation, "invalid_prompt", "The prompt must be non-empty text.",
+            "Pass --prompt with the text to send."), arguments.json)
+    try:
+        client = OpenAICompatibleRuntimeClient(
+            "mlx-agent", arguments.base_url, api_key_file=arguments.api_key_file)
+    except ValueError as error:
+        return _emit_serve_result(ResultEnvelope.fail(
+            operation, "chat_refused", str(error),
+            "Use a loopback --base-url and an owned private --api-key-file."), arguments.json)
+    try:
+        response = client.complete(prompt, model=arguments.model)
+        choices = response.get("choices") if isinstance(response, dict) else None
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        message = choice.get("message") if isinstance(choice, dict) else None
+        text = None
+        if isinstance(message, dict) and message.get("role", "assistant") == "assistant":
+            text = message.get("content")
+        if not isinstance(text, str) or not text:
+            raise ValueError("The endpoint returned no completion.")
+    except (OSError, TimeoutError, http.client.HTTPException, json.JSONDecodeError,
+            UnicodeDecodeError, ValueError):
+        return _emit_serve_result(ResultEnvelope.fail(
+            operation, "chat_unavailable", "The keyed endpoint did not return a completion.",
+            "Check the loopback endpoint, serving key file, and --model."), arguments.json)
+    return _emit_serve_result(
+        ResultEnvelope.ok(operation, {"completion": text}), arguments.json, human=text)
+
+
 def _run_serve(arguments):
     if arguments.serve_command == "key":
         return _run_serve_key(arguments)
+    if arguments.serve_command == "chat":
+        return _run_serve_chat(arguments)
     if arguments.serve_command == "tailnet":
         return _run_tailnet(arguments)
     if arguments.serve_command == "inspect-ssd-moe":

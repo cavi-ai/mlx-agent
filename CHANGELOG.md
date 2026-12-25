@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Send one prompt to a keyed loopback endpoint with `serve chat --base-url --api-key-file --prompt`.
 - Report runtime eligibility for shared prefixes, vision caching, and M5 prefill before serving.
 - Pair conversions with scanned models after validating completion and output weights.
 - Report instruction cohorts, cache observations and admission time for protected benchmarks. Compare verified answers and aligned model predictions on the mixed-wording `facts` suite.

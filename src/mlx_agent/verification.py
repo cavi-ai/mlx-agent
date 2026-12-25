@@ -754,6 +754,7 @@ class OpenAICompatibleRuntimeClient:
         self._http_get = http_get or _http_json_get
         self._http_post = http_post or _http_json_post
         self._stream = _http_event_stream
+        self._api_key = None
         if api_key_file is not None:
             from functools import partial
             from .serving_access import read_access_key
@@ -761,6 +762,7 @@ class OpenAICompatibleRuntimeClient:
                 key, _ = read_access_key(api_key_file)
             except (ValueError, OSError):
                 raise ValueError("Use an owned private serving key file.") from None
+            self._api_key = key
             self._http_get = partial(_http_json_get, api_key=key)
             self._http_post = partial(_http_json_post, api_key=key)
             self._stream = partial(_http_event_stream, api_key=key)
@@ -777,6 +779,20 @@ class OpenAICompatibleRuntimeClient:
                 "max_tokens": max_tokens,
             },
             timeout=10.0,
+        )
+
+    def complete(self, prompt, timeout=120.0, *, model=None):
+        """Send one user prompt and return the JSON chat completion."""
+        return _http_json_request(
+            "{0}/v1/chat/completions".format(self._base_url),
+            "POST",
+            payload={
+                "model": "default_model" if model is None else model,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=timeout,
+            max_response_bytes=INVENTORY_RESPONSE_MAX_BYTES,
+            api_key=self._api_key,
         )
 
     def probe_tool_use(self, model):

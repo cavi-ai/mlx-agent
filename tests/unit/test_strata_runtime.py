@@ -64,6 +64,24 @@ class StrataProfileTests(unittest.TestCase):
             strata.memory_estimate(strata.read_model(self.root), 8, 8192)
         self.assertEqual(error.exception.code, "strata_memory_unknown")
 
+    def test_metal_engine_receives_reviewed_arena_and_local_shard(self):
+        self.tensor_model()
+        model = strata.read_model(self.root)
+        runtime = {"root": str(self.root), "engine": str(self.root / "strata"), "metal": True}
+        config = strata.frontend_config(model, runtime, expert_memory_gb=8, decoding="lookup")
+        self.assertEqual(config["env"]["STRATA_METAL_STREAM"], "1")
+        self.assertEqual(config["env"]["STRATA_METAL_ARENA_GB"], "8")
+        self.assertEqual(config["args"][config["args"].index("--ple-gguf") + 1], model["ple_gguf"])
+        self.assertEqual(config["args"][config["args"].index("--prefill") + 1], "auto")
+        self.assertEqual(config["args"][config["args"].index("--spec") + 1], "2")
+        self.assertEqual(config["args"][config["args"].index("--suffix-draft") + 1], "1")
+        self.assertNotIn("--expert-memory", config["args"])
+        self.assertNotIn("--mtp", config["args"])
+
+        resident = strata.frontend_config(model, runtime)
+        self.assertEqual(resident["env"]["STRATA_METAL_STREAM"], "0")
+        self.assertNotIn("STRATA_METAL_ARENA_GB", resident["env"])
+
     def test_eager_admission_refuses_unknown_and_insufficient_memory_before_spawn(self):
         self.tensor_model()
         self.installed()
@@ -178,6 +196,33 @@ class StrataProfileTests(unittest.TestCase):
         with self.assertRaises(strata.StrataError) as error:
             strata.installed_runtime(self.root)
         self.assertEqual(error.exception.code, "strata_not_installed")
+
+    def test_terminal_runtime_requires_signed_metal_and_binds_control_source(self):
+        runtime = self.root / "terminal"
+        engine = self.root / "component/strata"
+        server = runtime / "serve/server.py"
+        for path in (runtime / "bin/strata", runtime / "python/bin/python3", server, runtime / "strata.py",
+                     runtime / "tools/iq_pack.py", runtime / "tools/mtp_pack.py", engine,
+                     engine.with_name("engine-component.json")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture")
+            path.chmod(0o700)
+        (runtime / "VERSION").write_text("0.1.94\n")
+        component = {"ok": True, "usable": True, "engine": {"exe": str(engine), "platform": "macos-arm64",
+                                                            "version": "0.1.94", "backend": "metal", "signed": True}}
+        with patch.object(strata.subprocess, "run") as run:
+            run.return_value.stdout = json.dumps(component)
+            first = strata.installed_runtime(runtime)
+            self.assertEqual(first["engine"], str(engine))
+            self.assertIn("--full", run.call_args.args[0])
+            server.write_text("changed")
+            self.assertNotEqual(first["fingerprint"], strata.installed_runtime(runtime)["fingerprint"])
+
+            component["engine"]["signed"] = False
+            run.return_value.stdout = json.dumps(component)
+            with self.assertRaises(strata.StrataError) as error:
+                strata.installed_runtime(runtime)
+            self.assertEqual(error.exception.code, "strata_not_installed")
 
     def test_source_change_changes_runtime_fingerprint(self):
         for folder in ("engine/strata_mlx", "http/serve", "http/tools"):

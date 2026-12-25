@@ -18,7 +18,7 @@
       "adapter_argv": null,
       "default_port": 8084,
       "readiness": "http://127.0.0.1:{port}/v1/models",
-      "install_hint": "make install-strata in mlx-workbench"
+      "install_hint": "Install Strata Terminal and its signed Metal engine."
     },
     "splash": {
       "executable": "splash",

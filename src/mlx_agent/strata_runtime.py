@@ -1,4 +1,4 @@
-"""Pinned, optional Strata-MLX serving for explicitly prepared local GGUF profiles."""
+"""Optional Strata serving for explicitly prepared local GGUF profiles."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import os
 import re
 import runpy
 import shlex
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +19,7 @@ from pathlib import Path
 ENGINE_REVISION = "94817fd011fb90d49a66d68c802a8d80bfe2d859"
 HTTP_REVISION = "296b59d2f73c8f04a805df29c2fa97655adace78"
 _PREVIOUS_REVISIONS = ("ac0523f51c9935805904de889747d2b4ce011516", "a0116b2782a5b82622358c04a06496485d12b2d6")
+_METAL_BUILD = "0.1.94"
 MODEL_MARKER = "strata-model.json"
 INSTALL_MARKER = "installed.json"
 _FIRST = re.compile(r"Qwen3\.8-Flash-Next-GSQ-RCO-(Q2_0|IQ3_S)-00001-of-00002\.gguf")
@@ -33,7 +36,7 @@ class StrataError(RuntimeError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
-        self.remediation = "Install the optional Strata runtime and prepare a supported local GGUF profile; existing MLX models are unchanged."
+        self.remediation = "Install Strata Terminal and its Metal engine, then select a prepared local GGUF profile."
 
 
 def runtime_root():
@@ -76,9 +79,51 @@ def source_digest(root):
     return digest.hexdigest()
 
 
+def _metal_runtime(root):
+    python = root / "python/bin/python3"
+    launcher = root / "bin/strata"
+    if ((root / "VERSION").read_text().strip() != _METAL_BUILD
+            or not os.access(python, os.X_OK) or not os.access(launcher, os.X_OK)
+            or not all((root / name).is_file() for name in ("serve/server.py", "tools/iq_pack.py", "tools/mtp_pack.py"))):
+        raise ValueError("Strata Terminal must provide Control build " + _METAL_BUILD + ".")
+    result = subprocess.run(
+        [str(launcher), "components", "engine", "--full", "--output", "json"],
+        env={**os.environ, "STRATA_PYTHON": str(python), "STRATA_NO_ACQUIRE": "1"},
+        stdin=subprocess.DEVNULL, capture_output=True, check=True, text=True, timeout=20,
+    )
+    report = json.loads(result.stdout)
+    engine = report.get("engine") if isinstance(report, dict) else None
+    if (not isinstance(engine, dict) or report.get("ok") is not True or report.get("usable") is not True
+            or engine.get("signed") is not True
+            or engine.get("version") != _METAL_BUILD or engine.get("platform") != "macos-arm64"
+            or engine.get("backend") != "metal"):
+        raise ValueError("Install the signed Strata Metal engine build " + _METAL_BUILD + ".")
+    exe = Path(engine["exe"])
+    if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
+        raise ValueError("The verified Strata Metal executable is unavailable.")
+    manifest = exe.with_name("engine-component.json")
+    digest = hashlib.sha256()
+    digest.update(str(exe).encode())
+    digest.update(manifest.read_bytes())
+    sources = [launcher, root / "strata.py", root / "VERSION"]
+    for name in ("serve", "strata_control", "tools", "third_party"):
+        sources.extend((root / name).rglob("*.py"))
+    for path in sorted(sources):
+        digest.update(str(path.relative_to(root)).encode() + b"\0")
+        digest.update(path.read_bytes())
+    return {"root": str(root), "python": str(python), "engine": str(exe),
+            "fingerprint": digest.hexdigest(), "metal": True}
+
+
 def installed_runtime(root=None):
-    root = Path(root) if root is not None else runtime_root()
     try:
+        if root is None and "MLX_AGENT_STRATA_ROOT" not in os.environ:
+            launcher = shutil.which("strata") or Path.home() / ".local/bin/strata"
+            if Path(launcher).is_file():
+                root = Path(launcher).resolve().parent.parent
+        root = Path(root).absolute() if root is not None else runtime_root()
+        if (root / "VERSION").is_file():
+            return _metal_runtime(root)
         marker = _json(root / INSTALL_MARKER)
         python = root / "engine/.venv/bin/python"
         engine = root / "strata-mlx"
@@ -92,7 +137,9 @@ def installed_runtime(root=None):
         return {"root": str(root.absolute()), "python": str(python.absolute()), "engine": str(engine.absolute()),
                 "fingerprint": marker["source_sha256"], "engine_revision": marker["engine_revision"],
                 "http_revision": marker["http_revision"]}
-    except (OSError, ValueError, TypeError) as error:
+    except subprocess.SubprocessError as error:
+        raise StrataError("strata_not_installed", "Could not verify the installed Strata Metal engine.") from error
+    except (OSError, ValueError, TypeError, KeyError) as error:
         raise StrataError("strata_not_installed", str(error)) from error
 
 
@@ -220,7 +267,8 @@ def read_model(path):
         # sizes, and reserve the pinned engine's 5 GB working allowance plus
         # its 30 KB/token float16 cache allowance at the configured capacity.
         memory_estimate = math.ceil(first.stat().st_size * 1.2 + mtp_bytes + 5e9 + 131072 * 30000)
-        return {"root": str(root), "gguf": str(first), "tokenizer": str(tokenizer), "mtp": str(mtp) if mtp else None,
+        return {"root": str(root), "gguf": str(first), "ple_gguf": str(second),
+                "tokenizer": str(tokenizer), "mtp": str(mtp) if mtp else None,
                 "quantization": "GSQ-RCO " + _FIRST.fullmatch(first.name).group(1),
                 "mtp_bytes": mtp_bytes,
                 "mtp_parameter_bytes": mtp_parameter_bytes,
@@ -342,16 +390,52 @@ def frontend_config(model, runtime, speculation=False, expert_memory_gb=None, co
         expert_memory_gb = memory_allocation(model, memory_budget_gb, context_tokens, speculation)["expert_memory_gb"]
     else:
         memory_estimate(model, expert_memory_gb, context_tokens, speculation)
-    args = ["--native", model["gguf"], "--dtype", "float16", "--spec", "4" if speculation else "1",
+    metal = runtime.get("metal")
+    args = ["--native", model["gguf"]]
+    if not metal:
+        args += ["--dtype", "float16"]
+    # The Metal native pack requires a window of at least two even with no draft head.
+    window = 4 if speculation else (2 if metal else 1)
+    args += ["--spec", str(window),
             "--suffix-draft", "1" if mode == "lookup" else "0", "--max-context", str(context_tokens)]
-    if expert_memory_gb is not None:
+    if not metal and expert_memory_gb is not None:
         args += ["--expert-memory", str(expert_memory_gb)]
-    args += ["--conversation-cache-mib", "0", "--keep-awake", "0", "--wired", "off"]
+    args += ["--conversation-cache-mib", "0"]
+    args += (["--ple-gguf", model["ple_gguf"], "--prefill", "auto"] if metal
+             else ["--keep-awake", "0", "--wired", "off"])
     if speculation and model["mtp"]:
         args += ["--mtp", model["mtp"]]
-    return {"exe": runtime["engine"], "args": args, "cwd": runtime["root"], "tokenizer": model["tokenizer"],
+    config = {"exe": runtime["engine"], "args": args, "cwd": runtime["root"], "tokenizer": model["tokenizer"],
             "model_name": model["root"], "host": "127.0.0.1", "open_browser": False, "prevent_sleep": False,
             "sampling": {"temperature": 0.0}, "engine_silence_s": 900}
+    if metal:
+        engine_env = {"STRATA_METAL_WIRE_ARENA": "0", "STRATA_METAL_KEEPALIVE_MS": "0",
+                      "STRATA_METAL_CONTIG": "0", "STRATA_METAL_F16": "1",
+                      "STRATA_METAL_STREAM": "0" if expert_memory_gb is None else "1"}
+        if expert_memory_gb is not None:
+            engine_env["STRATA_METAL_ARENA_GB"] = str(expert_memory_gb)
+        config.update(backend="metal", env=engine_env, drafting="manual", draft_costs=False)
+    return config
+
+
+def _prepare_metal_model(source, runtime, model, config, directory):
+    python = [runtime["python"], "-E", "-s", "-B"]
+    tools = source / "tools"
+    env = {**os.environ, "STRATA_EXIT_WITH_PARENT": "1"}
+    pack = directory / "pack"
+    subprocess.run([*python, str(tools / "iq_pack.py"), "--gguf", model["gguf"],
+                    "--out", str(pack), "--skip-experts"], env=env, stdin=subprocess.DEVNULL,
+                   check=True, timeout=180)
+    args = config["args"]
+    args += ["--pack", str(pack)]
+    if "--mtp" in args:
+        # The Metal engine expects the packed GGUF next to its draft runtime directory.
+        draft_runtime = directory / "draft"
+        draft_runtime.mkdir()
+        subprocess.run([*python, str(tools / "mtp_pack.py"), "--src", model["mtp"],
+                        "--out", str(directory / "mtp-q2_0.gguf")], env=env, stdin=subprocess.DEVNULL,
+                       check=True, timeout=600)
+        args[args.index("--mtp") + 1] = str(draft_runtime)
 
 
 def main():
@@ -378,14 +462,22 @@ def main():
     # The only config reaching the frontend is constructed here; model files cannot supply code or commands.
     config = frontend_config(model, runtime, args.speculation == "on" if args.decoding is None else False,
                              args.expert_memory_gb, args.context_tokens, args.memory_budget_gb, args.decoding)
-    source = Path(runtime["root"]) / "http"
+    source = Path(runtime["root"])
+    if runtime.get("metal"):
+        os.environ["STRATA_NO_ACQUIRE"] = "1"
+    else:
+        source /= "http"
     sys.path[:0] = [str(source), str(source / "tools")]
     with tempfile.TemporaryDirectory(prefix="mlx-agent-strata-") as directory:
         location = Path(directory) / "server.json"
+        if runtime.get("metal"):
+            _prepare_metal_model(source, runtime, model, config, Path(directory))
         location.write_text(json.dumps(config), encoding="utf-8")
         location.chmod(0o600)
         location.with_name("server.shared-settings.json").write_text(json.dumps({"max_tokens": args.max_tokens}), encoding="utf-8")
         sys.argv = ["strata-server", "--engine", "strata", "--config", str(location), "--host", "127.0.0.1", "--port", str(args.port)]
+        if runtime.get("metal"):
+            sys.argv.append("--offline")
         engine_log = Path(directory) / "engine.log"
         config["log"] = str(engine_log)
         location.write_text(json.dumps(config), encoding="utf-8")

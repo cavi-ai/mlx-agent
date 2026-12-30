@@ -1,7 +1,7 @@
 -r requirements-lab.txt
 accelerate==1.15.0
 diffusers==0.43.0
-peft==0.21.2
+peft==0.22.0
 protobuf==7.36.2
 safetensors==0.8.0
 sentencepiece==0.2.2

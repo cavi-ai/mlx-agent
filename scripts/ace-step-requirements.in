@@ -33,7 +33,7 @@ protobuf==6.33.5
 pyparsing==3.3.4
 python-dateutil==4.0.0
 pyyaml==6.0.3
-regex==2026.1.15
+regex==2026.12.23
 requests==2.34.2
 rich==14.3.1
 scipy==1.17.0

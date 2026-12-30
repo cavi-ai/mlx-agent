@@ -27,7 +27,7 @@ markupsafe==3.0.4
 matplotlib==3.10.8
 mpmath==1.3.0
 numpy==2.3.5
-packaging==26.0
+packaging==26.4
 pillow==13.0.0
 protobuf==6.33.5
 pyparsing==3.3.4

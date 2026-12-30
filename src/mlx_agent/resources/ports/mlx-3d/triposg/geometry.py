@@ -2,7 +2,6 @@
 
 import io
 import json
-import math
 import struct
 import time
 
@@ -61,49 +60,42 @@ def decimate(vertices, faces, max_faces, aggression=7):
     return points, triangles
 
 
-def _material_atlas(materials, faces):
-    """Bake independent triangle islands into a linear occlusion/roughness/metallic PNG."""
+LOOKUP = 256
+
+
+def _material_lookup(materials):
+    """Per-vertex UVs into a PNG that holds roughness along U (green) and metallic along V (blue), so vertices
+    stay shared; the mesh's one occlusion value fills red."""
     from PIL import Image
 
-    count = len(faces)
-    columns = math.isqrt(count - 1) + 1
-    rows = (count + columns - 1) // columns
-    width, height = columns * 8, rows * 8
-    if width > 8192 or height > 8192:
-        raise ValueError("Material atlas exceeds the 8192-pixel export bound; lower the face cap.")
-    atlas = np.zeros((height, width, 3), dtype=np.uint8)
-    tiles = atlas.reshape(rows, 8, columns, 8, 3).transpose(0, 2, 1, 3, 4)
-    yy, xx = np.mgrid[0:8, 0:8]
-    u, v = (xx - 1) / 5, (yy - 1) / 5
-    weights = np.stack((1 - u - v, u, v), axis=-1).clip(0)
-    weights /= weights.sum(axis=-1, keepdims=True)
-    for start in range(0, count, 4096):
-        end = min(start + 4096, count)
-        ids = np.arange(start, end)
-        baked = np.einsum("hwv,fvc->fhwc", weights, materials[faces[start:end]])
-        tiles[ids // columns, ids % columns] = np.rint(baked * 255).astype(np.uint8)
-    ids = np.arange(count)
-    origins = np.stack(((ids % columns) * 8, (ids // columns) * 8), axis=1)
-    corners = np.array([[1.5, 1.5], [6.5, 1.5], [1.5, 6.5]])
-    uv = ((origins[:, None, :] + corners) / [width, height]).astype("<f4").reshape(-1, 2)
+    occlusion = materials[:, 0]
+    if occlusion.min() != occlusion.max():
+        raise ValueError("Vertex occlusion must be one value for the whole mesh.")
+    levels = np.arange(LOOKUP, dtype=np.uint8)
+    lookup = np.empty((LOOKUP, LOOKUP, 3), dtype=np.uint8)
+    lookup[..., 0] = np.rint(occlusion[0] * 255)
+    lookup[..., 1] = levels[None, :]
+    lookup[..., 2] = levels[:, None]
+    # Texel centers hold exact levels, so linear filtering returns the interpolated vertex values.
+    uv = ((materials[:, 1:] * (LOOKUP - 1) + 0.5) / LOOKUP).astype("<f4")
     stream = io.BytesIO()
-    Image.fromarray(atlas, "RGB").save(stream, format="PNG")
+    Image.fromarray(lookup, "RGB").save(stream, format="PNG")
     return uv, stream.getvalue()
 
 
-def _apply_uv(vertices, faces, uv, colors=None, materials=None, *, per_corner=False):
+def _apply_uv(vertices, faces, uv, colors=None, materials=None):
     """Preserve indexed vertices when no per-face UV seam split is needed; split only vertices with differing UVs."""
     uv = np.ascontiguousarray(uv, dtype="<f4")
     if uv.ndim != 2 or uv.shape[1] != 2 or not np.isfinite(uv).all():
         raise ValueError("Texture coordinates must be finite two-dimensional UVs.")
-    if not per_corner and len(uv) == len(vertices) and len(uv) != faces.size:
+    if len(uv) == len(vertices) and len(uv) != faces.size:
         return vertices, faces, colors, materials, uv
     if len(uv) != faces.size:
-        if not per_corner and len(uv) == len(vertices):
+        if len(uv) == len(vertices):
             return vertices, faces, colors, materials, uv
         raise ValueError("Texture coordinates must have one UV per vertex or per face corner.")
     references = faces.ravel()
-    if not per_corner and len(uv) == len(vertices) and np.array_equal(references, np.arange(len(vertices), dtype="<u4")):
+    if len(uv) == len(vertices) and np.array_equal(references, np.arange(len(vertices), dtype="<u4")):
         return vertices, faces, colors, materials, uv
     normalized = np.where(uv == 0, 0.0, uv).astype("<f4")
     first_uv = np.zeros((len(vertices), 2), dtype="<f4")
@@ -161,14 +153,9 @@ def write_glb(path, vertices, faces, colors=None, materials=None, uv=None):
                              "per vertex.")
     image = None
     if materials is not None and uv is None:
-        uv, image = _material_atlas(materials, faces)
-        vertices, faces, colors, materials, uv = _apply_uv(
-            vertices, faces, uv, colors, materials, per_corner=True
-        )
+        uv, image = _material_lookup(materials)
     elif uv is not None:
-        vertices, faces, colors, materials, uv = _apply_uv(
-            vertices, faces, uv, colors, materials, per_corner=False
-        )
+        vertices, faces, colors, materials, uv = _apply_uv(vertices, faces, uv, colors, materials)
     positions, indices = vertices.tobytes(), faces.tobytes()
     binary = positions + indices
     document = _document(vertices, faces, len(positions), len(indices))

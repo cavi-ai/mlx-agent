@@ -429,14 +429,14 @@ class Trellis2NativeTests(unittest.TestCase):
             x, y = (coordinate * [pixels.shape[1], pixels.shape[0]]).astype(int)
             np.testing.assert_allclose(pixels[y, x] / 255, expected, atol=1/255)
 
-    def test_pbr_islands_duplicate_shared_vertices_without_changing_inputs(self):
+    def test_pbr_texture_keeps_shared_vertices_without_changing_inputs(self):
         import struct
         import numpy as np
         write_glb = importlib.import_module(SHELL + '.triposg.geometry').write_glb
         vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], dtype=np.float32)
         faces = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.uint32)
         colors = np.arange(12, dtype=np.float32).reshape(4, 3) / 12
-        material = np.ones((4, 3), dtype=np.float32) * 0.5
+        material = np.array([[1, 0.2, 0.9], [1, 0.4, 0.1], [1, 0.6, 0.5], [1, 0.8, 0.3]], dtype=np.float32)
         before = [v.copy() for v in (vertices, faces, colors, material)]
         with TemporaryDirectory() as folder:
             path = Path(folder) / 'two.glb'
@@ -444,16 +444,23 @@ class Trellis2NativeTests(unittest.TestCase):
             data = path.read_bytes()
         size = struct.unpack('<I', data[12:16])[0]
         doc, binary = json.loads(data[20:20 + size]), data[28 + size:]
-        attrs = doc['meshes'][0]['primitives'][0]['attributes']
-        def read(accessor_id, width):
+        primitive = doc['meshes'][0]['primitives'][0]
+        attrs = primitive['attributes']
+        def read(accessor_id, width, kind='<f4'):
             a = doc['accessors'][accessor_id]; v = doc['bufferViews'][a['bufferView']]
-            return np.frombuffer(binary[v['byteOffset']:v['byteOffset'] + v['byteLength']], dtype='<f4').reshape(-1, width)
-        np.testing.assert_array_equal(read(attrs['POSITION'], 3), vertices[faces.ravel()])
-        np.testing.assert_array_equal(read(attrs['COLOR_0'], 3), colors[faces.ravel()])
-        uv = read(attrs['TEXCOORD_0'], 2)
-        self.assertFalse(np.array_equal(uv[1], uv[3]))
+            return np.frombuffer(binary[v['byteOffset']:v['byteOffset'] + v['byteLength']], dtype=kind).reshape(-1, width)
+        np.testing.assert_array_equal(read(attrs['POSITION'], 3), vertices)
+        np.testing.assert_array_equal(read(primitive['indices'], 3, '<u4'), faces)
+        np.testing.assert_array_equal(read(attrs['COLOR_0'], 3), colors)
+        np.testing.assert_array_equal(read(attrs['COLOR_1'], 3), material)
+        self.assertEqual(len(read(attrs['TEXCOORD_0'], 2)), len(vertices))
         for current, original in zip((vertices, faces, colors, material), before):
             np.testing.assert_array_equal(current, original)
+        material[0, 0] = 0.5
+        with TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, 'occlusion must be one value'):
+                write_glb(Path(folder) / 'uneven.glb', vertices, faces, colors, material)
+            self.assertFalse((Path(folder) / 'uneven.glb').exists())
 
     def test_glb_carries_vertex_colors_as_a_float_color_attribute(self):
         import struct

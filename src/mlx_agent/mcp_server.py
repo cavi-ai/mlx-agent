@@ -29,6 +29,7 @@ MAX_REQUEST_BYTES = 65536
 MAX_PENDING_TOOLS = 8
 DISPATCH_GRACE_SECONDS = 0.005
 TOOL_TIMEOUT_SECONDS = 660
+LAB_SHUTDOWN_GRACE_SECONDS = 5
 TOOL_NAME = "mlx_agent_execute"
 CAPABILITIES_TOOL_NAME = "mlx_agent_capabilities"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
@@ -161,7 +162,7 @@ def _execution_result(exit_code, stdout, stderr, execution_error=None):
     }
 
 
-def _run_process(command, cancelled, timeout, env):
+def _run_process(command, cancelled, timeout, env, *, shutdown_grace=0):
     stdout, stderr = _BoundedWriter(), _BoundedWriter()
     if cancelled():
         return _execution_result(130, stdout, stderr, "MCP tool call cancelled.")
@@ -210,6 +211,13 @@ def _run_process(command, cancelled, timeout, env):
         return _process_error(stdout, stderr, "Could not read the MLX-agent command output", error)
     finally:
         try:
+            if shutdown_grace and process.returncode is None:
+                # Lab owns a separate engine group and needs time to reap it.
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.wait(timeout=shutdown_grace)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    pass
             if process.returncode is None:
                 # An unreaped direct child still owns this process group ID.
                 try:
@@ -247,7 +255,10 @@ def _execute_cli(argv, cancelled):
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (source, env.get("PYTHONPATH"))))
     if sys.pycache_prefix is not None:
         env["PYTHONPYCACHEPREFIX"] = sys.pycache_prefix
-    return _run_process([sys.executable, "-P", "-m", "mlx_agent", *argv], cancelled, TOOL_TIMEOUT_SECONDS, env)
+    return _run_process(
+        [sys.executable, "-P", "-m", "mlx_agent", *argv], cancelled, TOOL_TIMEOUT_SECONDS, env,
+        shutdown_grace=LAB_SHUTDOWN_GRACE_SECONDS if argv[:1] == ["lab"] else 0,
+    )
 
 
 def _capabilities_definition():

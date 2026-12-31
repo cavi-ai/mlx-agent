@@ -1,13 +1,17 @@
 """Exercise framing and recovery through the real stdio entry point."""
 
 import errno
+import importlib.util
 import json
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from tempfile import TemporaryDirectory
 import time
 import unittest
@@ -242,6 +246,63 @@ raise SystemExit(server.main())
             self.assertEqual(process.stdout.read(), b"")
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)
+
+    @unittest.skipUnless(
+        sys.version_info >= (3, 12) and importlib.util.find_spec("typer") and importlib.util.find_spec("pydantic"),
+        "Optional Python 3.12 Lab runtime is not installed.",
+    )
+    def test_cancelling_lab_worker_reaps_engine(self):
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve()
+            database = workspace / "lab.sqlite3"
+            env = dict(os.environ, HOME=str(workspace), XDG_STATE_HOME=str(workspace))
+            options = ["--database", str(database), "--artifacts", str(workspace / "artifacts")]
+            subprocess.run([sys.executable, str(ROOT / "scripts" / "mlx-agent"), "lab", *options, "db", "init", "--json"],
+                           env=env, check=True, capture_output=True, timeout=10)
+            with closing(sqlite3.connect(database)) as lock, subprocess.Popen(
+                [sys.executable, str(ROOT / "scripts" / "mlx-agent-mcp")],
+                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as process:
+                # Keep the real worker in the database until MCP has cancelled it.
+                lock.execute("BEGIN IMMEDIATE")
+                request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "mlx_agent_execute", "arguments": {"capability": "lab", "arguments": shlex.join(
+                        [*options, "worker", "run-once", "--worker-id", "review-check", "--json"])}}}
+
+                def children(pid, pattern):
+                    result = subprocess.run(["pgrep", "-P", str(pid), "-f", pattern],
+                                            capture_output=True, text=True, timeout=2)
+                    self.assertIn(result.returncode, (0, 1), result.stderr)
+                    return [int(line) for line in result.stdout.splitlines()]
+
+                process.stdin.write(json.dumps(request).encode() + b"\n")
+                process.stdin.flush()
+                engine_pids = []
+                try:
+                    deadline = time.monotonic() + 5
+                    while not engine_pids and time.monotonic() < deadline:
+                        cli_pids = children(process.pid, "mlx_agent lab ")
+                        if cli_pids:
+                            engine_pids = children(cli_pids[0], "video_lab[.]cli ")
+                        if not engine_pids:
+                            time.sleep(0.02)
+                    self.assertEqual(len(engine_pids), 1)
+                    process.stdin.write(cancel(1))
+                    process.stdin.close()
+                    self.assertEqual(process.wait(timeout=8), 0, process.stderr.read())
+                    self.assertEqual(process.stdout.read(), b"")
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(engine_pids[0], 0)
+                    engine_pids.clear()
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=8)
+                    for pid in engine_pids:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
 
     def test_cancelling_queued_tools_frees_slots_while_the_active_tool_runs(self):
         with TemporaryDirectory() as directory:

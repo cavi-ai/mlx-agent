@@ -256,7 +256,39 @@ class CommandArgumentGrammarTests(unittest.TestCase):
 
     def test_lab_passes_tokens_through_after_shell_checks(self):
         self.assertAccepted("lab", "experiment list --json", ["lab", "experiment", "list", "--json"])
+        self.assertAccepted("lab", "--help", ["lab", "--help"])
+        self.assertAccepted(
+            "lab",
+            "--database /abs/lab.db experiment list --json",
+            ["lab", "--database", "/abs/lab.db", "experiment", "list", "--json"],
+        )
+        self.assertAccepted("lab", "queue list --json", ["lab", "queue", "list", "--json"])
         self.assertRefused("lab", "experiment list ; id", "shell metacharacters are not allowed")
+
+    def test_lab_validates_operations_and_path_flags(self):
+        self.assertRefused("lab", "", "Lab requires an operation or --help")
+        self.assertRefused("lab", "unknown-op --json", "unsupported Lab operation: unknown-op")
+        self.assertRefused("lab", "--database ../escape.db experiment list", "--database must not traverse parent directories")
+        self.assertRefused("lab", "--artifacts=~/escape experiment list", "--artifacts must be a portable non-empty path")
+        self.assertRefused("lab", "--database /abs/lab.db experiment list --file 'a\\b'", "--file must be a portable non-empty path")
+        self.assertRefused("lab", "experiment show ../secret", "Lab argument must not traverse parent directories")
+        self.assertRefused("lab", "--unknown experiment list", "unsupported Lab option before operation: --unknown")
+
+    def test_lab_accepts_root_help_and_treats_reviewer_id_as_text(self):
+        self.assertAccepted(
+            "lab", "--database /abs/lab.db --artifacts=/abs/art --help",
+            ["lab", "--database", "/abs/lab.db", "--artifacts=/abs/art", "--help"],
+        )
+        for raw, reviewer in (
+            (r"--reviewer-id 'studio\alice'", ["--reviewer-id", r"studio\alice"]),
+            (r"--reviewer-id='studio\alice'", [r"--reviewer-id=studio\alice"]),
+        ):
+            with self.subTest(raw=raw):
+                self.assertAccepted(
+                    "lab", f"{raw} review show session-1 --json",
+                    ["lab", *reviewer, "review", "show", "session-1", "--json"],
+                )
+        self.assertRefused("lab", "--database ../escape.db --help", "--database must not traverse parent directories")
 
     def test_command_line_prints_argv_or_exits_with_the_refusal(self):
         output = io.StringIO()

@@ -545,13 +545,66 @@ def _parse_task(tokens):
     return argv + ["--json"]
 
 
+_LAB_OPERATIONS = frozenset({
+    "db", "experiment", "worker", "adapter", "feasibility", "review", "study",
+    "validation", "character", "character-benchmark", "dataset", "workspace",
+    "queue", "training-data",
+})
+_LAB_VALUE_OPTIONS = frozenset({"--database", "--artifacts", "--reviewer-id"})
+_LAB_PATH_FLAGS = frozenset({
+    "--database", "--artifacts", "--out", "--file", "--path", "--manifest",
+    "--config", "--source", "--dataset", "--dir", "--root", "--input",
+    "--output", "--checkpoint", "--weights",
+})
+
+
+def _parse_lab(tokens):
+    if not tokens:
+        raise CommandArgumentError("Lab requires an operation or --help")
+    operation = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if operation is None and token == "--help" and index == len(tokens) - 1:
+            return ["lab"] + tokens
+        if "=" in token and token.startswith("--"):
+            flag, value = token.split("=", 1)
+            if operation is None and flag not in _LAB_VALUE_OPTIONS:
+                raise CommandArgumentError("unsupported Lab option before operation: {0}".format(flag))
+            if flag in _LAB_PATH_FLAGS:
+                _path(value, flag)
+            elif flag not in _LAB_VALUE_OPTIONS and (value.startswith("~") or "\\" in value or ".." in Path(value).parts):
+                raise CommandArgumentError("Lab argument must not traverse parent directories")
+            index += 1
+            continue
+        if operation is None and token.startswith("-") and token not in _LAB_VALUE_OPTIONS:
+            raise CommandArgumentError("unsupported Lab option before operation: {0}".format(token))
+        if token in _LAB_PATH_FLAGS:
+            value = _value(tokens, index, token)
+            _path(value, token)
+            index += 2
+            continue
+        if token in _LAB_VALUE_OPTIONS:
+            _value(tokens, index, token)
+            index += 2
+            continue
+        if token.startswith("~") or "\\" in token or ".." in Path(token).parts:
+            raise CommandArgumentError("Lab argument must not traverse parent directories")
+        if operation is None and not token.startswith("-"):
+            operation = token
+        index += 1
+    if operation not in _LAB_OPERATIONS:
+        raise CommandArgumentError("unsupported Lab operation: {0}".format(operation or ""))
+    return ["lab"] + tokens
+
+
 def parse_command_arguments(capability, raw):
     """Return a validated argv list; this function never runs a process."""
     tokens = _tokens(raw)
     if capability == "task":
         return _parse_task(tokens)
     if capability == "lab":
-        return ["lab"] + tokens
+        return _parse_lab(tokens)
     if capability == "scout":
         return _parse_scout(tokens)
     if capability == "adopt":

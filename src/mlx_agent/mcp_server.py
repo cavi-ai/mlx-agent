@@ -276,8 +276,11 @@ def _capabilities_definition():
     }
 
 
-def _catalog_argument_error():
-    message = "Unexpected parameter. Call mlx_agent_capabilities with an empty arguments object {}."
+def _catalog_argument_error(argument_count):
+    message = (
+        f"{CAPABILITIES_TOOL_NAME} expects no parameters (received {argument_count}). "
+        "Pass an empty arguments object {}."
+    )
     return _execution_result(2, _BoundedWriter(), _BoundedWriter(), message)
 
 
@@ -325,7 +328,7 @@ def handle_request(request, core=None, execute=None):
                 if not isinstance(arguments, dict):
                     raise CommandArgumentError("arguments must be an object")
                 if arguments:
-                    result = _catalog_argument_error()
+                    result = _catalog_argument_error(len(arguments))
                 else:
                     result = _tool_result({"capability": "task", "arguments": "capabilities --json"},
                                           core=core, execute=execute)

@@ -39,3 +39,34 @@ class EmbedTests(unittest.TestCase):
             self.assertEqual(plan['backend'], 'mlx-embeddings')
             self.assertEqual(plan['count'], 1)
             self.assertEqual(resolve_model(model, manifests, registries, capture=False)[0], ['embedding'])
+
+    def test_convert_embed_cli_envelope_and_validation(self):
+        import io
+        from contextlib import redirect_stdout
+        from mlx_agent.cli import main
+
+        with tempfile.TemporaryDirectory() as directory:
+            req = Path(directory) / 'req.json'
+            req.write_text('{"input":["hello"]}')
+            buf = io.StringIO()
+            with (patch('mlx_agent.embed.plan_embed', return_value={'backend': 'mlx-embeddings', 'count': 1}) as planner,
+                  patch('mlx_agent.compute.admitted_run', return_value={
+                      'schema': 'embed/1', 'embeddings': [[1.0, 2.0]], 'dimensions': 2,
+                  }) as runner,
+                  redirect_stdout(buf)):
+                code = main(['convert', 'embed', '--path', directory, '--request', str(req), '--json'])
+            self.assertEqual(code, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload['operation'], 'convert-embed')
+            self.assertEqual(payload['data']['dimensions'], 2)
+            self.assertEqual(payload['data']['embeddings'], [[1.0, 2.0]])
+            planner.assert_called_once_with(directory, str(req))
+            runner.assert_called_once()
+
+            for extra in (['--timeout', '0'], []):
+                err_buf = io.StringIO()
+                missing = str(Path(directory) / 'missing.json')
+                with redirect_stdout(err_buf):
+                    bad_code = main(['convert', 'embed', '--path', directory, '--request', missing, *extra, '--json'])
+                self.assertEqual(bad_code, 2)
+                self.assertEqual(json.loads(err_buf.getvalue())['status'], 'error')

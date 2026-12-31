@@ -109,3 +109,62 @@ class SegmentationTests(unittest.TestCase):
                      {'image.weight', 'no_object_pointer_bogus'}):
             with self.subTest(keys=keys), self.assertRaises(ValueError):
                 module.validate_checkpoint_keys({'image.weight'}, keys)
+
+    def test_convert_segment_cli_envelope_and_validation(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from mlx_agent.cli import main
+
+        with TemporaryDirectory() as directory:
+            out_path = str(Path(directory) / 'mask.png')
+            buf = io.StringIO()
+            with (patch('mlx_agent.segment.plan_segment', return_value={'backend': 'sam2', 'out': out_path}) as planner,
+                  patch('mlx_agent.compute.admitted_run', return_value={'schema': 'segment/1', 'path': out_path}) as runner,
+                  redirect_stdout(buf)):
+                code = main([
+                    'convert', 'segment',
+                    '--path', directory,
+                    '--image', str(Path(directory) / 'in.png'),
+                    '--out', out_path,
+                    '--box', '[0, 0, 10, 10]',
+                    '--points', '[[2, 3]]',
+                    '--labels', '[1]',
+                    '--mask-threshold', '0.5',
+                    '--json',
+                ])
+            self.assertEqual(code, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload['operation'], 'convert-segment')
+            self.assertEqual(payload['data']['path'], out_path)
+            planner.assert_called_once()
+            self.assertEqual(planner.call_args.args[1], {
+                'box': [0, 0, 10, 10],
+                'points': [[2, 3]],
+                'labels': [1],
+                'mask_threshold': 0.5,
+            })
+            runner.assert_called_once()
+
+            for bad_args in (
+                ['--box', 'not-json'],
+                ['--box', '[10, 0, 5, 10]'],
+                ['--box', '[0, 0, 10, 10]', '--points', '[[1, 2]]', '--labels', '[]'],
+                ['--box', '[0, 0, 10, 10]', '--points', 'bad'],
+                ['--box', '[0, 0, 10, 10]', '--timeout', '0'],
+            ):
+                err_buf = io.StringIO()
+                with redirect_stdout(err_buf):
+                    bad_code = main([
+                        'convert', 'segment',
+                        '--path', directory,
+                        '--image', str(Path(directory) / 'in.png'),
+                        '--out', out_path,
+                        *bad_args,
+                        '--json',
+                    ])
+                self.assertEqual(bad_code, 2)
+                self.assertEqual(json.loads(err_buf.getvalue())['status'], 'error')

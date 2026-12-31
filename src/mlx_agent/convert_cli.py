@@ -12,11 +12,13 @@ def run_convert(arguments):
     from .convert import ConvertError, plan_convert, plan_gguf_convert, start_convert, status_convert
     from .decide import plan_decide, run_decide
     from .describe import plan_describe, run_describe
+    from .embed import plan_embed, run_embed
     from .generate import plan_generate, run_generate
     from .gguf import GGUFError
     from .inference_runner import InferenceError
     from .music import plan_music, run_music
     from .compose import plan_compose, run_compose
+    from .segment import SegmentError, plan_segment, run_segment
     from .separate import plan_separate, run_separate
     from .serve import default_model_present
     from .speak import plan_speak, run_speak
@@ -75,6 +77,47 @@ def run_convert(arguments):
             result = admitted_run("decide", run_decide, plan_decide(arguments.path, arguments.request), timeout=arguments.timeout)
             return _emit_serve_result(
                 ResultEnvelope.ok(operation, result), arguments.json, human=json.dumps(result["answers"], indent=2),
+            )
+        if arguments.convert_command == "embed":
+            if not 1 <= arguments.timeout <= 3600:
+                raise ValueError("--timeout must be 1..3600 seconds")
+            result = admitted_run("embed", run_embed, plan_embed(arguments.path, arguments.request), timeout=arguments.timeout)
+            return _emit_serve_result(
+                ResultEnvelope.ok(operation, result), arguments.json,
+                human=json.dumps({"dimensions": result["dimensions"], "count": len(result["embeddings"])}),
+            )
+        if arguments.convert_command == "segment":
+            if not 1 <= arguments.timeout <= 3600:
+                raise ValueError("--timeout must be 1..3600 seconds")
+            from .task_kinds import _validate_segmentation
+            from .task_contracts import TaskError
+            try:
+                box = json.loads(arguments.box)
+                points = json.loads(arguments.points) if arguments.points is not None else None
+                labels = json.loads(arguments.labels) if arguments.labels is not None else None
+            except ValueError as error:
+                raise SegmentError("invalid_arguments", "Invalid JSON coordinate input: {0}".format(error),
+                                   "Pass JSON coordinates such as --box '[0,0,100,100]'.") from error
+            params = {
+                "image_path": str(Path(arguments.image).expanduser().absolute()),
+                "box": box,
+                "mask_threshold": arguments.mask_threshold,
+            }
+            if points is not None:
+                params["points"] = points
+            if labels is not None:
+                params["labels"] = labels
+            try:
+                _validate_segmentation(params)
+            except TaskError as error:
+                raise SegmentError("invalid_arguments", str(error),
+                                   "Pass JSON coordinates such as --box '[0,0,100,100]' with paired binary labels.") from error
+            plan_params = {key: value for key, value in params.items() if key != "image_path"}
+            plan = plan_segment(arguments.path, plan_params, arguments.out, arguments.image,
+                                Path(arguments.out).expanduser().resolve().parent)
+            result = admitted_run("segment", run_segment, plan, timeout=arguments.timeout)
+            return _emit_serve_result(
+                ResultEnvelope.ok(operation, result), arguments.json, human=result["path"],
             )
         if arguments.convert_command == "generate":
             if not 1 <= arguments.timeout <= 7200:

@@ -340,6 +340,18 @@ class StartLoraTests(unittest.TestCase):
             self._start(pid_alive=lambda pid: True)
         self.assertEqual(caught.exception.code, "job_in_progress")
 
+    def test_recycled_pid_does_not_block_new_lora_start(self):
+        import os
+        self._start(spawn=lambda argv, log_path: os.getpid())
+        outcome = self._start(spawn=lambda argv, log_path: os.getpid())
+        self.assertEqual(outcome["status"], "started")
+        with self.assertRaises(LoraError) as caught:
+            self._start(
+                pid_alive=lambda pid: True,
+                pid_command=lambda pid: "mlx_lm.lora --model pub/model --train --data data --adapter-path adapter",
+            )
+        self.assertEqual(caught.exception.code, "job_in_progress")
+
 
 class StatusLoraTests(unittest.TestCase):
     def setUp(self):

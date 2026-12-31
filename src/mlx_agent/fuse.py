@@ -168,13 +168,15 @@ def plan_fuse(repo, adapter, out=None, hf_cache=None, dequantize=False):
 
 def start_fuse(plan, receipts_dir=None, confirm=False, preview_hash=None,
                which=None, model_present=None, spawn=None, now=_utc_now,
-               pid_alive=None, *, compute_lease=None):
+               pid_alive=None, pid_command=None, *, compute_lease=None):
     """Execute a reviewed fuse plan; the only mutating entry point."""
     from .serve import _default_which
     from .training_runner import launch_training
 
     which = which or _default_which
+    use_default_alive = pid_alive is None or pid_alive is _pid_alive
     pid_alive = pid_alive or _pid_alive
+    command_probe = pid_command or (_pid_command if use_default_alive else None)
     root = receipts_root(receipts_dir, FUSE_RECEIPT_KIND)
 
     if not confirm:
@@ -214,6 +216,19 @@ def start_fuse(plan, receipts_dir=None, confirm=False, preview_hash=None,
         if existing is None or existing.get("completed_at"):
             continue
         if pid_alive(existing["pid"]):
+            if command_probe is not None:
+                command = command_probe(existing["pid"])
+                model_token = (
+                    existing["base_identity"]["path"]
+                    if isinstance(existing.get("base_identity"), dict) and existing["base_identity"].get("path")
+                    else existing["repo"]
+                )
+                if not _argv_matches(
+                    {"argv": existing["argv"], "port": None, "repo": None, "path": model_token},
+                    command,
+                    require_port=False,
+                ):
+                    continue
             raise FuseError(
                 "job_in_progress",
                 "A fuse job is still running (pid {0}).".format(existing["pid"]),

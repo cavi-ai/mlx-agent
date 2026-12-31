@@ -1,11 +1,21 @@
 import json
+import os
+import stat
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from mlx_agent import fetch_runner
 from mlx_agent.backends import load_manifests
-from mlx_agent.intake_fetch import FETCH_IGNORE_PATTERNS, FETCH_RUNNER, FetchError, plan_fetch, start_fetch, status_fetch
+from mlx_agent.intake_fetch import (
+    FETCH_IGNORE_PATTERNS,
+    FETCH_RUNNER,
+    FetchError,
+    _read_json,
+    plan_fetch,
+    start_fetch,
+    status_fetch,
+)
 
 
 class FetchTests(unittest.TestCase):
@@ -247,6 +257,57 @@ class FetchTests(unittest.TestCase):
         self.assertEqual(calls, [{"repo_id": "org/base", "revision": "abc", "ignore_patterns": ["*.h5"]},
                                  {"repo_id": "org/lora", "revision": "main", "allow_patterns": ["x.safetensors"]}])
         self.assertEqual(json.loads(marker.read_text(encoding="utf-8"))["path"], "/hf/org/lora")
+
+    def test_read_json_rejects_symlinks_and_oversized_files(self):
+        target = self.base / "secret.json"
+        target.write_text('{"kind": "fetch"}', encoding="utf-8")
+        link = self.base / "link.json"
+        link.symlink_to(target)
+        self.assertIsNone(_read_json(link))
+        huge = self.base / "huge.json"
+        huge.write_bytes(b'{"pad":"' + b"x" * (256 * 1024 + 16) + b'"}')
+        self.assertIsNone(_read_json(huge))
+
+    def test_receipts_dir_created_private_and_recycled_pid_ignored(self):
+        plan = plan_fetch("org/name", python="/venv/bin/python")
+        outcome = start_fetch(
+            plan,
+            receipts_dir=str(self.base),
+            confirm=True,
+            preview_hash=plan["preview_hash"],
+            spawn=lambda argv, log, env: os.getpid(),
+            module_present=lambda names: [],
+        )
+        root = self.base / ".mlx-agent-receipts" / "fetch"
+        self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
+        self.assertEqual(status_fetch(str(self.base))[0]["state"], "failed")
+        self.assertEqual(
+            status_fetch(
+                str(self.base),
+                pid_command=lambda pid: " ".join(outcome["receipt"]["argv"]),
+            )[0]["state"],
+            "running",
+        )
+        second = start_fetch(
+            plan,
+            receipts_dir=str(self.base),
+            confirm=True,
+            preview_hash=plan["preview_hash"],
+            spawn=lambda argv, log, env: os.getpid(),
+            module_present=lambda names: [],
+        )
+        self.assertEqual(second["status"], "started")
+        with self.assertRaises(FetchError) as caught:
+            start_fetch(
+                plan,
+                receipts_dir=str(self.base),
+                confirm=True,
+                preview_hash=plan["preview_hash"],
+                spawn=lambda argv, log, env: os.getpid(),
+                pid_command=lambda pid: " ".join(second["receipt"]["argv"]),
+                module_present=lambda names: [],
+            )
+        self.assertEqual(caught.exception.code, "job_in_progress")
 
 
 if __name__ == "__main__":

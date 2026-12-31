@@ -180,6 +180,18 @@ class StartFuseTests(unittest.TestCase):
             self._start(pid_alive=lambda pid: True)
         self.assertEqual(caught.exception.code, "job_in_progress")
 
+    def test_recycled_pid_does_not_block_new_fuse_start(self):
+        import os
+        self._start(spawn=lambda argv, log_path: os.getpid())
+        outcome = self._start(spawn=lambda argv, log_path: os.getpid())
+        self.assertEqual(outcome["status"], "started")
+        with self.assertRaises(FuseError) as caught:
+            self._start(
+                pid_alive=lambda pid: True,
+                pid_command=lambda pid: "mlx_lm.fuse --model pub/model --adapter-path adapter --save-path fused",
+            )
+        self.assertEqual(caught.exception.code, "job_in_progress")
+
 
 class StatusFuseTests(unittest.TestCase):
     def setUp(self):

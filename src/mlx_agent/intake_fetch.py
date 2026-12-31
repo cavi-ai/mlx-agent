@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -16,11 +18,12 @@ from .backends import (
 )
 from .convert import _default_module_present, _write_receipt, receipts_root
 from .intake_source import parse_hf_source, validate_file, validate_revision
-from .serve import _pid_alive
+from .serve import _pid_alive, _pid_command
 from .source_evidence import completed_fetch, immutable_revision, safe_path
 from . import fetch_storage
 
 FETCH_RECEIPT_KIND = "fetch"
+MAX_RECEIPT_BYTES = 256 * 1024
 FETCH_RUNNER = Path(__file__).resolve().with_name("fetch_runner.py")
 FETCH_MODULES = ("huggingface_hub",)
 FETCH_IGNORE_PATTERNS = (
@@ -190,14 +193,41 @@ def plan_fetch(text, revision=None, file=None, hf_cache=None, local_dir=None, py
 
 def _read_json(path):
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+        descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
         return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RECEIPT_BYTES:
+            return None
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(descriptor, min(65536, MAX_RECEIPT_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_RECEIPT_BYTES:
+                return None
+            chunks.append(chunk)
+        value = json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return None
+    finally:
+        os.close(descriptor)
     return value if isinstance(value, dict) else None
 
 
+def _fetch_command_matches(receipt, command):
+    if not isinstance(command, str) or "fetch_runner.py" not in command:
+        return False
+    marker = str(receipt.get("marker") or "")
+    repo = str(receipt.get("repo") or "")
+    return (bool(marker) and marker in command) or (bool(repo) and repo in command)
+
+
 def start_fetch(plan, receipts_dir=None, confirm=False, preview_hash=None, spawn=None,
-                pid_alive=_pid_alive, module_present=None, now=_utc_now, env=None):
+                pid_alive=_pid_alive, pid_command=None, module_present=None, now=_utc_now, env=None):
     if not confirm:
         return {"status": "preview", "plan": plan, "requires_confirmation": True}
     if not preview_hash:
@@ -211,15 +241,15 @@ def start_fetch(plan, receipts_dir=None, confirm=False, preview_hash=None, spawn
             with fetch_storage.admission(plan) as index:
                 if plan["storage"]["mode"] == "reuse":
                     return fetch_storage.reuse_outcome(plan)
-                return _launch_fetch(plan, receipts_dir, spawn, pid_alive, module_present, now, env, index)
+                return _launch_fetch(plan, receipts_dir, spawn, pid_alive, pid_command, module_present, now, env, index)
         except fetch_storage.StorageError as error:
             raise FetchError(error.code, str(error), "Review a fresh preview before retrying; preserve the registered source.") from error
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise FetchError("storage_invalid", str(error), "Inspect the storage index and source receipt before retrying.") from error
-    return _launch_fetch(plan, receipts_dir, spawn, pid_alive, module_present, now, env)
+    return _launch_fetch(plan, receipts_dir, spawn, pid_alive, pid_command, module_present, now, env)
 
 
-def _launch_fetch(plan, receipts_dir, spawn, pid_alive, module_present, now, env, index=None):
+def _launch_fetch(plan, receipts_dir, spawn, pid_alive, pid_command, module_present, now, env, index=None):
     if index is not None:
         from .convert import cached_snapshot
         if cached_snapshot(plan["repo"], revision=plan["revision"]) is not None:
@@ -237,11 +267,16 @@ def _launch_fetch(plan, receipts_dir, spawn, pid_alive, module_present, now, env
     slug = plan["slug"] + ("-" + uuid.uuid4().hex if plan.get("fresh_destination") else "")
     receipt_path = root / "{0}.json".format(slug)
     existing = _read_json(receipt_path)
+    command_probe = pid_command or (_pid_command if pid_alive is _pid_alive else None)
     if existing and not existing.get("completed_at") and isinstance(existing.get("pid"), int) \
-            and pid_alive(existing["pid"]) and not Path(existing.get("marker", "")).exists():
+            and pid_alive(existing["pid"]) and not Path(existing.get("marker", "")).exists() \
+            and (command_probe is None or _fetch_command_matches(existing, command_probe(existing["pid"]))):
         raise FetchError("job_in_progress", "A download of {0} is still running.".format(plan["repo"]),
                          "Wait for it to finish (intake status).")
-    root.mkdir(parents=True, exist_ok=True)
+    existed = root.exists()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not existed:
+        root.chmod(0o700)
     marker = root / "{0}.done.json".format(slug)
     if marker.exists():
         marker.unlink()
@@ -282,11 +317,12 @@ def _launch_fetch(plan, receipts_dir, spawn, pid_alive, module_present, now, env
     return {"status": "started", "receipt": receipt}
 
 
-def status_fetch(receipts_dir=None, pid_alive=_pid_alive):
+def status_fetch(receipts_dir=None, pid_alive=_pid_alive, pid_command=None):
     root = receipts_root(receipts_dir, kind=FETCH_RECEIPT_KIND)
     entries = []
     if not root.is_dir():
         return entries
+    command_probe = pid_command or (_pid_command if pid_alive is _pid_alive else None)
     for path in sorted(root.glob("*.json")):
         if path.name.endswith(".done.json"):
             continue
@@ -296,6 +332,8 @@ def status_fetch(receipts_dir=None, pid_alive=_pid_alive):
         failed_launch = fetch_storage.failed_launch(receipt)
         if not failed_launch and not isinstance(receipt.get("pid"), int):
             continue
+        alive = False if failed_launch else bool(pid_alive(receipt["pid"]))
+        matches = alive and (command_probe is None or _fetch_command_matches(receipt, command_probe(receipt["pid"])))
         entry = {
             "receipt": str(path), "repo": receipt.get("repo"), "revision": receipt.get("revision"),
             "file": receipt.get("file"), "subfolder": receipt.get("subfolder"), "local_dir": receipt.get("local_dir"),
@@ -303,7 +341,7 @@ def status_fetch(receipts_dir=None, pid_alive=_pid_alive):
             "downloads_dir": receipt.get("downloads_dir"), "downloads": receipt.get("downloads", []),
             "required_dependencies": receipt.get("required_dependencies", []),
             "state": "failed",
-            "processes_quiescent": failed_launch or not pid_alive(receipt["pid"]),
+            "processes_quiescent": failed_launch or not matches,
             "path": None, "log_path": receipt.get("log_path"), "started_at": receipt.get("started_at"),
             "completed_at": None,
         }
@@ -324,7 +362,7 @@ def status_fetch(receipts_dir=None, pid_alive=_pid_alive):
             entry["files"] = marker.get("files", []) if bound else []
             entry["path"] = marker.get("path") if bound else None
             entry["completed_at"] = marker.get("finished_at")
-        elif pid_alive(receipt["pid"]):
+        elif matches:
             entry["state"] = "running"
         entries.append(entry)
     return entries

@@ -62,6 +62,7 @@ class VisionRuntimeTests(unittest.TestCase):
                 plan = plan_start("pub/model", "mlx-vlm", load_recipes(), runtime_executable=str(entry), vision_cache=True)
                 self.assertEqual(plan["vision_profile"]["fingerprint"], profile["fingerprint"])
                 self.assertEqual(plan["argv"][:3], [str(python), "-I", "-B"])
+                self.assertIn("--feature-cache", plan["argv"])
                 (entry.parent.parent/"lib/python3.12/site-packages/mlx_vlm/server/generation.py").write_text("# changed")
                 with self.assertRaises(ServeError) as caught:
                     start_serve(plan, confirm=True, preview_hash=plan["preview_hash"])
@@ -133,8 +134,105 @@ class VisionRuntimeTests(unittest.TestCase):
                 fingerprint = vision_runtime.identity(str(entry))["fingerprint"]
                 with self.assertRaises(RuntimeError):
                     vision_runtime.main(["--runtime-executable", str(entry), "--expected-vision-fingerprint", fingerprint,
-                                         "--model", "local", "--port", "8083"])
+                                         "--feature-cache", "--model", "local", "--port", "8083"])
                 adapted.assert_called_once_with(model)
             self.assertIs(generation.load, original)
             self.assertIs(sys.argv, previous)
             self.assertEqual(observed, [["--model", "local", "--port", "8083"]])
+
+    def test_moondream3_requests_use_the_query_layout(self):
+        class Tokenizer:
+            def encode(self, text, add_special_tokens=True):
+                self.seen = (text, add_special_tokens)
+                return [41] * len(text.split())
+        tokenizer = Tokenizer()
+        ids, mask = vision_runtime.moondream3_rows(tokenizer, "Capital of France?", image=False)
+        self.assertEqual(ids, [[0, 1, 15381, 2, 41, 41, 41, 3]])
+        self.assertEqual(mask, [[1] * 8])
+        self.assertEqual(tokenizer.seen, ("Capital of France?", False))
+        ids, mask = vision_runtime.moondream3_rows(tokenizer, ["What is this?", "Color?"], image=True)
+        self.assertEqual(ids[0], [0] + [0] * 729 + [1, 15381, 2, 41, 41, 41, 3])
+        self.assertEqual(ids[1], [0, 0] + [0] + [0] * 729 + [1, 15381, 2, 41, 3])
+        self.assertEqual(mask[1], [0, 0] + [1] * 735)
+
+    def test_moondream3_worker_preserves_other_processors_image_inputs(self):
+        class Tokenizer:
+            def encode(self, text, add_special_tokens=False):
+                return [41]
+
+        class Moondream3Processor:
+            tokenizer = Tokenizer()
+
+        image_tokens = [[151652, 151655, 151653]]
+
+        def native(processor, images=None, prompts=None):
+            return {"input_ids": image_tokens}
+
+        core = SimpleNamespace(array=lambda rows, dtype: rows, int32="int32")
+        modules = {"mlx": SimpleNamespace(core=core), "mlx.core": core,
+                   "mlx_vlm.models.moondream3.processing_moondream3":
+                       SimpleNamespace(Moondream3Processor=Moondream3Processor)}
+        with patch.dict(sys.modules, modules):
+            prepare = vision_runtime.moondream3_inputs(native)
+            image = [object()]
+            other_processor = SimpleNamespace(tokenizer=Tokenizer())
+            self.assertEqual(prepare(other_processor, image, prompts="Color?"), {"input_ids": image_tokens})
+            result = prepare(Moondream3Processor(), image, prompts="Color?")
+            self.assertEqual(result["input_ids"], [[0] * 730 + [1, 15381, 2, 41, 3]])
+            self.assertEqual(result["attention_mask"], [[1] * 735])
+
+    def test_moondream3_worker_binds_every_route_and_restores_it(self):
+        with TemporaryDirectory() as root:
+            entry, _, sources = self.environment(root)
+            native = lambda *args, **kwargs: {}
+            utils = SimpleNamespace(__name__="mlx_vlm.utils", prepare_inputs=native)
+            generation = SimpleNamespace(__name__="mlx_vlm.server.generation", load=None, prepare_inputs=native)
+            routes = SimpleNamespace(__name__="mlx_vlm.server.openai", prepare_inputs=native)
+            bound = []
+            def run():
+                bound.extend([generation.prepare_inputs, routes.prepare_inputs, utils.prepare_inputs])
+            modules = {"mlx_vlm": SimpleNamespace(server=SimpleNamespace(main=run), utils=utils),
+                       "mlx_vlm.utils": utils, "mlx_vlm.server": SimpleNamespace(generation=generation),
+                       "mlx_vlm.server.generation": generation, "mlx_vlm.server.openai": routes}
+            with patch.object(vision_runtime, "UPSTREAM_SOURCES", sources), patch.dict(sys.modules, modules):
+                fingerprint = vision_runtime.identity(str(entry))["fingerprint"]
+                vision_runtime.main(["--runtime-executable", str(entry), "--expected-vision-fingerprint", fingerprint,
+                                     "--prompt-format", "moondream3", "--model", "local"])
+            self.assertEqual(len(bound), 3)
+            self.assertTrue(all(function is not native and function is bound[0] for function in bound))
+            self.assertIs(generation.prepare_inputs, native)
+            self.assertIs(routes.prepare_inputs, native)
+            self.assertIs(utils.prepare_inputs, native)
+
+    def test_moondream3_serves_through_the_query_layout_without_feature_reuse(self):
+        with TemporaryDirectory() as root:
+            entry, python, _ = self.environment(root)
+            model = Path(root)/"moondream"
+            model.mkdir()
+            (model/"model.safetensors").write_bytes(b"fixture")
+            for model_type in ("moondream3", "Moondream3"):
+                with self.subTest(model_type=model_type):
+                    (model/"config.json").write_text(json.dumps({"model_type": model_type}))
+                    plan = plan_start(None, "mlx-vlm", load_recipes(), path=str(model), runtime_executable=str(entry))
+                    self.assertEqual(plan["argv"][:3], [str(python), "-I", "-B"])
+                    self.assertEqual(plan["argv"][plan["argv"].index("--prompt-format") + 1], "moondream3")
+                    self.assertNotIn("--feature-cache", plan["argv"])
+                    self.assertNotIn("vision_profile", plan)
+            (model/"config.json").write_text('{"model_type": "qwen3_vl"}')
+            plan = plan_start(None, "mlx-vlm", load_recipes(), path=str(model), runtime_executable=str(entry))
+            self.assertEqual(plan["argv"][0], str(entry))
+
+    def test_moondream3_preview_accepts_pip_launcher_in_path_with_spaces(self):
+        with TemporaryDirectory() as root:
+            entry, python, _ = self.environment(Path(root)/"data home")
+            launcher = "#!/bin/sh\n'''exec' \"{}\" \"$0\" \"$@\"\n' '''\n"
+            entry.write_text(launcher.format(python))
+            model = Path(root)/"model"
+            model.mkdir()
+            (model/"config.json").write_text('{"model_type": "moondream3"}')
+            (model/"model.safetensors").write_bytes(b"fixture")
+            plan = plan_start(None, "mlx-vlm", load_recipes(), path=str(model), runtime_executable=str(entry))
+            self.assertEqual(plan["argv"][:3], [str(python), "-I", "-B"])
+            self.assertIn("--prompt-format", plan["argv"])
+            entry.write_text(launcher.format(python.with_name("other-python")))
+            self.assertIsNone(vision_runtime.interpreter(str(entry)))

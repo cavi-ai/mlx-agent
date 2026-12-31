@@ -489,6 +489,10 @@ unavailable or incompatible backends keep their native launch arguments. Logs
 report cache hits, retained tensor bytes and encoder calls. This option requires
 `mlx-vlm`; other runtimes reject it.
 
+MLX-VLM serves Moondream3 models through the same isolated server, which sends
+Moondream3's query layout for text-only and image requests. The feature cache
+stays off unless `--vision-cache` is given.
+
 ## Code-edit acceleration
 
 Add `--prompt-lookup` to both preview and confirmation for code edits that reuse

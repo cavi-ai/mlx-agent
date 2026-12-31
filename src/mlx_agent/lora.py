@@ -21,6 +21,7 @@ from .convert import (
     receipts_root,
 )
 from .serve import _argv_matches, _pid_alive, _pid_command
+from .training_runner import launch_training, training_command_matches
 from .wiring import _MODEL
 
 
@@ -557,13 +558,14 @@ def require_preview_hash(plan, preview_hash):
 
 def start_lora(plan, receipts_dir=None, confirm=False, preview_hash=None,
                which=None, model_present=None, spawn=None, now=_utc_now,
-               pid_alive=None, *, compute_lease=None):
+               pid_alive=None, pid_command=None, *, compute_lease=None):
     """Execute a reviewed training plan; the only mutating entry point."""
     from .serve import _default_which
-    from .training_runner import launch_training
 
     which = which or _default_which
+    use_default_alive = pid_alive is None or pid_alive is _pid_alive
     pid_alive = pid_alive or _pid_alive
+    command_probe = pid_command or (_pid_command if use_default_alive else None)
     root = receipts_root(receipts_dir, LORA_RECEIPT_KIND)
 
     if not confirm:
@@ -592,6 +594,10 @@ def start_lora(plan, receipts_dir=None, confirm=False, preview_hash=None,
         if existing is None or existing.get("completed_at"):
             continue
         if pid_alive(existing["pid"]):
+            if command_probe is not None:
+                command = command_probe(existing["pid"])
+                if command is not None and not training_command_matches(existing, command):
+                    continue
             raise LoraError(
                 "job_in_progress",
                 "A lora job is still running (pid {0}).".format(existing["pid"]),
@@ -694,11 +700,7 @@ def status_lora(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comman
             continue
         if pid_alive(receipt["pid"]):
             command = pid_command(receipt["pid"])
-            entry["state"] = "running" if _argv_matches(
-                {"argv": receipt["argv"], "port": None, "repo": None, "path": receipt.get("base_identity", {}).get("path") if receipt.get("base_identity") else receipt["repo"]},
-                command,
-                require_port=False,
-            ) else "unknown"
+            entry["state"] = "running" if training_command_matches(receipt, command) else "unknown"
             entries.append(entry)
             continue
         result = None

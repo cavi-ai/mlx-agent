@@ -340,6 +340,31 @@ class StartLoraTests(unittest.TestCase):
             self._start(pid_alive=lambda pid: True)
         self.assertEqual(caught.exception.code, "job_in_progress")
 
+    def test_recycled_pid_does_not_block_new_lora_start(self):
+        import os
+        self._start(spawn=lambda argv, log_path: os.getpid())
+        outcome = self._start(spawn=lambda argv, log_path: os.getpid())
+        self.assertEqual(outcome["status"], "started")
+        with self.assertRaises(LoraError) as caught:
+            self._start(
+                pid_alive=lambda pid: True,
+                pid_command=lambda pid: "mlx_lm.lora --model pub/model --train --data data --adapter-path adapter",
+            )
+        self.assertEqual(caught.exception.code, "job_in_progress")
+
+    def test_native_lora_guard_requires_the_recorded_result_path(self):
+        outcome = self._start()
+        receipt = dict(outcome["receipt"], runner="training_runner")
+        Path(outcome["receipt_path"]).write_text(json.dumps(receipt))
+        command = "python training_runner.py --result {0} --start-fd 3 -- {1}".format(
+            receipt["result_path"], " ".join(receipt["argv"]),
+        )
+        with self.assertRaises(LoraError) as caught:
+            self._start(pid_alive=lambda pid: True, pid_command=lambda pid: command)
+        self.assertEqual(caught.exception.code, "job_in_progress")
+        other = command.replace(receipt["result_path"], receipt["result_path"] + ".other")
+        self.assertEqual(self._start(pid_alive=lambda pid: True, pid_command=lambda pid: other)["status"], "started")
+
 
 class StatusLoraTests(unittest.TestCase):
     def setUp(self):

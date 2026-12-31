@@ -73,17 +73,23 @@ def identity(executable):
     versions = dict.fromkeys(VERSIONS)
     runtime_sources = {}
     if site is not None:
+        package = site / "mlx_vlm"
         try:
             for distribution in importlib.metadata.distributions(path=[str(site)]):
                 name = (distribution.metadata.get("Name") or "").lower().replace("_", "-")
                 if name in versions:
                     versions[name] = distribution.version
-            package = site / "mlx_vlm"
             runtime_sources = {name: hashlib.sha256((package / name).read_bytes()).hexdigest()
-                               for name in (*UPSTREAM_SOURCES, MOONDREAM3_PROCESSOR_SOURCE)
+                               for name in UPSTREAM_SOURCES
                                if (package / name).is_file()}
         except (OSError, ValueError, UnicodeError):
             runtime_sources = {}
+        processor = package / MOONDREAM3_PROCESSOR_SOURCE
+        try:
+            if processor.is_file():
+                runtime_sources[MOONDREAM3_PROCESSOR_SOURCE] = hashlib.sha256(processor.read_bytes()).hexdigest()
+        except (OSError, ValueError, UnicodeError):
+            pass
     root = Path(__file__).resolve().parent
     facts = {"name": "vision-features-v1", "runtime_executable": str(executable),
              "runtime_python": str(python) if python is not None else None,

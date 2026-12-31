@@ -79,6 +79,27 @@ class VisionRuntimeTests(unittest.TestCase):
             with self.assertRaises(ServeError):
                 plan_start("pub/model", "mlx_lm", load_recipes(), vision_cache=True)
 
+    def test_unreadable_moondream3_processor_keeps_qwen_cache_available(self):
+        with TemporaryDirectory() as root:
+            entry, _, sources = self.environment(root)
+            site = entry.parent.parent / "lib/python3.12/site-packages"
+            processor = site / "mlx_vlm" / vision_runtime.MOONDREAM3_PROCESSOR_SOURCE
+            processor.parent.mkdir(parents=True)
+            processor.write_text("class Moondream3Processor: pass\n")
+            read_bytes = Path.read_bytes
+
+            def read_source(path):
+                if path == processor:
+                    raise PermissionError(path)
+                return read_bytes(path)
+
+            with patch.object(Path, "read_bytes", read_source), patch.object(vision_runtime, "UPSTREAM_SOURCES", sources):
+                plan = plan_start("pub/model", "mlx-vlm", load_recipes(), runtime_executable=str(entry), vision_cache=True)
+
+            self.assertTrue(plan["vision_profile"]["adapter_enabled"])
+            self.assertEqual(plan["vision_profile"]["runtime_sources"], sources)
+            self.assertIn("--feature-cache", plan["argv"])
+
     def test_jit_receipt_and_status_retain_the_reviewed_profile(self):
         from tests.unit.test_serve import _isolate_ownership
         _isolate_ownership(self)
@@ -273,3 +294,24 @@ class VisionRuntimeTests(unittest.TestCase):
             self.assertIn("--prompt-format", plan["argv"])
             entry.write_text(launcher.format(python.with_name("other-python")))
             self.assertIsNone(vision_runtime.interpreter(str(entry)))
+
+    def test_eager_cached_repo_matches_the_reviewed_snapshot_argument(self):
+        from mlx_agent.serve import _argv_matches
+
+        with TemporaryDirectory() as root:
+            entry, python, sources = self.environment(root)
+            snapshot = Path(root) / "models--pub--model" / "snapshots" / ("a" * 40)
+            snapshot.mkdir(parents=True)
+            (snapshot / "config.json").write_text('{"model_type": "qwen3_vl"}')
+            with patch.object(vision_runtime, "UPSTREAM_SOURCES", sources):
+                plan = plan_start("pub/model", "mlx-vlm", load_recipes(), runtime_executable=str(entry),
+                                  hf_cache=root, vision_cache=True)
+
+            argv = plan["argv"]
+            self.assertEqual(argv[:4], [str(python), "-I", "-B", str(Path(vision_runtime.__file__).resolve())])
+            self.assertEqual(argv[argv.index("--model") + 1], str(snapshot))
+            self.assertEqual(plan["repo"], "pub/model")
+            command = " ".join(argv)
+            self.assertTrue(_argv_matches(plan, command))
+            self.assertFalse(_argv_matches(plan, command.replace(str(snapshot), str(snapshot) + "-other")))
+            self.assertFalse(_argv_matches(plan, command.replace(str(snapshot), plan["repo"])))

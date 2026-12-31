@@ -1653,6 +1653,7 @@ def _argv_matches(receipt, command, require_port=True):
         return ("-m server.server" in command and "--model {0} ".format(receipt.get("splash_served_model")) in command + " "
                 and (not require_port or "--port {0} ".format(receipt.get("port")) in command + " "))
     executable = Path(str(argv[0])).name
+    model = receipt.get("repo") or receipt.get("path")
     # macOS framework Python reports its bundle binary in ps, not the
     # interpreter alias used to launch it. Bind a script recipe to its
     # absolute entry point instead of accepting any Python process.
@@ -1663,8 +1664,14 @@ def _argv_matches(receipt, command, require_port=True):
             str(Path(__file__).with_name("vision_runtime.py").resolve()),
     ):
         executable = str(argv[3])
-    model = receipt.get("repo") or receipt.get("path")
-    if not model or executable not in command or str(model) not in command:
+        if Path(executable).name == "vision_runtime.py":
+            if argv.count("--model") != 1:
+                return False
+            index = argv.index("--model") + 1
+            if index >= len(argv) or not argv[index]:
+                return False
+            model = " --model {} ".format(argv[index])
+    if not model or executable not in command or str(model) not in command + " ":
         return False
     if receipt.get("kind") == SERVE_RECEIPT_KIND and not receipt.get("jit") and "--adapter-path" in argv:
         index = argv.index("--adapter-path") + 1

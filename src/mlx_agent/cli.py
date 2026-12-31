@@ -1740,6 +1740,27 @@ def _add_convert_arguments(parser):
     video.add_argument("--audio-start", type=float, default=None, help="seconds into --audio where the video starts (default 0)")
     video.add_argument("--timeout", type=int, default=3600, help="seconds before the backend run is stopped")
     video.add_argument("--json", action="store_true")
+    segment = actions.add_parser(
+        "segment",
+        help="generate a binary mask with a local SAM 2 segmentation model",
+    )
+    segment.add_argument("--path", required=True, help="local SAM 2 model directory")
+    segment.add_argument("--image", required=True, help="input image file")
+    segment.add_argument("--out", required=True, help="new absolute .png mask path")
+    segment.add_argument("--box", required=True, help='JSON rectangle [x0, y0, x1, y1] in integer pixels')
+    segment.add_argument("--points", default=None, help='optional JSON array of [x, y] prompt points')
+    segment.add_argument("--labels", default=None, help='optional JSON array of binary point labels (0 or 1)')
+    segment.add_argument("--mask-threshold", type=float, default=0.0, help="mask binarization threshold (default 0.0)")
+    segment.add_argument("--timeout", type=int, default=600, help="seconds before the backend run is stopped")
+    segment.add_argument("--json", action="store_true")
+    embed = actions.add_parser(
+        "embed",
+        help="compute text embeddings with a local embedding model",
+    )
+    embed.add_argument("--path", required=True, help="local text embedding model directory")
+    embed.add_argument("--request", required=True, help='JSON file: {"input": [...], "max_length": 512}')
+    embed.add_argument("--timeout", type=int, default=300, help="seconds before the backend run is stopped")
+    embed.add_argument("--json", action="store_true")
 
 
 

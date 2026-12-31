@@ -17,6 +17,9 @@ class EmbedError(InferenceError):
 
 
 def validate_parameters(parameters):
+    if not isinstance(parameters, dict):
+        raise EmbedError('invalid_request', 'The embedding request must be a JSON object.',
+                         'Provide a bounded input array of text strings.')
     texts = parameters.get('input')
     length = parameters.get('max_length', 512)
     if (set(parameters) - {'input', 'max_length'} or not isinstance(texts, list) or not 1 <= len(texts) <= 128
@@ -43,11 +46,19 @@ def plan_embed(model_path, request_path, manifests=None, registries=None, root=N
         if not model.is_absolute() or not model.is_dir():
             raise ValueError('An existing absolute local model directory is required.')
         config = json.loads((model / 'config.json').read_text())
-        parameters = validate_parameters(json.loads(request.read_text()))
         if normalize_type(config.get('model_type')) not in TEXT_MODELS:
             raise ValueError('No vetted text embedding adapter implements this architecture.')
     except (OSError, ValueError, AttributeError) as error:
         raise EmbedError('model_unreadable', str(error), 'Select a supported local text embedding checkpoint.') from error
+    try:
+        parameters = json.loads(request.read_text(encoding='utf-8'))
+    except FileNotFoundError as error:
+        raise EmbedError('request_not_found', 'No request file at {0}.'.format(request),
+                         'Pass a JSON request file.') from error
+    except (OSError, ValueError) as error:
+        raise EmbedError('invalid_request', 'The request is not readable JSON: {0}'.format(error),
+                         'Pass a JSON request file.') from error
+    validate_parameters(parameters)
     manifests = load_manifests() if manifests is None else manifests
     # The runner imports mlx_embeddings directly. A match elsewhere cannot authorize it.
     manifests = task_manifests(manifests, 'embedding', backend='mlx-embeddings')

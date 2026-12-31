@@ -635,9 +635,10 @@ def plan_start(repo=None, runtime=None, recipes=None, port=None, max_tokens=MAX_
     vision_profile = None
     prompt_format = None
     if runtime == "mlx-vlm":
+        from .backends import normalize_type
         from .convert import cached_snapshot
         location = local_path or (cached_snapshot(repo.strip(), hf_cache) if has_repo else None)
-        if _model_type(location) == "moondream3":
+        if normalize_type(_model_type(location)) == "moondream3":
             prompt_format = "moondream3"
     if vision_cache or prompt_format:
         from .vision_runtime import available, identity

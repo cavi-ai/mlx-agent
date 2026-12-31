@@ -155,6 +155,32 @@ class VisionRuntimeTests(unittest.TestCase):
         self.assertEqual(ids[1], [0, 0] + [0] + [0] * 729 + [1, 15381, 2, 41, 3])
         self.assertEqual(mask[1], [0, 0] + [1] * 735)
 
+    def test_moondream3_worker_preserves_other_processors_image_inputs(self):
+        class Tokenizer:
+            def encode(self, text, add_special_tokens=False):
+                return [41]
+
+        class Moondream3Processor:
+            tokenizer = Tokenizer()
+
+        image_tokens = [[151652, 151655, 151653]]
+
+        def native(processor, images=None, prompts=None):
+            return {"input_ids": image_tokens}
+
+        core = SimpleNamespace(array=lambda rows, dtype: rows, int32="int32")
+        modules = {"mlx": SimpleNamespace(core=core), "mlx.core": core,
+                   "mlx_vlm.models.moondream3.processing_moondream3":
+                       SimpleNamespace(Moondream3Processor=Moondream3Processor)}
+        with patch.dict(sys.modules, modules):
+            prepare = vision_runtime.moondream3_inputs(native)
+            image = [object()]
+            other_processor = SimpleNamespace(tokenizer=Tokenizer())
+            self.assertEqual(prepare(other_processor, image, prompts="Color?"), {"input_ids": image_tokens})
+            result = prepare(Moondream3Processor(), image, prompts="Color?")
+            self.assertEqual(result["input_ids"], [[0] * 730 + [1, 15381, 2, 41, 3]])
+            self.assertEqual(result["attention_mask"], [[1] * 735])
+
     def test_moondream3_worker_binds_every_route_and_restores_it(self):
         with TemporaryDirectory() as root:
             entry, _, sources = self.environment(root)
@@ -183,13 +209,30 @@ class VisionRuntimeTests(unittest.TestCase):
             entry, python, _ = self.environment(root)
             model = Path(root)/"moondream"
             model.mkdir()
+            (model/"model.safetensors").write_bytes(b"fixture")
+            for model_type in ("moondream3", "Moondream3"):
+                with self.subTest(model_type=model_type):
+                    (model/"config.json").write_text(json.dumps({"model_type": model_type}))
+                    plan = plan_start(None, "mlx-vlm", load_recipes(), path=str(model), runtime_executable=str(entry))
+                    self.assertEqual(plan["argv"][:3], [str(python), "-I", "-B"])
+                    self.assertEqual(plan["argv"][plan["argv"].index("--prompt-format") + 1], "moondream3")
+                    self.assertNotIn("--feature-cache", plan["argv"])
+                    self.assertNotIn("vision_profile", plan)
+            (model/"config.json").write_text('{"model_type": "qwen3_vl"}')
+            plan = plan_start(None, "mlx-vlm", load_recipes(), path=str(model), runtime_executable=str(entry))
+            self.assertEqual(plan["argv"][0], str(entry))
+
+    def test_moondream3_preview_accepts_pip_launcher_in_path_with_spaces(self):
+        with TemporaryDirectory() as root:
+            entry, python, _ = self.environment(Path(root)/"data home")
+            launcher = "#!/bin/sh\n'''exec' \"{}\" \"$0\" \"$@\"\n' '''\n"
+            entry.write_text(launcher.format(python))
+            model = Path(root)/"model"
+            model.mkdir()
             (model/"config.json").write_text('{"model_type": "moondream3"}')
             (model/"model.safetensors").write_bytes(b"fixture")
             plan = plan_start(None, "mlx-vlm", load_recipes(), path=str(model), runtime_executable=str(entry))
             self.assertEqual(plan["argv"][:3], [str(python), "-I", "-B"])
-            self.assertEqual(plan["argv"][plan["argv"].index("--prompt-format") + 1], "moondream3")
-            self.assertNotIn("--feature-cache", plan["argv"])
-            self.assertNotIn("vision_profile", plan)
-            (model/"config.json").write_text('{"model_type": "qwen3_vl"}')
-            plan = plan_start(None, "mlx-vlm", load_recipes(), path=str(model), runtime_executable=str(entry))
-            self.assertEqual(plan["argv"][0], str(entry))
+            self.assertIn("--prompt-format", plan["argv"])
+            entry.write_text(launcher.format(python.with_name("other-python")))
+            self.assertIsNone(vision_runtime.interpreter(str(entry)))

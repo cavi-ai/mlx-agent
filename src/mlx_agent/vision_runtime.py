@@ -5,6 +5,7 @@ import importlib.metadata
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -40,10 +41,20 @@ def _environment(executable):
     prefix = entry.parent.parent
     try:
         with entry.open("rb") as handle:
-            shebang = handle.readline(4096).decode().strip()
+            shebang = handle.readline(4096)
+            executable_path = os.fsencode(python)
+            if shebang == b"#!/bin/sh\n":
+                # pip uses a shell trampoline for paths with spaces or long shebangs.
+                quoted_path = b'"' + executable_path + b'"' if b" " in executable_path else executable_path
+                launcher_matches = (
+                    handle.readline(4096) == b"'''exec' " + quoted_path + b' "$0" "$@"\n'
+                    and handle.readline(4096) == b"' '''\n"
+                )
+            else:
+                launcher_matches = shebang.strip() == b"#!" + executable_path
         sites = list((prefix/"lib").glob("python3.*/site-packages"))
         if (entry.name == "mlx_vlm.server" and python.is_file() and (prefix/"pyvenv.cfg").is_file()
-                and shebang == "#!"+str(python) and len(sites) == 1):
+                and launcher_matches and len(sites) == 1):
             return python, sites[0]
     except (OSError, UnicodeError):
         pass
@@ -105,7 +116,11 @@ def moondream3_inputs(prepare):
     signature = inspect.signature(prepare)
 
     def prepare_inputs(processor, *args, **kwargs):
+        from mlx_vlm.models.moondream3.processing_moondream3 import Moondream3Processor
+
         inputs = prepare(processor, *args, **kwargs)
+        if not isinstance(processor, Moondream3Processor):
+            return inputs
         arguments = signature.bind(processor, *args, **kwargs).arguments
         prompts, images = arguments.get("prompts"), arguments.get("images")
         if prompts is None:

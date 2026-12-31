@@ -403,6 +403,25 @@ class FrontDoorRelayTests(unittest.TestCase):
         conn.request(method, path, body, {"Authorization": "Bearer " + AUTH_PROBE_VALUE})
         return conn
 
+    def test_relay_drops_invalid_response_header_values(self):
+        class UpstreamHeaders(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain\x7f")
+                self.send_header("Retry-After", "1\x0b2")
+                self.send_header("X-MLX-Queue-Position", "3")
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+        upstream = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHeaders))
+        front = self.front(lambda: {"services": [self.route(upstream.server_port)]})
+        response = self.request(front, body='{"model":"chat"}').getresponse()
+        self.assertEqual((response.status, response.read()), (200, b'{}'))
+        self.assertEqual(response.getheader("Content-Type"), "application/json")
+        self.assertIsNone(response.getheader("Retry-After"))
+        self.assertEqual(response.getheader("X-MLX-Queue-Position"), "3")
+
     def test_disconnect_closes_unanswered_upstream_connection(self):
         received, disconnected = threading.Event(), threading.Event()
 

@@ -86,6 +86,18 @@ def receipts_root(root=None):
     return base / ".mlx-agent-receipts" / "serve"
 
 
+def _model_type(location):
+    """The model_type a local config.json declares, or None."""
+    try:
+        path = Path(location) / "config.json"
+        if path.stat().st_size > 1024 * 1024:
+            return None
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return None
+    return config.get("model_type") if isinstance(config, dict) else None
+
+
 def _local_weight_evidence(path):
     """Describe only locally declared weight facts; never resolve or fetch a repo."""
     root = Path(path)
@@ -621,15 +633,30 @@ def plan_start(repo=None, runtime=None, recipes=None, port=None, max_tokens=MAX_
                 argv += ["--m5-prefill-fingerprint", prefill_kernel["fingerprint"]]
             argv += native_argv[1:]
     vision_profile = None
-    if vision_cache:
+    prompt_format = None
+    if runtime == "mlx-vlm":
+        from .convert import cached_snapshot
+        location = local_path or (cached_snapshot(repo.strip(), hf_cache) if has_repo else None)
+        if _model_type(location) == "moondream3":
+            prompt_format = "moondream3"
+    if vision_cache or prompt_format:
         from .vision_runtime import available, identity
-        vision_profile = identity(values["executable"])
-        vision_profile["adapter_enabled"] = available(vision_profile)
-        if vision_profile["adapter_enabled"]:
-            argv = [vision_profile["runtime_python"], "-I", "-B",
-                    str(Path(__file__).with_name("vision_runtime.py").resolve()),
-                    "--runtime-executable", values["executable"],
-                    "--expected-vision-fingerprint", vision_profile["fingerprint"]] + native_argv[1:]
+        profile = identity(values["executable"])
+        feature_cache = vision_cache and available(profile)
+        if vision_cache:
+            profile["adapter_enabled"] = feature_cache
+            vision_profile = profile
+        if prompt_format and profile["runtime_python"] is None:
+            raise ServeError("unsupported_runtime", "Moondream3 needs the managed MLX-VLM runtime.",
+                             "Install it first: mlx-agent backend install mlx-vlm.")
+        if feature_cache or prompt_format:
+            argv = ([profile["runtime_python"], "-I", "-B",
+                     str(Path(__file__).with_name("vision_runtime.py").resolve()),
+                     "--runtime-executable", values["executable"],
+                     "--expected-vision-fingerprint", profile["fingerprint"]]
+                    + (["--feature-cache"] if feature_cache else [])
+                    + (["--prompt-format", prompt_format] if prompt_format else [])
+                    + native_argv[1:])
     readiness = recipe["readiness"]
     if has_path:
         readiness = recipe.get("path_readiness", readiness)

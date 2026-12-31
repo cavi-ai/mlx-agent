@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Moondream3 answers text-only and image chats on MLX-VLM endpoints, which now send its query layout instead of a generic prompt.
 - TRELLIS.2 meshes keep their shared vertices: the embedded roughness and metallic texture is a lookup read through per-vertex texture coordinates, so a 500,000-face mesh no longer stores three vertices per face.
 - Send one prompt to a keyed loopback endpoint with `serve chat --base-url --api-key-file --prompt`.
 - Report runtime eligibility for shared prefixes, vision caching, and M5 prefill before serving.

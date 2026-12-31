@@ -13,6 +13,20 @@ from mlx_agent.atomicio import write_text_atomic
 TRAINING_TIMEOUT_SECONDS = 86400
 
 
+def training_command_matches(receipt, command):
+    from .serve import _argv_matches
+
+    if not command:
+        return False
+    if receipt.get("runner") == "training_runner":
+        result_path = receipt.get("result_path")
+        if not result_path or f"training_runner.py --result {result_path} --start-fd " not in command:
+            return False
+    base = receipt.get("base_identity")
+    model = (base.get("path") if isinstance(base, dict) else None) or receipt["repo"]
+    return _argv_matches({"argv": receipt["argv"], "path": model}, command, require_port=False)
+
+
 def launch_training(receipt, root, filename, spawn, write_receipt, compute_lease):
     """Publish ownership and the receipt before allowing a native trainer to run."""
     def publish(pid):

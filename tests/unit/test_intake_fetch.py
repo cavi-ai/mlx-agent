@@ -1,6 +1,8 @@
 import json
 import os
 import stat
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -267,6 +269,61 @@ class FetchTests(unittest.TestCase):
         huge = self.base / "huge.json"
         huge.write_bytes(b'{"pad":"' + b"x" * (256 * 1024 + 16) + b'"}')
         self.assertIsNone(_read_json(huge))
+
+    def test_status_skips_fifo_receipts_without_blocking(self):
+        root = self.base / ".mlx-agent-receipts" / "fetch"
+        root.mkdir(parents=True)
+        os.mkfifo(root / "incomplete.json")
+        result = subprocess.run(
+            [sys.executable, "-m", "mlx_agent", "intake", "status", "--receipts-dir", str(self.base), "--json"],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+        self.assertEqual(json.loads(result.stdout)["data"]["jobs"], [])
+
+    def test_status_accepts_large_managed_completion_marker(self):
+        destination = self.base / "snapshot"
+        plan = plan_fetch("org/name", revision="a" * 40, local_dir=destination)
+        receipt = start_fetch(
+            plan, receipts_dir=str(self.base), confirm=True, preview_hash=plan["preview_hash"],
+            spawn=self.spawn, module_present=lambda names: [],
+        )["receipt"]
+
+        def download(**kwargs):
+            for index in range(1000):
+                (destination / ("weight-" + str(index) + "-" + "x" * 180)).touch()
+            return str(destination)
+
+        self.assertEqual(fetch_runner.main(receipt["argv"][2:], download=download), 0)
+        self.assertGreater(Path(receipt["marker"]).stat().st_size, 256 * 1024)
+        job, = status_fetch(str(self.base), pid_alive=lambda pid: False)
+        self.assertEqual((job["state"], job["path"], len(job["files"])), ("done", str(destination), 1000))
+
+    def test_unavailable_command_does_not_allow_retry_or_report_quiescence(self):
+        plan = plan_fetch("org/name")
+        options = dict(receipts_dir=str(self.base), confirm=True, preview_hash=plan["preview_hash"],
+                       spawn=self.spawn, module_present=lambda names: [], pid_alive=lambda pid: True,
+                       pid_command=lambda pid: None)
+        start_fetch(plan, **options)
+        job, = status_fetch(str(self.base), pid_alive=options["pid_alive"], pid_command=options["pid_command"])
+        self.assertEqual(job["state"], "unknown")
+        self.assertFalse(job["processes_quiescent"])
+        with self.assertRaises(FetchError) as caught:
+            start_fetch(plan, **options)
+        self.assertEqual(caught.exception.code, "job_in_progress")
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_same_repo_worker_with_different_marker_does_not_block_retry(self):
+        plan = plan_fetch("org/name", file="first.gguf")
+        options = dict(receipts_dir=str(self.base), confirm=True, preview_hash=plan["preview_hash"],
+                       spawn=self.spawn, module_present=lambda names: [], pid_alive=lambda pid: True)
+        first = start_fetch(plan, **options)["receipt"]
+        other = plan_fetch("org/name", file="second.gguf")
+        other_marker = Path(first["marker"]).with_name(other["slug"] + ".done.json")
+        command = " ".join([*other["argv"], "--marker", str(other_marker)])
+        job, = status_fetch(str(self.base), pid_alive=options["pid_alive"], pid_command=lambda pid: command)
+        self.assertEqual(job["state"], "failed")
+        self.assertTrue(job["processes_quiescent"])
+        self.assertEqual(start_fetch(plan, **options, pid_command=lambda pid: command)["status"], "started")
 
     def test_receipts_dir_created_private_and_recycled_pid_ignored(self):
         plan = plan_fetch("org/name", python="/venv/bin/python")

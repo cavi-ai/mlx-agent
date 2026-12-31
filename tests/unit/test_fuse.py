@@ -192,6 +192,19 @@ class StartFuseTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.code, "job_in_progress")
 
+    def test_native_fuse_guard_requires_the_recorded_result_path(self):
+        outcome = self._start()
+        receipt = dict(outcome["receipt"], runner="training_runner")
+        Path(outcome["receipt_path"]).write_text(json.dumps(receipt))
+        command = "python training_runner.py --result {0} --start-fd 3 -- {1}".format(
+            receipt["result_path"], " ".join(receipt["argv"]),
+        )
+        with self.assertRaises(FuseError) as caught:
+            self._start(pid_alive=lambda pid: True, pid_command=lambda pid: command)
+        self.assertEqual(caught.exception.code, "job_in_progress")
+        other = command.replace(receipt["result_path"], receipt["result_path"] + ".other")
+        self.assertEqual(self._start(pid_alive=lambda pid: True, pid_command=lambda pid: other)["status"], "started")
+
 
 class StatusFuseTests(unittest.TestCase):
     def setUp(self):

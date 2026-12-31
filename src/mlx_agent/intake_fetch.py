@@ -19,7 +19,7 @@ from .backends import (
 from .convert import _default_module_present, _write_receipt, receipts_root
 from .intake_source import parse_hf_source, validate_file, validate_revision
 from .serve import _pid_alive, _pid_command
-from .source_evidence import completed_fetch, immutable_revision, safe_path
+from .source_evidence import MAX_JSON, completed_fetch, immutable_revision, safe_path
 from . import fetch_storage
 
 FETCH_RECEIPT_KIND = "fetch"
@@ -191,23 +191,23 @@ def plan_fetch(text, revision=None, file=None, hf_cache=None, local_dir=None, py
     return plan
 
 
-def _read_json(path):
+def _read_json(path, max_bytes=MAX_RECEIPT_BYTES):
     try:
-        descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        descriptor = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
     except OSError:
         return None
     try:
         info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RECEIPT_BYTES:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
             return None
         chunks = []
         total = 0
         while True:
-            chunk = os.read(descriptor, min(65536, MAX_RECEIPT_BYTES + 1 - total))
+            chunk = os.read(descriptor, min(65536, max_bytes + 1 - total))
             if not chunk:
                 break
             total += len(chunk)
-            if total > MAX_RECEIPT_BYTES:
+            if total > max_bytes:
                 return None
             chunks.append(chunk)
         value = json.loads(b"".join(chunks).decode("utf-8"))
@@ -218,12 +218,18 @@ def _read_json(path):
     return value if isinstance(value, dict) else None
 
 
-def _fetch_command_matches(receipt, command):
-    if not isinstance(command, str) or "fetch_runner.py" not in command:
+def _fetch_process_matches(receipt, pid_alive, command_probe):
+    pid = receipt["pid"]
+    if not pid_alive(pid):
         return False
-    marker = str(receipt.get("marker") or "")
-    repo = str(receipt.get("repo") or "")
-    return (bool(marker) and marker in command) or (bool(repo) and repo in command)
+    if command_probe is None:
+        return True
+    command = command_probe(pid)
+    if command is None:
+        return None
+    marker = receipt.get("marker")
+    return (isinstance(marker, str) and bool(marker) and "fetch_runner.py " in command
+            and f" --marker {marker} " in command + " ")
 
 
 def start_fetch(plan, receipts_dir=None, confirm=False, preview_hash=None, spawn=None,
@@ -269,8 +275,8 @@ def _launch_fetch(plan, receipts_dir, spawn, pid_alive, pid_command, module_pres
     existing = _read_json(receipt_path)
     command_probe = pid_command or (_pid_command if pid_alive is _pid_alive else None)
     if existing and not existing.get("completed_at") and isinstance(existing.get("pid"), int) \
-            and pid_alive(existing["pid"]) and not Path(existing.get("marker", "")).exists() \
-            and (command_probe is None or _fetch_command_matches(existing, command_probe(existing["pid"]))):
+            and not Path(existing.get("marker", "")).exists() \
+            and _fetch_process_matches(existing, pid_alive, command_probe) is not False:
         raise FetchError("job_in_progress", "A download of {0} is still running.".format(plan["repo"]),
                          "Wait for it to finish (intake status).")
     existed = root.exists()
@@ -332,8 +338,7 @@ def status_fetch(receipts_dir=None, pid_alive=_pid_alive, pid_command=None):
         failed_launch = fetch_storage.failed_launch(receipt)
         if not failed_launch and not isinstance(receipt.get("pid"), int):
             continue
-        alive = False if failed_launch else bool(pid_alive(receipt["pid"]))
-        matches = alive and (command_probe is None or _fetch_command_matches(receipt, command_probe(receipt["pid"])))
+        matches = False if failed_launch else _fetch_process_matches(receipt, pid_alive, command_probe)
         entry = {
             "receipt": str(path), "repo": receipt.get("repo"), "revision": receipt.get("revision"),
             "file": receipt.get("file"), "subfolder": receipt.get("subfolder"), "local_dir": receipt.get("local_dir"),
@@ -341,7 +346,7 @@ def status_fetch(receipts_dir=None, pid_alive=_pid_alive, pid_command=None):
             "downloads_dir": receipt.get("downloads_dir"), "downloads": receipt.get("downloads", []),
             "required_dependencies": receipt.get("required_dependencies", []),
             "state": "failed",
-            "processes_quiescent": failed_launch or not matches,
+            "processes_quiescent": matches is False,
             "path": None, "log_path": receipt.get("log_path"), "started_at": receipt.get("started_at"),
             "completed_at": None,
         }
@@ -349,7 +354,8 @@ def status_fetch(receipts_dir=None, pid_alive=_pid_alive, pid_command=None):
             entry.update(completed_at=receipt["completed_at"], exit_status="launch_failed")
             entries.append(entry)
             continue
-        marker = _read_json(receipt.get("marker", ""))
+        marker_limit = MAX_JSON if receipt.get("fresh_destination") else MAX_RECEIPT_BYTES
+        marker = _read_json(receipt.get("marker", ""), marker_limit)
         if marker:
             bound = not receipt.get("fresh_destination") or all(marker.get(key) == receipt.get(key) for key in (
                 "repo", "revision", "file", "subfolder", "additional_files", "local_dir", "preview_hash", "proof_token", "started_at", "downloads_dir", "downloads"))
@@ -364,5 +370,7 @@ def status_fetch(receipts_dir=None, pid_alive=_pid_alive, pid_command=None):
             entry["completed_at"] = marker.get("finished_at")
         elif matches:
             entry["state"] = "running"
+        elif matches is None:
+            entry["state"] = "unknown"
         entries.append(entry)
     return entries

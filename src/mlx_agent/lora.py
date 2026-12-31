@@ -21,6 +21,7 @@ from .convert import (
     receipts_root,
 )
 from .serve import _argv_matches, _pid_alive, _pid_command
+from .training_runner import launch_training, training_command_matches
 from .wiring import _MODEL
 
 
@@ -560,7 +561,6 @@ def start_lora(plan, receipts_dir=None, confirm=False, preview_hash=None,
                pid_alive=None, pid_command=None, *, compute_lease=None):
     """Execute a reviewed training plan; the only mutating entry point."""
     from .serve import _default_which
-    from .training_runner import launch_training
 
     which = which or _default_which
     use_default_alive = pid_alive is None or pid_alive is _pid_alive
@@ -596,16 +596,7 @@ def start_lora(plan, receipts_dir=None, confirm=False, preview_hash=None,
         if pid_alive(existing["pid"]):
             if command_probe is not None:
                 command = command_probe(existing["pid"])
-                model_token = (
-                    existing["base_identity"]["path"]
-                    if isinstance(existing.get("base_identity"), dict) and existing["base_identity"].get("path")
-                    else existing["repo"]
-                )
-                if not _argv_matches(
-                    {"argv": existing["argv"], "port": None, "repo": None, "path": model_token},
-                    command,
-                    require_port=False,
-                ):
+                if command is not None and not training_command_matches(existing, command):
                     continue
             raise LoraError(
                 "job_in_progress",
@@ -709,11 +700,7 @@ def status_lora(receipts_dir=None, pid_alive=_pid_alive, pid_command=_pid_comman
             continue
         if pid_alive(receipt["pid"]):
             command = pid_command(receipt["pid"])
-            entry["state"] = "running" if _argv_matches(
-                {"argv": receipt["argv"], "port": None, "repo": None, "path": receipt.get("base_identity", {}).get("path") if receipt.get("base_identity") else receipt["repo"]},
-                command,
-                require_port=False,
-            ) else "unknown"
+            entry["state"] = "running" if training_command_matches(receipt, command) else "unknown"
             entries.append(entry)
             continue
         result = None

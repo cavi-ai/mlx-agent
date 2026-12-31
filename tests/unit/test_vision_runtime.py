@@ -222,6 +222,43 @@ class VisionRuntimeTests(unittest.TestCase):
             plan = plan_start(None, "mlx-vlm", load_recipes(), path=str(model), runtime_executable=str(entry))
             self.assertEqual(plan["argv"][0], str(entry))
 
+    def test_eager_mlx_vlm_prepares_for_moondream3_after_starting_qwen(self):
+        from mlx_agent.serve import _argv_matches
+
+        with TemporaryDirectory() as root:
+            entry, python, sources = self.environment(root)
+            site = entry.parent.parent / "lib/python3.12/site-packages"
+            processor = site / "mlx_vlm/models/moondream3/processing_moondream3.py"
+            processor.parent.mkdir(parents=True)
+            processor.write_text("class Moondream3Processor: pass\n")
+            model = Path(root) / "qwen"
+            model.mkdir()
+            (model / "config.json").write_text('{"model_type": "qwen3_vl"}')
+            (model / "model.safetensors").write_bytes(b"fixture")
+            recipes = load_recipes()
+
+            eager = plan_start(None, "mlx-vlm", recipes, path=str(model), runtime_executable=str(entry))
+            launcher = str(Path(vision_runtime.__file__).resolve())
+            self.assertEqual(eager["argv"][:4], [str(python), "-I", "-B", launcher])
+            self.assertEqual(eager["argv"][-6:], ["--model", str(model), "--port", "8083", "--host", "127.0.0.1"])
+            index = eager["argv"].index("--prompt-format")
+            self.assertEqual(eager["argv"][index + 1], "moondream3")
+            self.assertNotIn("--feature-cache", eager["argv"])
+            command = " ".join(eager["argv"])
+            self.assertTrue(_argv_matches(eager, command))
+            self.assertFalse(_argv_matches(eager, command.replace(launcher, "/other/server.py")))
+
+            with patch.object(vision_runtime, "UPSTREAM_SOURCES", sources):
+                cached = plan_start(None, "mlx-vlm", recipes, path=str(model), runtime_executable=str(entry),
+                                    vision_cache=True)
+            self.assertIn("--feature-cache", cached["argv"])
+            self.assertTrue(cached["vision_profile"]["adapter_enabled"])
+
+            jit = plan_start(None, "mlx-vlm", recipes, path=str(model), runtime_executable=str(entry),
+                             jit=True, receipts_dir=root)
+            self.assertEqual(jit["worker_argv"][0], str(entry))
+            self.assertNotIn("--prompt-format", jit["worker_argv"])
+
     def test_moondream3_preview_accepts_pip_launcher_in_path_with_spaces(self):
         with TemporaryDirectory() as root:
             entry, python, _ = self.environment(Path(root)/"data home")

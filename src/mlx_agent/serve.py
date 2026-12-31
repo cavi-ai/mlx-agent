@@ -634,14 +634,15 @@ def plan_start(repo=None, runtime=None, recipes=None, port=None, max_tokens=MAX_
             argv += native_argv[1:]
     vision_profile = None
     prompt_format = None
+    eager_vision = runtime == "mlx-vlm" and not jit
     if runtime == "mlx-vlm":
         from .backends import normalize_type
         from .convert import cached_snapshot
         location = local_path or (cached_snapshot(repo.strip(), hf_cache) if has_repo else None)
         if normalize_type(_model_type(location)) == "moondream3":
             prompt_format = "moondream3"
-    if vision_cache or prompt_format:
-        from .vision_runtime import available, identity
+    if eager_vision or vision_cache or prompt_format:
+        from .vision_runtime import MOONDREAM3_PROCESSOR_SOURCE, available, identity
         profile = identity(values["executable"])
         feature_cache = vision_cache and available(profile)
         if vision_cache:
@@ -650,6 +651,8 @@ def plan_start(repo=None, runtime=None, recipes=None, port=None, max_tokens=MAX_
         if prompt_format and profile["runtime_python"] is None:
             raise ServeError("unsupported_runtime", "Moondream3 needs the managed MLX-VLM runtime.",
                              "Install it first: mlx-agent backend install mlx-vlm.")
+        if eager_vision and MOONDREAM3_PROCESSOR_SOURCE in profile["runtime_sources"]:
+            prompt_format = "moondream3"
         if feature_cache or prompt_format:
             argv = ([profile["runtime_python"], "-I", "-B",
                      str(Path(__file__).with_name("vision_runtime.py").resolve()),
@@ -1655,8 +1658,10 @@ def _argv_matches(receipt, command, require_port=True):
     # absolute entry point instead of accepting any Python process.
     if len(argv) > 1 and str(argv[1]).endswith(".py") and Path(str(argv[1])).is_absolute():
         executable = str(argv[1])
-    elif len(argv) > 3 and argv[1:4] == [
-            "-I", "-B", str(Path(__file__).with_name("owned_worker.py").resolve())]:
+    elif len(argv) > 3 and argv[1:3] == ["-I", "-B"] and argv[3] in (
+            str(Path(__file__).with_name("owned_worker.py").resolve()),
+            str(Path(__file__).with_name("vision_runtime.py").resolve()),
+    ):
         executable = str(argv[3])
     model = receipt.get("repo") or receipt.get("path")
     if not model or executable not in command or str(model) not in command:

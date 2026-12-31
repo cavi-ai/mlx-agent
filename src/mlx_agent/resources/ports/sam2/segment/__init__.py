@@ -1,7 +1,9 @@
 """Run a prompted image mask on an explicitly selected local SAM 2 checkpoint."""
 
 import hashlib
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 VIDEO_ONLY = (
     'mask_downsample.', 'memory_attention.', 'memory_encoder.',
@@ -87,7 +89,10 @@ def generate(loaded, image_path, output_path, box, points, labels, threshold):
     if len(masks) != 1 or tuple(masks[0].shape) != (1, 1, height, width):
         raise ValueError('The mask output has an unexpected shape.')
     mask = masks[0][0, 0].to(dtype=torch.uint8).numpy() * 255
-    Image.fromarray(mask, mode='L').save(output_path, format='PNG')
+    with TemporaryDirectory(prefix='.sam2-', dir=Path(output_path).parent) as directory:
+        staged = Path(directory) / 'mask.png'
+        Image.fromarray(mask, mode='L').save(staged, format='PNG')
+        os.link(staged, output_path, follow_symlinks=False)
     return {'path': str(output_path), 'device': 'mps', 'input_sha256': digest,
             'dimensions': [width, height], 'threshold': threshold,
             'iou_score': float(output.iou_scores.reshape(-1)[0].cpu()),

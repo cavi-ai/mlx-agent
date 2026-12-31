@@ -84,11 +84,15 @@ def run_convert(arguments):
             result = admitted_run("embed", run_embed, plan_embed(arguments.path, arguments.request), timeout=arguments.timeout)
             return _emit_serve_result(
                 ResultEnvelope.ok(operation, result), arguments.json,
-                human=json.dumps({"dimensions": result["dimensions"], "count": len(result["embeddings"])}),
+                human=None if arguments.json else json.dumps(result["embeddings"], indent=2),
             )
         if arguments.convert_command == "segment":
             if not 1 <= arguments.timeout <= 3600:
                 raise ValueError("--timeout must be 1..3600 seconds")
+            output = Path(arguments.out).expanduser()
+            if not output.is_absolute() or output.suffix.lower() != ".png" or output.is_symlink():
+                raise SegmentError("invalid_arguments", "--out must be a new absolute .png path.",
+                                   "Choose an unused .png filename in an existing directory.")
             from .task_kinds import _validate_segmentation
             from .task_contracts import TaskError
             try:
@@ -103,9 +107,9 @@ def run_convert(arguments):
                 "box": box,
                 "mask_threshold": arguments.mask_threshold,
             }
-            if points is not None:
+            if arguments.points is not None:
                 params["points"] = points
-            if labels is not None:
+            if arguments.labels is not None:
                 params["labels"] = labels
             try:
                 _validate_segmentation(params)
@@ -113,8 +117,7 @@ def run_convert(arguments):
                 raise SegmentError("invalid_arguments", str(error),
                                    "Pass JSON coordinates such as --box '[0,0,100,100]' with paired binary labels.") from error
             plan_params = {key: value for key, value in params.items() if key != "image_path"}
-            plan = plan_segment(arguments.path, plan_params, arguments.out, arguments.image,
-                                Path(arguments.out).expanduser().resolve().parent)
+            plan = plan_segment(arguments.path, plan_params, str(output), arguments.image, output.parent)
             result = admitted_run("segment", run_segment, plan, timeout=arguments.timeout)
             return _emit_serve_result(
                 ResultEnvelope.ok(operation, result), arguments.json, human=result["path"],

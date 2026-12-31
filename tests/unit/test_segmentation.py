@@ -110,6 +110,91 @@ class SegmentationTests(unittest.TestCase):
             with self.subTest(keys=keys), self.assertRaises(ValueError):
                 module.validate_checkpoint_keys({'image.weight'}, keys)
 
+    def test_mask_write_does_not_overwrite_a_file_created_during_inference(self):
+        import sys
+        from contextlib import nullcontext
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from mlx_agent.resources.ports.sam2 import segment
+
+        class Processor:
+            def __call__(self, **kwargs):
+                return {'original_sizes': [(1, 1)]}
+
+            def post_process_masks(self, *args, **kwargs):
+                return [self]
+
+            shape = (1, 1, 1, 1)
+
+            def __getitem__(self, indices):
+                return SimpleNamespace(to=lambda **kwargs: SimpleNamespace(numpy=lambda: 1))
+
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'image.png'
+            source.write_bytes(b'image')
+            output = source.with_name('mask.png')
+
+            def model(**kwargs):
+                score = SimpleNamespace(cpu=lambda: 1)
+                return SimpleNamespace(pred_masks=SimpleNamespace(cpu=lambda: None),
+                                       iou_scores=SimpleNamespace(reshape=lambda *args: [score]))
+
+            def model_with_late_output(**kwargs):
+                output.write_bytes(b'existing file')
+                return model(**kwargs)
+
+            image = SimpleNamespace(size=(1, 1), convert=lambda mode: image)
+            pillow = SimpleNamespace(
+                Image=SimpleNamespace(open=lambda path: nullcontext(image), fromarray=lambda *args, **kwargs: image),
+                ImageOps=SimpleNamespace(exif_transpose=lambda original: original),
+            )
+            image.save = lambda path, format: Path(path).write_bytes(b'generated mask')
+            torch = SimpleNamespace(inference_mode=nullcontext, uint8=0,
+                                    mps=SimpleNamespace(current_allocated_memory=lambda: 0))
+            available = source.with_name('available.png')
+            with patch.dict(sys.modules, {'PIL': pillow, 'torch': torch}):
+                with self.assertRaises(FileExistsError):
+                    segment.generate((model_with_late_output, Processor(), [], {}), source, output,
+                                     [0, 0, 1, 1], [], [], 0.0)
+                result = segment.generate((model, Processor(), [], {}), source, available, [0, 0, 1, 1], [], [], 0.0)
+            self.assertEqual(output.read_bytes(), b'existing file')
+            self.assertEqual(result['path'], str(available))
+            self.assertEqual(available.read_bytes(), b'generated mask')
+            self.assertCountEqual(Path(directory).iterdir(), [source, output, available])
+
+    def test_convert_segment_rejects_invalid_output_and_null_prompts(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from tempfile import TemporaryDirectory
+
+        from mlx_agent.cli import main
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'config.json').write_text('{"model_type":"sam2"}')
+            source = root / 'image.png'
+            source.touch()
+            loop = root / 'loop.png'
+            loop.symlink_to(loop.name)
+            arguments = ['convert', 'segment', '--path', directory, '--image', str(source),
+                         '--box', '[0,0,1,1]', '--json']
+            for args, message in (
+                (['--out', 'mask.png'], 'absolute .png'),
+                (['--out', str(root / 'mask.jpg')], 'absolute .png'),
+                (['--out', str(loop)], 'new absolute .png'),
+                (['--out', str(root / 'mask.png'), '--points', 'null', '--labels', 'null'], 'must be paired'),
+            ):
+                with self.subTest(args=args):
+                    stdout = io.StringIO()
+                    with redirect_stdout(stdout):
+                        self.assertEqual(main([*arguments, *args]), 2)
+                    error = json.loads(stdout.getvalue())['error']
+                    self.assertEqual(error['code'], 'invalid_arguments')
+                    self.assertIn(message, error['message'])
+
     def test_convert_segment_cli_envelope_and_validation(self):
         import io
         import json

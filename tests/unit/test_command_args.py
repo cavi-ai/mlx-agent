@@ -274,6 +274,22 @@ class CommandArgumentGrammarTests(unittest.TestCase):
         self.assertRefused("lab", "experiment show ../secret", "Lab argument must not traverse parent directories")
         self.assertRefused("lab", "--unknown experiment list", "unsupported Lab option before operation: --unknown")
 
+    def test_lab_accepts_root_help_and_treats_reviewer_id_as_text(self):
+        self.assertAccepted(
+            "lab", "--database /abs/lab.db --artifacts=/abs/art --help",
+            ["lab", "--database", "/abs/lab.db", "--artifacts=/abs/art", "--help"],
+        )
+        for raw, reviewer in (
+            (r"--reviewer-id 'studio\alice'", ["--reviewer-id", r"studio\alice"]),
+            (r"--reviewer-id='studio\alice'", [r"--reviewer-id=studio\alice"]),
+        ):
+            with self.subTest(raw=raw):
+                self.assertAccepted(
+                    "lab", f"{raw} review show session-1 --json",
+                    ["lab", *reviewer, "review", "show", "session-1", "--json"],
+                )
+        self.assertRefused("lab", "--database ../escape.db --help", "--database must not traverse parent directories")
+
     def test_command_line_prints_argv_or_exits_with_the_refusal(self):
         output = io.StringIO()
         with redirect_stdout(output):

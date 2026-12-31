@@ -561,19 +561,19 @@ _LAB_PATH_FLAGS = frozenset({
 def _parse_lab(tokens):
     if not tokens:
         raise CommandArgumentError("Lab requires an operation or --help")
-    if tokens == ["--help"]:
-        return ["lab", "--help"]
     operation = None
     index = 0
     while index < len(tokens):
         token = tokens[index]
+        if operation is None and token == "--help" and index == len(tokens) - 1:
+            return ["lab"] + tokens
         if "=" in token and token.startswith("--"):
             flag, value = token.split("=", 1)
             if operation is None and flag not in _LAB_VALUE_OPTIONS:
                 raise CommandArgumentError("unsupported Lab option before operation: {0}".format(flag))
             if flag in _LAB_PATH_FLAGS:
                 _path(value, flag)
-            elif value.startswith("~") or "\\" in value or ".." in Path(value).parts:
+            elif flag not in _LAB_VALUE_OPTIONS and (value.startswith("~") or "\\" in value or ".." in Path(value).parts):
                 raise CommandArgumentError("Lab argument must not traverse parent directories")
             index += 1
             continue
@@ -585,9 +585,7 @@ def _parse_lab(tokens):
             index += 2
             continue
         if token in _LAB_VALUE_OPTIONS:
-            value = _value(tokens, index, token)
-            if value.startswith("~") or "\\" in value or ".." in Path(value).parts:
-                raise CommandArgumentError("Lab argument must not traverse parent directories")
+            _value(tokens, index, token)
             index += 2
             continue
         if token.startswith("~") or "\\" in token or ".." in Path(token).parts:

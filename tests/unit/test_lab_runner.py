@@ -1,7 +1,11 @@
 import io
 import json
+import os
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -124,6 +128,73 @@ class LabRunnerTests(unittest.TestCase):
             lab._run_child([sys.executable, "-c", "print('x' * 64)"], None)
         with self.assertRaises(TimeoutError):
             lab._run_child([sys.executable, "-c", "import time; time.sleep(30)"], None, timeout=0.5)
+
+    def test_run_respects_equals_form_database_and_artifacts_flags(self):
+        _code, _out, _err, spawned = self.run_lab(
+            ["--database=/custom/lab.db", "--artifacts=/custom/art", "experiment", "list", "--json"],
+            lambda *a, **k: _completed('{"ok": true, "data": {}}'),
+        )
+        command = spawned.call_args.args[0]
+        self.assertIn("--database=/custom/lab.db", command)
+        self.assertIn("--artifacts=/custom/art", command)
+        self.assertNotIn("--database", command)
+        self.assertNotIn("--artifacts", command)
+
+    def test_timeout_terminates_grandchild_process_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "grandchild.pid"
+            script = (
+                "import pathlib, subprocess, sys, time; "
+                f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); "
+                "time.sleep(30)"
+            )
+            with self.assertRaises(TimeoutError):
+                lab._run_child([sys.executable, "-c", script], None, timeout=0.4)
+            grandchild_pid = int(pid_file.read_text())
+            deadline = time.monotonic() + 1.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            if alive:
+                try:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.assertFalse(alive, "grandchild process survived parent timeout")
+
+    def test_timeout_terminates_orphaned_grandchild_after_parent_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "orphan.pid"
+            script = (
+                "import pathlib, subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid)); "
+                "sys.exit(0)"
+            )
+            with self.assertRaises(TimeoutError):
+                lab._run_child([sys.executable, "-c", script], None, timeout=0.4)
+            grandchild_pid = int(pid_file.read_text())
+            deadline = time.monotonic() + 1.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            if alive:
+                try:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.assertFalse(alive, "orphaned grandchild survived parent exit timeout")
 
 
 if __name__ == "__main__":

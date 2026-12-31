@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import signal
 import subprocess
 import time
 import sys
@@ -37,14 +38,53 @@ def _operation(arguments):
     return None
 
 
+def _terminate_child_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        if process.poll() is None:
+            process.wait()
+        return
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if process.poll() is None:
+            try:
+                process.wait(timeout=min(0.05, max(0.01, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            if process.poll() is None:
+                process.wait()
+            return
+        except PermissionError:
+            break
+        time.sleep(0.05)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if process.poll() is None:
+        process.wait()
+
+
 def _run_child(command, env, timeout=86400, pass_fds=()):
     """Bound both output streams while the engine is running."""
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, pass_fds=pass_fds)
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        pass_fds=pass_fds,
+        start_new_session=True,
+    )
     output = {process.stdout: bytearray(), process.stderr: bytearray()}
     selector = selectors.DefaultSelector()
     for stream in output:
         selector.register(stream, selectors.EVENT_READ)
     deadline = time.monotonic() + timeout
+    completed = False
     try:
         while selector.get_map():
             if time.monotonic() >= deadline:
@@ -57,29 +97,34 @@ def _run_child(command, env, timeout=86400, pass_fds=()):
                 output[key.fileobj].extend(chunk)
                 if sum(len(value) for value in output.values()) > MAX_OUTPUT_BYTES:
                     raise OverflowError("Experiment output exceeded the supported size.")
-        return subprocess.CompletedProcess(command, process.wait(timeout=max(0.1, deadline - time.monotonic())),
+        returncode = process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        completed = True
+        return subprocess.CompletedProcess(
+            command,
+            returncode,
             output[process.stdout].decode("utf-8", errors="replace"),
-            output[process.stderr].decode("utf-8", errors="replace"))
+            output[process.stderr].decode("utf-8", errors="replace"),
+        )
     finally:
         selector.close()
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        if process.poll() is None or not completed:
+            _terminate_child_group(process)
         for stream in output:
             stream.close()
+
+
+def _has_option(arguments, option):
+    prefix = option + "="
+    return any(item == option or item.startswith(prefix) for item in arguments)
 
 
 def run(argv, legacy=False):
     arguments = list(argv)
     if not arguments:
         arguments = ["--help"]
-    if "--database" not in arguments:
+    if not _has_option(arguments, "--database"):
         arguments = ["--database", str(state_root() / "experiments.sqlite3")] + arguments
-    if "--artifacts" not in arguments:
+    if not _has_option(arguments, "--artifacts"):
         arguments = ["--artifacts", str(state_root() / "artifacts")] + arguments
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join((str(ENGINE_ROOT), str(Path(__file__).resolve().parents[1])))

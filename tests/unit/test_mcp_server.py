@@ -142,6 +142,22 @@ class MCPServerTests(unittest.TestCase):
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(["capability", "arguments"], schema["required"])
 
+    def test_capabilities_argument_error_names_offending_parameter(self):
+        response = handle_request({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "mlx_agent_capabilities", "arguments": {"unexpected_flag": True}},
+        })
+        result = response["result"]
+        self.assertTrue(result["isError"])
+        payload = result["structuredContent"]
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["exit_code"], 2)
+        self.assertIn("unexpected_flag", payload["error"])
+        self.assertIn("unexpected_flag", result["content"][0]["text"])
+        self.assertIn("{}", payload["error"])
+
     def test_capabilities_tool_only_runs_fixed_read_only_discovery(self):
         tool = handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][-1]
         self.assertTrue(tool["annotations"]["readOnlyHint"])

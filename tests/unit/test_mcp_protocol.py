@@ -50,11 +50,19 @@ class McpProtocolTests(unittest.TestCase):
         refused = handle_request({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": [1]})["error"]
         self.assertEqual((-32602, False, False), (refused["code"], refused["retryable"], refused["data"]["retryable"]))
         self.assertTrue(refused["message"])
-        error = "Unexpected parameter. Call mlx_agent_capabilities with an empty arguments object {}."
-        for field in ("x", "a" * 100, "multi\nline", "user supplied text"):
+        cases = (
+            ("x", "x"),
+            ("a" * 100, "a" * 64),
+            ("multi\nline", "multi?line"),
+            ("user supplied text", "user?supplied?text"),
+        )
+        for field, sanitized in cases:
+            error = f"Invalid parameter(s): {sanitized}. mlx_agent_capabilities expects no parameters (pass an empty arguments object {{}})."
             result = _call({field: "private"}, name=mcp_server.CAPABILITIES_TOOL_NAME)["result"]
             self.assertTrue(result["isError"])
             self.assertEqual(error, result["structuredContent"]["error"])
+            self.assertNotIn("private", result["structuredContent"]["error"])
+            self.assertNotIn("\n", result["structuredContent"]["error"])
             self.assertEqual(result["structuredContent"], json.loads(result["content"][0]["text"]))
         unknown = _call({}, name="shell")["error"]
         self.assertEqual((-32602, "unknown tool", False, False),

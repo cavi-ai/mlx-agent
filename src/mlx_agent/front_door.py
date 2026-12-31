@@ -34,6 +34,7 @@ MAX_TASK_ROUTES = 512
 TASK_LOOKUP_SECONDS = 10
 MAX_FLEET_BYTES = 1024 * 1024
 _TASK_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_INVALID_RESPONSE_HEADER_VALUE = re.compile(r"[^\t\x20-\x7e\x80-\xff]")
 OPERATION = "serve-front-door"
 FORWARDED_RESPONSE_HEADERS = {
     "x-mlx-queue-position": "X-MLX-Queue-Position",
@@ -55,10 +56,10 @@ class FrontDoorError(ValueError):
 def _safe_header_value(value):
     if not isinstance(value, str):
         return None
-    if "\r" in value or "\n" in value or "\x00" in value:
+    single_line = value.replace("\r", "").replace("\n", "")
+    if single_line != value or _INVALID_RESPONSE_HEADER_VALUE.search(single_line):
         return None
-    cleaned = value.strip()
-    return cleaned if cleaned else None
+    return single_line.strip() or None
 
 
 def _claim_matches_retiring(row, pid, birth, port):

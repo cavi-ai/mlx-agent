@@ -26,6 +26,7 @@ UPSTREAM_SOURCES = {
     "models/qwen3_vl_moe/qwen3_vl_moe.py": "54829b31b7cea65716d4a6e0a69edcf9e0294feb7435f0ac17373e524c9b397c",
     "models/qwen3_vl_moe/vision.py": "592d63b17d2f9d0a15171de43c9aa79b1a2dab04678a2d0f5d58c69891e7461f",
 }
+MOONDREAM3_PROCESSOR_SOURCE = "models/moondream3/processing_moondream3.py"
 # Moondream3 query layout from its config: the query prefix tokens, then the answer id that ends the prompt.
 MOONDREAM3_QUERY = [1, 15381, 2]
 MOONDREAM3_ANSWER = 3
@@ -72,15 +73,23 @@ def identity(executable):
     versions = dict.fromkeys(VERSIONS)
     runtime_sources = {}
     if site is not None:
+        package = site / "mlx_vlm"
         try:
             for distribution in importlib.metadata.distributions(path=[str(site)]):
                 name = (distribution.metadata.get("Name") or "").lower().replace("_", "-")
                 if name in versions:
                     versions[name] = distribution.version
-            runtime_sources = {name: hashlib.sha256((site/"mlx_vlm"/name).read_bytes()).hexdigest()
-                               for name in UPSTREAM_SOURCES}
+            runtime_sources = {name: hashlib.sha256((package / name).read_bytes()).hexdigest()
+                               for name in UPSTREAM_SOURCES
+                               if (package / name).is_file()}
         except (OSError, ValueError, UnicodeError):
             runtime_sources = {}
+        processor = package / MOONDREAM3_PROCESSOR_SOURCE
+        try:
+            if processor.is_file():
+                runtime_sources[MOONDREAM3_PROCESSOR_SOURCE] = hashlib.sha256(processor.read_bytes()).hexdigest()
+        except (OSError, ValueError, UnicodeError):
+            pass
     root = Path(__file__).resolve().parent
     facts = {"name": "vision-features-v1", "runtime_executable": str(executable),
              "runtime_python": str(python) if python is not None else None,
@@ -93,8 +102,9 @@ def identity(executable):
 
 
 def available(evidence):
+    sources = evidence["runtime_sources"]
     return bool(evidence["runtime_python"] and evidence["versions"] == VERSIONS
-                and evidence["runtime_sources"] == UPSTREAM_SOURCES)
+                and all(sources.get(name) == digest for name, digest in UPSTREAM_SOURCES.items()))
 
 
 def moondream3_input_ids(tokenizer, prompt, image):
@@ -116,10 +126,10 @@ def moondream3_inputs(prepare):
     signature = inspect.signature(prepare)
 
     def prepare_inputs(processor, *args, **kwargs):
-        from mlx_vlm.models.moondream3.processing_moondream3 import Moondream3Processor
-
         inputs = prepare(processor, *args, **kwargs)
-        if not isinstance(processor, Moondream3Processor):
+        module = sys.modules.get("mlx_vlm.models.moondream3.processing_moondream3")
+        processor_type = getattr(module, "Moondream3Processor", None)
+        if processor_type is None or not isinstance(processor, processor_type):
             return inputs
         arguments = signature.bind(processor, *args, **kwargs).arguments
         prompts, images = arguments.get("prompts"), arguments.get("images")

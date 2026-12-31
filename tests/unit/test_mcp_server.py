@@ -142,21 +142,24 @@ class MCPServerTests(unittest.TestCase):
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(["capability", "arguments"], schema["required"])
 
-    def test_capabilities_argument_error_names_offending_parameter(self):
+    def test_capabilities_argument_error_reports_count_without_names_or_values(self):
+        arguments = {"unexpected_flag": True, "unexpected_option": "private-value"}
         response = handle_request({
             "jsonrpc": "2.0",
             "id": 9,
             "method": "tools/call",
-            "params": {"name": "mlx_agent_capabilities", "arguments": {"unexpected_flag": True}},
+            "params": {"name": "mlx_agent_capabilities", "arguments": arguments},
         })
         result = response["result"]
         self.assertTrue(result["isError"])
         payload = result["structuredContent"]
         self.assertEqual(payload["status"], "error")
         self.assertEqual(payload["exit_code"], 2)
-        self.assertIn("unexpected_flag", payload["error"])
-        self.assertIn("unexpected_flag", result["content"][0]["text"])
+        self.assertIn("received 2", payload["error"])
         self.assertIn("{}", payload["error"])
+        serialized = json.dumps(result)
+        for private_text in (*arguments, "private-value"):
+            self.assertNotIn(private_text, serialized)
 
     def test_capabilities_tool_only_runs_fixed_read_only_discovery(self):
         tool = handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][-1]
